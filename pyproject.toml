@@ -4,13 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chargeutils"
-version = "0.1.0.dev0"
+version = "0.1.0.dev1"
 description = "Draft contracts for EV chargers and home energy managers"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = []
+
+[project.scripts]
+evchargectl = "chargeutils.cli:main"
 
 [project.optional-dependencies]
 dev = ["mypy>=1.15", "pytest>=8", "ruff>=0.11"]

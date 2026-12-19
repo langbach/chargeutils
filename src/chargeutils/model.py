@@ -55,9 +55,10 @@ class Capabilities:
     guarded_send: bool = False
     min_power_w: int | None = None
     max_power_w: int | None = None
+    power_step_w: int | None = None
 
     def __post_init__(self) -> None:
-        for value in (self.min_power_w, self.max_power_w):
+        for value in (self.min_power_w, self.max_power_w, self.power_step_w):
             if value is not None:
                 _positive(value)
         if (

@@ -6,9 +6,9 @@ chargeutils explores a common Python interface for EV charging. An outlet can be
 connected, enabled and still drawing zero watts. The interface keeps those facts
 separate and lets an optional home energy manager propose a temporary power budget.
 
-**Phase 1 · Design draft.** Includes typed contracts, pure checks, a runnable
-example and regression tests. No device drivers, live control, Home Assistant
-integration or CLI are included. The API may change.
+**Phase 2 · Simulator and CLI.** The Python API and JSON format are experimental.
+All commands run locally against synthetic data. There is no live charging,
+Home Assistant connection or implementation of either protocol.
 
 ## Try it locally
 
@@ -20,19 +20,25 @@ cd chargeutils
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install .
-python examples/budget.py
+evchargectl snapshot --profile matter | evchargectl limit 6900 | evchargectl validate | evchargectl apply | evchargectl verify
 ```
 
-```text
-11040 W -> superseded
-6900 W -> eligible
-within_limit
+The simulator reports `within_limit` for a 6,900 W measurement. Try the same
+pipeline with `--profile ocpp`. A single reading cannot prove sustained enforcement.
+
+### Reproduce a race in the send queue
+
+```sh
+evchargectl replay
+evchargectl replay --reconnect
 ```
 
-A newer budget arrived while an earlier limit was waiting. The example
-checks both requests against the same revision, then compares a hypothetical
-6,820 W reading with the 6,900 W ceiling. One reading within the limit cannot
-prove that the charger enforced it.
+Two decisions arrive while the sender is paused. The original 11,040 W limit
+is superseded by 6,900 W. With a reconnect, the original session is stale even
+though the transaction ID is reused. Both runs send only 6,900 W.
+
+[Simulator guide](docs/simulator.md) · [Queue implementation](src/chargeutils/simulator.py)
+· [Pure Python example](examples/budget.py)
 
 ## Proposed architecture
 
@@ -66,9 +72,8 @@ grouped by role. This draft leaves that choice open.
 
 ## Roadmap
 
-1. **Contracts** — current draft. Review the boundaries with integration authors.
-2. **Simulation** — exercise real queues, delayed replies and session changes.
-   Explore a CLI that reads and writes JSON through standard streams.
+1. **Contracts** — typed draft and executable checks.
+2. **Simulation** — available now. Test queued sends, delayed replies and session changes with Python and the JSON CLI.
 3. **Home Assistant** — compare OCPP and Matter using the same automation.
 4. **Energy management** — test budget negotiation and feedback with external systems.
 

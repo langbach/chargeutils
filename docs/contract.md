@@ -27,6 +27,7 @@ zero and out-of-range values so the caller can decide how to proceed. No new pro
 | power_w | Signed active power at the target. Import is positive. |
 | current_limit_ma | Reported current limit in milliamps. Reading it grants no write access. |
 | min_power_w / max_power_w | Known feasible bounds for a positive import limit in whole watts. |
+| power_step_w | Positive integer step from zero in watts, when known. |
 | observed_at | Time of the observation at source, with UTC offset. |
 
 Missing facts are `None`. Preserve zero and false. Only combine readings
@@ -89,5 +90,5 @@ sustained enforcement, settling time and meter tolerance remains open.
 - Two outlets · keep one station budget while replacing a single outlet limit.
   Check a timeout, a reused transaction ID and a stale meter sample.
 
-The draft models charging only. Export control, persistent scheduling, a JSON
+The draft models charging only. Export control, persistent scheduling, a production
 wire format and transport-specific guarantees require separate decisions.

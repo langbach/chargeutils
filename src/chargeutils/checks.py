@@ -18,6 +18,8 @@ from .model import (
 
 
 def _outside(watts: int, caps: Capabilities) -> bool:
+    if caps.power_step_w is not None and watts % caps.power_step_w:
+        return True
     return (caps.min_power_w is not None and watts < caps.min_power_w) or (
         caps.max_power_w is not None and watts > caps.max_power_w
     )
