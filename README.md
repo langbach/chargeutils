@@ -90,3 +90,7 @@ mypy src tests examples
 ruff check .
 ruff format --check .
 ```
+
+## License
+
+[Apache License 2.0](LICENSE)
