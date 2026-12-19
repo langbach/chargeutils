@@ -1,0 +1,67 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Vælg ladeintegration",
+        "menu_options": {
+          "ocpp": "OCPP",
+          "matter": "Matter EVSE"
+        }
+      },
+      "ocpp": {
+        "title": "Vælg ét ladestik",
+        "data": {
+          "status": "Stikstatus"
+        }
+      },
+      "matter": {
+        "title": "Vælg ét ladestik",
+        "data": {
+          "plug": "Bil tilsluttet"
+        }
+      },
+      "measurements": {
+        "title": "Vælg målinger",
+        "description": "Vælg kun entiteter for samme stik som {outlet}. Lad valgfri felter være tomme ved tvivl. Integrationen kan kun læse data.",
+        "data": {
+          "charging": "Opladning i gang",
+          "supply": "Opladning tilladt",
+          "session_current": "Bekræftet strømgrænse for sessionen",
+          "power": "Effekt på stikket (W eller kW)",
+          "current_limit": "Strømgrænse (A eller mA)"
+        }
+      }
+    },
+    "error": {
+      "invalid_source": "Vælg en aktiv entitet på enheden.",
+      "duplicate": "Vælg en særskilt kilde til hvert felt."
+    },
+    "abort": {
+      "already_configured": "Stikket er allerede tilføjet.",
+      "device_changed": "Kilden er ændret. Start forfra.",
+      "missing_matter": "Aktivér særskilte sensorer for tilslutning, tilladelse og opladning på samme Matter-enhed.",
+      "no_outlet": "Ingen understøttede stik fundet. Aktivér stikkets OCPP-status eller Matter EVSE-tilslutningssensor først."
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "connected": {
+        "name": "Bil tilsluttet"
+      },
+      "charging": {
+        "name": "Opladning i gang"
+      },
+      "enabled": {
+        "name": "Opladning tilladt"
+      }
+    },
+    "sensor": {
+      "power": {
+        "name": "Rapporteret effekt"
+      },
+      "current_limit": {
+        "name": "Strømgrænse"
+      }
+    }
+  }
+}

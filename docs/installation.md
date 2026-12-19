@@ -1,0 +1,74 @@
+# Read one charging outlet in Home Assistant
+
+Chargeutils creates a read-only device for each outlet you add. Keep the existing
+OCPP or Matter integration connected. It remains responsible for communication.
+Chargeutils listens to state changes inside Home Assistant. It registers no
+services, switches, control numbers or automations.
+
+## Install
+
+1. On a computer with Python 3.11 or newer, run the following from the repository root.
+
+   ```sh
+   python3 scripts/build_component.py
+   ```
+
+2. Extract `dist/chargeutils-ha.zip` into the Home Assistant configuration
+   directory, alongside `configuration.yaml`. Check that both
+   `custom_components/chargeutils/manifest.json` and
+   `custom_components/chargeutils/lib/model.py` exist. The build includes the
+   adapter and model from this checkout. Copying the source folder alone skips
+   those files. No pip installation in HA is needed.
+3. Restart Home Assistant. Under **Settings → Devices & services → Add integration**,
+   search for **Chargeutils**. Choose **OCPP** or **Matter EVSE**.
+4. Choose the OCPP connector status or Matter plug sensor for one outlet.
+   For Matter, also choose the charging and supply sensors. If several endpoints
+   share a device, check the endpoint of each selected source yourself.
+   Leave optional sources empty when uncertain. Repeat for other outlets.
+
+This is an experimental custom component for manual installation. Home Assistant
+will display the usual custom integration warning. It has no HACS release.
+To change the source mapping, remove the Chargeutils entry and add it again.
+To uninstall, remove its entries first, delete only the `custom_components/chargeutils`
+folder and restart HA. Leave your backend integration in place.
+
+## What to check before using the readings
+
+| Entity | OCPP | Matter EVSE |
+| --- | --- | --- |
+| Vehicle connected | Charging, suspended or occupied. Preparing is unknown. | Plug state |
+| Charging | Charging. Suspended is off. | Charging status |
+| Charging enabled | Omitted because a transaction cannot prove permission | Supply state |
+| Current limit (optional) | Confirmed session limit in A, with transaction and charger generation | User maximum in A |
+| Reported power (optional) | Power.Active.Import in W | Selected power sensor in W |
+
+OCPP source matching uses the connector identifiers from lbbrhzn/ocpp 0.15.
+A station limit cannot stand in for a session limit. Matter matching uses
+HA's EVSE translation keys. Disabled entities and sources on a different device
+are excluded. The integration follows entity renames using registry IDs.
+Missing sources are unavailable. Ambiguous values are unknown. Neither means zero.
+
+Compare the new device with the original entities while unplugged, plugged in,
+charging and suspended. Check that the values recover after a backend reconnect.
+Reported power is for display. It can be an old reading and has no guarantee
+of sample age, session identity or phase coverage. Keep the existing controller
+and its protections in place. See [adapter semantics](home-assistant.md).
+
+## Reproduce the tests
+
+Use separate Python 3.14 environments for the two commands below. Both build
+and load the archive with synthetic sources and require no physical charger.
+
+```sh
+# HA 2026.10.4 with integration test fixtures
+python -m pip install pytest-homeassistant-custom-component==0.13.375
+python -m pytest --asyncio-mode=auto integration_tests/component.py
+
+# HA 2026.12.2 with a temporary configuration directory
+python -m pip install homeassistant==2026.12.2
+python -m integration_tests.restart
+```
+
+The first suite exercises both configuration flows, entity changes, removal,
+reload and unload. The second runs two HA instances in succession and checks
+that an OCPP outlet retains its entity IDs and waits for live source states.

@@ -1,0 +1,67 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Choose charger integration",
+        "menu_options": {
+          "ocpp": "OCPP",
+          "matter": "Matter EVSE"
+        }
+      },
+      "ocpp": {
+        "title": "Select one outlet",
+        "data": {
+          "status": "Connector status"
+        }
+      },
+      "matter": {
+        "title": "Select one outlet",
+        "data": {
+          "plug": "Vehicle plugged in"
+        }
+      },
+      "measurements": {
+        "title": "Choose sources",
+        "description": "Use only entities for the same outlet as {outlet}. Leave optional measurements blank when unsure. This integration cannot control charging.",
+        "data": {
+          "charging": "Charging",
+          "supply": "Charging enabled",
+          "session_current": "Confirmed session current limit",
+          "power": "Outlet power (W or kW)",
+          "current_limit": "Current limit (A or mA)"
+        }
+      }
+    },
+    "error": {
+      "invalid_source": "Select an active entity on this device.",
+      "duplicate": "Choose a different source for each role."
+    },
+    "abort": {
+      "already_configured": "Outlet already configured.",
+      "device_changed": "Source changed. Start again.",
+      "missing_matter": "Enable separate plug, supply and charging sensors on the same Matter device.",
+      "no_outlet": "No supported outlets found. Enable the OCPP connector status or Matter EVSE plug sensor first."
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "connected": {
+        "name": "Vehicle connected"
+      },
+      "charging": {
+        "name": "Charging"
+      },
+      "enabled": {
+        "name": "Charging enabled"
+      }
+    },
+    "sensor": {
+      "power": {
+        "name": "Reported power"
+      },
+      "current_limit": {
+        "name": "Current limit"
+      }
+    }
+  }
+}

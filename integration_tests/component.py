@@ -1,0 +1,211 @@
+"""Install the distribution archive in an isolated Home Assistant config."""
+
+from zipfile import ZipFile
+
+import pytest
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from scripts.build_component import build
+
+pytestmark = pytest.mark.usefixtures("enable_custom_integrations")
+
+
+@pytest.fixture(autouse=True)
+def install(tmp_path, monkeypatch):
+    archive = tmp_path / "integration.zip"
+    build(archive)
+    with ZipFile(archive) as package:
+        package.extractall(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import custom_components
+
+    monkeypatch.setattr(
+        custom_components, "__path__", [str(tmp_path / "custom_components")]
+    )
+
+
+async def begin(hass, backend):
+    flow = hass.config_entries.flow
+    menu = await flow.async_init("chargeutils", context={"source": "user"})
+    assert menu["type"] == "menu", menu
+    return await flow.async_configure(menu["flow_id"], {"next_step_id": backend})
+
+
+def add_sources(hass, backend, device, items):
+    cfg = MockConfigEntry(domain=backend)
+    cfg.add_to_hass(hass)
+    dev = dr.async_get(hass).async_get_or_create(
+        config_entry_id=cfg.entry_id, identifiers={(backend, device)}, name=device
+    )
+    for name, value, attrs in items:
+        domain, key = name.split(".")
+        uid = {
+            "status": f"ocpp.{device}.conn1.status_connector.sensor",
+            "limit": f"number.ocpp.{device}.conn1.session_current_limit",
+            "power": f"ocpp.{device}.conn1.power_active_import.sensor",
+            "other": f"ocpp.{device}.conn1.power_active_import.sensor",
+            "maximum": f"number.ocpp.{device}.maximum_current",
+        }.get(key, key)
+        translation = {
+            "plug": "evse_plug_state",
+            "charging": "evse_charging_status",
+            "supply": "evse_supply_state",
+            "limit": "evse_user_max_charge_current",
+        }.get(key)
+        entity = er.async_get(hass).async_get_or_create(
+            domain,
+            backend,
+            uid if backend == "ocpp" else key,
+            translation_key=translation if backend == "matter" else None,
+            suggested_object_id=key,
+            device_id=dev.id,
+            config_entry=cfg,
+        )
+        assert entity.entity_id == name
+        hass.states.async_set(name, value, attrs)
+
+
+def view(hass, entry):
+    items = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+    assert len({i.device_id for i in items}) == 1
+    return {i.translation_key: hass.states.get(i.entity_id).state for i in items}
+
+
+@pytest.mark.asyncio
+async def test_ocpp(hass):
+    add_sources(
+        hass,
+        "ocpp",
+        "Garage",
+        [
+            ("number.maximum", "32", {"unit_of_measurement": "A"}),
+            ("sensor.status", "Charging", {}),
+            ("sensor.power", "1.2", {"unit_of_measurement": "kW"}),
+            (
+                "number.limit",
+                "12",
+                {
+                    "unit_of_measurement": "A",
+                    "transaction_id": 42,
+                    "charger_generation": 2,
+                    "confirmed_current": 10,
+                },
+            ),
+        ],
+    )
+    add_sources(
+        hass, "ocpp", "Other", [("sensor.other", "0", {"unit_of_measurement": "W"})]
+    )
+    form = await begin(hass, "ocpp")
+    submit = hass.config_entries.flow.async_configure
+    step = await submit(form["flow_id"], {"status": "sensor.status"})
+    assert step["step_id"] == "measurements"
+    assert step["data_schema"].schema["session_current"].config["include_entities"] == [
+        "number.limit"
+    ]
+    assert (
+        "sensor.other"
+        not in step["data_schema"].schema["power"].config["include_entities"]
+    )
+    result = await submit(
+        form["flow_id"], {"power": "sensor.power", "session_current": "number.limit"}
+    )
+    await hass.async_block_till_done()
+    entry = result["result"]
+    assert view(hass, entry) == dict(
+        connected="on", charging="on", current_limit="10.0", power="1200"
+    )
+    duplicate = await begin(hass, "ocpp")
+    assert (await submit(duplicate["flow_id"], {"status": "sensor.status"}))[
+        "reason"
+    ] == "already_configured"
+    hass.states.async_set("sensor.status", "SuspendedEV")
+    await hass.async_block_till_done()
+    assert view(hass, entry)["charging"] == "off"
+    er.async_get(hass).async_update_entity(
+        "sensor.status", new_entity_id="sensor.renamed"
+    )
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.renamed", "Available")
+    hass.states.async_set("sensor.status", "Charging")
+    await hass.async_block_till_done()
+    assert view(hass, entry)["connected"] == "off"
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert view(hass, entry)["current_limit"] == "unknown"
+    hass.states.async_set("sensor.renamed", "unavailable")
+    await hass.async_block_till_done()
+    assert set(view(hass, entry).values()) == {"unavailable"}
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.asyncio
+async def test_matter(hass):
+    add_sources(
+        hass,
+        "matter",
+        "Carport",
+        [
+            ("binary_sensor.plug", "on", {}),
+            ("binary_sensor.supply", "on", {}),
+            ("binary_sensor.charging", "off", {}),
+            ("sensor.limit", "6000", {"unit_of_measurement": "mA"}),
+        ],
+    )
+    form = await begin(hass, "matter")
+    submit = hass.config_entries.flow.async_configure
+    step = await submit(form["flow_id"], {"plug": "binary_sensor.plug"})
+    assert step["data_schema"].schema["charging"].config["include_entities"] == [
+        "binary_sensor.charging"
+    ]
+    data = dict(supply="binary_sensor.supply")
+    data.update(charging="binary_sensor.charging", current_limit="sensor.limit")
+    entry = (await submit(form["flow_id"], data))["result"]
+    await hass.async_block_till_done()
+    assert view(hass, entry) == dict(
+        connected="on", charging="off", enabled="on", current_limit="6.0"
+    )
+    hass.states.async_set("sensor.limit", "-1", {"unit_of_measurement": "A"})
+    hass.states.async_set("binary_sensor.charging", "unknown")
+    await hass.async_block_till_done()
+    assert view(hass, entry)["current_limit"] == "unknown"
+    assert view(hass, entry)["charging"] == "unknown"
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.asyncio
+async def test_no_outlets(hass):
+    for backend in ("ocpp", "matter"):
+        assert (await begin(hass, backend))["reason"] == "no_outlet"
+
+
+@pytest.mark.asyncio
+async def test_no_writes_or_rebinding(hass):
+    from homeassistant.const import EVENT_CALL_SERVICE
+    from homeassistant.core import callback
+
+    calls = []
+
+    @callback
+    def record(event):
+        calls.append(event.data["domain"])
+
+    hass.bus.async_listen(EVENT_CALL_SERVICE, record)
+    add_sources(hass, "ocpp", "Garage", [("sensor.status", "Available", {})])
+    form = await begin(hass, "ocpp")
+    result = await hass.config_entries.flow.async_configure(
+        form["flow_id"], {"status": "sensor.status"}
+    )
+    entry = result["result"]
+    await hass.async_block_till_done()
+    assert view(hass, entry) == {"connected": "off", "charging": "off"}
+    er.async_get(hass).async_remove("sensor.status")
+    hass.states.async_set("sensor.status", "Charging")
+    await hass.async_block_till_done()
+    assert set(view(hass, entry).values()) == {"unavailable"}
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert not set(calls).intersection(
+        {"number", "switch", "ocpp", "matter", "chargeutils"}
+    )

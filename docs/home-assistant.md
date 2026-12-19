@@ -1,5 +1,8 @@
 # Home Assistant adapters
 
+For the read-only UI, see [Install the custom integration](installation.md).
+The optional manual methods below are available only in the Python library.
+
 These are Python adapters for a host integration running on the Home Assistant
 event loop. They use `hass.states.get` and, with explicit opt-in,
 `hass.services.async_call`. Installing the package alone creates no HA entities,

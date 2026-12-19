@@ -6,9 +6,10 @@ chargeutils explores a common Python interface for EV charging. An outlet can be
 connected, enabled and still drawing zero watts. The interface keeps those facts
 separate and lets an optional home energy manager propose a temporary power budget.
 
-**Phase 4 · Energy manager experiments.** Compare HSEM, OpenEMS and evcc
-decisions with the same simulated outlet. [Home Assistant adapters](docs/home-assistant.md)
-remain read-only by default. The CLI uses synthetic chargers exclusively.
+**Phase 5 · Read one outlet in Home Assistant.** [Build and install the
+custom integration](docs/installation.md) to display an OCPP or Matter EVSE
+outlet. It observes existing entities without sending commands. The CLI
+continues to use simulated chargers exclusively.
 
 ## Try it locally
 
@@ -75,8 +76,8 @@ flowchart TB
 
 Choose one active control path per charger. The controller resolves user
 intent and budgets. The backend owns the connection, queue and final checks.
-Home Assistant could expose either a dedicated entity or existing entities
-grouped by role. This draft leaves that choice open.
+The read-only prototype groups standard sensors and binary sensors on one
+device per outlet. The diagram shows the proposed control path for future work.
 
 ## Read the draft
 
@@ -91,6 +92,7 @@ grouped by role. This draft leaves that choice open.
 2. **Simulation** — available now. Test queued sends, delayed replies and session changes with Python and the JSON CLI.
 3. **Home Assistant** — [OCPP and Matter adapters](src/chargeutils/home_assistant.py) with a [shared HA Core test](integration_tests/ha_core.py).
 4. **Energy management** — [one decision and feedback cycle](src/chargeutils/energy.py) with three input formats.
+5. **Read-only HA integration** — [install and verify one outlet](docs/installation.md).
 
 ## Open discussions
 
