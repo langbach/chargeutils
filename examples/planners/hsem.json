@@ -1,0 +1,5 @@
+{
+  "entity_id": "sensor.hsem_ev_charger_current_limit",
+  "state": "10",
+  "attributes": {"unit_of_measurement": "A", "phase_topology": "three_phase_balanced"}
+}

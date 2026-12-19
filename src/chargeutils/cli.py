@@ -8,12 +8,14 @@ from dataclasses import asdict
 from datetime import datetime, timedelta
 from typing import Any
 
+from . import energy
 from .checks import Evidence, observe_limit
 from .model import (
     Action,
     Capabilities,
     Command,
     Context,
+    DeclinedBudget,
     Outcome,
     Reason,
     Result,
@@ -148,10 +150,85 @@ def _parser() -> argparse.ArgumentParser:
     demo.add_argument(
         "--profile", choices=list(Profile), type=Profile, default=Profile.OCPP
     )
+    negotiate = sub.add_parser(
+        "negotiate",
+        help="Replay a single planner input from stdin against the simulator",
+    )
+    negotiate.add_argument("source", choices=list(energy.Source), type=energy.Source)
+    negotiate.add_argument(
+        "--profile", choices=list(Profile), type=Profile, default=Profile.OCPP
+    )
+    negotiate.add_argument("--phases", choices=[1, 3], type=int, default=3)
+    negotiate.add_argument("--volts", type=int, default=230)
     return parser
 
 
+async def _negotiate(args: argparse.Namespace) -> int:
+    data = json.load(sys.stdin, object_pairs_hook=_unique)
+    if not isinstance(data, dict):
+        raise ValueError("Expected one sample object")
+    now = utcnow()
+    window = timedelta(seconds=30)
+    supply = energy.Supply(args.phases, args.volts)
+
+    def message(item: Document) -> energy.Message:
+        return energy.Message(item["topic"], item["payload"], now, item["retained"])
+
+    if args.source is energy.Source.HSEM:
+        if data["entity_id"] != "sensor.hsem_ev_charger_current_limit":
+            raise ValueError("Expected the primary HSEM current-limit sensor")
+        ceiling = energy.hsem(data["state"], data["attributes"], supply)
+    elif args.source is energy.Source.OPENEMS:
+        ceiling = energy.openems(
+            message(data),
+            channel="edge/edge0/channel/evcs0/SetChargePowerLimit",
+            now=now,
+            max_age=window,
+        )
+    else:
+        ceiling = energy.evcc(
+            message(data["enable"]),
+            message(data["maxcurrent"]) if "maxcurrent" in data else None,
+            supply,
+            prefix="lab/1/set",
+            now=now,
+            max_age=window,
+        )
+
+    sim = Simulator(args.profile)
+    manager = energy.ExternalManager(
+        ceiling, sim.context, revision=1, expires_at=now + window
+    )
+    feedback = await energy.negotiate(sim, sim.target, manager, now=now)
+    if feedback is None or feedback.observation is None:
+        return 1
+    result = feedback.decision
+    evidence = Evidence.UNKNOWN
+    if isinstance(result, DeclinedBudget):
+        outcome = Outcome.NOT_SENT
+    else:
+        outcome = result.outcome
+        evidence = observe_limit(
+            result, feedback.observation, now=utcnow(), max_age=window
+        )
+    _emit(
+        "feedback",
+        sim.profile,
+        source=ceiling.source,
+        budget_w=ceiling.watts,
+        input_reason=ceiling.detail,
+        outcome=outcome,
+        reason=result.reason,
+        evidence=evidence,
+        actions=[cmd.action for cmd in sim.sent],
+        telemetry=energy.telemetry(ceiling.source, feedback.observation),
+    )
+    return 0 if outcome is Outcome.ACCEPTED else 1
+
+
 async def _run(args: argparse.Namespace) -> int:
+    if args.op == "negotiate":
+        return await _negotiate(args)
     if args.op == "replay":
         sim = Simulator(args.profile)
         older, newer = await replay(sim, reconnect=args.reconnect)

@@ -1,13 +1,15 @@
 """Optional exercise with a real HA state machine and synthetic service handlers."""
 
 import asyncio
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 from homeassistant.core import HomeAssistant, ServiceCall
 
+from chargeutils.energy import ExternalManager, Supply, hsem, negotiate
 from chargeutils.home_assistant import Handoff, MatterAdapter, OcppAdapter
-from chargeutils.model import Action, Target
+from chargeutils.model import Action, DeclinedBudget, Reason, Target
 
 
 @pytest.mark.parametrize("backend", ["ocpp", "matter_read", "matter_number"])
@@ -72,6 +74,23 @@ async def exercise(hass: HomeAssistant, backend: str) -> None:
     before = await adapter.snapshot(target)
     assert before.charging and before.connected
     assert before.current_limit_ma == 12000
+    # An automated budget cannot fall through to the manual control path.
+    ceiling = hsem(
+        "10",
+        {"unit_of_measurement": "A", "phase_topology": "three_phase_balanced"},
+        Supply(3, 230),
+    )
+    manager = ExternalManager(
+        ceiling,
+        before.context,
+        revision=1,
+        expires_at=before.observed_at + timedelta(seconds=30),
+    )
+    report = await negotiate(adapter, target, manager, now=before.observed_at)
+    assert report and report.decision == DeclinedBudget(
+        manager.budget, Reason.UNGUARDED
+    )
+    assert not calls
     result = await adapter.request_current(before.context, 10000)
     if backend == "matter_read":
         assert result is Handoff.NOT_SENT

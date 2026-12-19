@@ -1,0 +1,5 @@
+{
+  "topic": "edge/edge0/channel/evcs0/SetChargePowerLimit",
+  "payload": "6900",
+  "retained": false
+}

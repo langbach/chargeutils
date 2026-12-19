@@ -1,0 +1,4 @@
+{
+  "enable": {"topic": "lab/1/set/enable", "payload": "true", "retained": false},
+  "maxcurrent": {"topic": "lab/1/set/maxcurrent", "payload": "10", "retained": false}
+}

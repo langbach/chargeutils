@@ -6,10 +6,9 @@ chargeutils explores a common Python interface for EV charging. An outlet can be
 connected, enabled and still drawing zero watts. The interface keeps those facts
 separate and lets an optional home energy manager propose a temporary power budget.
 
-**Phase 3 · Home Assistant adapters.** [Use the same Python API for OCPP
-and Matter EVSE](docs/home-assistant.md). The adapters run inside Home
-Assistant and default to read-only. The CLI remains simulator-only.
-Both the API and JSON format are experimental.
+**Phase 4 · Energy manager experiments.** Compare HSEM, OpenEMS and evcc
+decisions with the same simulated outlet. [Home Assistant adapters](docs/home-assistant.md)
+remain read-only by default. The CLI uses synthetic chargers exclusively.
 
 ## Try it locally
 
@@ -40,6 +39,21 @@ though the transaction ID is reused. Both runs send only 6,900 W.
 
 [Simulator guide](docs/simulator.md) · [Queue implementation](src/chargeutils/simulator.py)
 · [Pure Python example](examples/budget.py)
+
+## Compare three energy managers
+
+From the repository root, replay one decision at a time.
+
+```sh
+evchargectl negotiate hsem < examples/planners/hsem.json
+evchargectl negotiate openems < examples/planners/openems.json
+evchargectl negotiate evcc --profile matter < examples/planners/evcc.json
+```
+
+All three examples request 6,900 W on the simulated outlet. Each response
+separates the command outcome from the measured power. See the
+[energy manager guide](docs/energy.md) for what was tested with upstream
+software and how to reproduce the MQTT exchange.
 
 ## Proposed architecture
 
@@ -76,7 +90,7 @@ grouped by role. This draft leaves that choice open.
 1. **Contracts** — typed draft and executable checks.
 2. **Simulation** — available now. Test queued sends, delayed replies and session changes with Python and the JSON CLI.
 3. **Home Assistant** — [OCPP and Matter adapters](src/chargeutils/home_assistant.py) with a [shared HA Core test](integration_tests/ha_core.py).
-4. **Energy management** — test budget negotiation and feedback with external systems.
+4. **Energy management** — [one decision and feedback cycle](src/chargeutils/energy.py) with three input formats.
 
 ## Open discussions
 
