@@ -6,9 +6,10 @@ chargeutils explores a common Python interface for EV charging. An outlet can be
 connected, enabled and still drawing zero watts. The interface keeps those facts
 separate and lets an optional home energy manager propose a temporary power budget.
 
-**Phase 2 · Simulator and CLI.** The Python API and JSON format are experimental.
-All commands run locally against synthetic data. There is no live charging,
-Home Assistant connection or implementation of either protocol.
+**Phase 3 · Home Assistant adapters.** [Use the same Python API for OCPP
+and Matter EVSE](docs/home-assistant.md). The adapters run inside Home
+Assistant and default to read-only. The CLI remains simulator-only.
+Both the API and JSON format are experimental.
 
 ## Try it locally
 
@@ -74,7 +75,7 @@ grouped by role. This draft leaves that choice open.
 
 1. **Contracts** — typed draft and executable checks.
 2. **Simulation** — available now. Test queued sends, delayed replies and session changes with Python and the JSON CLI.
-3. **Home Assistant** — compare OCPP and Matter using the same automation.
+3. **Home Assistant** — [OCPP and Matter adapters](src/chargeutils/home_assistant.py) with a [shared HA Core test](integration_tests/ha_core.py).
 4. **Energy management** — test budget negotiation and feedback with external systems.
 
 ## Open discussions

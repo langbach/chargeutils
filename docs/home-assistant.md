@@ -1,0 +1,125 @@
+# Home Assistant adapters
+
+These are Python adapters for a host integration running on the Home Assistant
+event loop. They use `hass.states.get` and, with explicit opt-in,
+`hass.services.async_call`. Installing the package alone creates no HA entities,
+services or automations. There is no HACS component, discovery or network client.
+The command-line simulator always runs independently.
+
+## Read one outlet
+
+Create a long-lived adapter for each physical outlet. The following examples
+use placeholder entity IDs. Select the actual entities from the same device
+and outlet in HA. The caller is responsible for matching their identity.
+
+```python
+from chargeutils.home_assistant import OcppAdapter, MatterAdapter
+from chargeutils.model import Target
+
+ocpp = OcppAdapter(
+    hass,
+    Target("garage", "1"),
+    status="sensor.garage_status_connector",
+    session_current="number.garage_session_current_limit",
+    charge_control="switch.garage_charge_control",
+    power="sensor.garage_power",
+)
+
+matter = MatterAdapter(
+    hass,
+    Target("driveway", "1"),
+    plug="binary_sensor.driveway_plug",
+    supply="binary_sensor.driveway_charging_enabled",
+    charging="binary_sensor.driveway_charging",
+    current_limit="sensor.driveway_user_maximum_charge_current",
+    charge_control="switch.driveway_charging",
+)
+
+for adapter in (ocpp, matter):
+    reading = adapter.read()
+    state = reading.snapshot
+    print(state.connected, state.enabled, state.charging, state.current_limit_ma)
+    print(reading.adjustable_current, reading.reported_power_w)
+```
+
+The same snapshot is available through `await adapter.snapshot(adapter.target)`.
+Each adapter addresses one outlet. Station targets are rejected. Recreating
+an adapter invalidates earlier contexts.
+
+| Role | OCPP | Matter EVSE |
+| --- | --- | --- |
+| Vehicle and charging state | Connector status. Suspended means connected and idle. Preparing alone cannot prove connection. | Plug and charging binary sensors |
+| Permission | Unknown. A transaction control switch does not establish permission. | Supply enabled binary sensor |
+| Current | Confirmed session value with transaction ID and charger generation | User maximum current sensor, or an explicitly mapped writable number if available |
+| Session identity | Reported transaction ID and observed generation | No inferred transaction ID. Plug transitions change the local context. |
+
+A display-only power reading in W or kW appears as `reported_power_w`.
+The stricter `snapshot.power_w` requires an ISO 8601 `source_timestamp`
+attribute with a UTC offset, observed since the adapter established its current
+context and no later than the read. This is an optional convention for a
+host-provided sensor. Most standard sensors lack it. HA state update times
+cannot establish the age of the underlying sample.
+
+## Manual service calls
+
+By default, both manual request methods return `Handoff.NOT_SENT`.
+For a user-operated control, explicitly pass `allow_manual=True` to the
+constructor. Check the entity mapping first. A request can affect a real
+charger when the host connects to real devices.
+
+```python
+async def request_ten_amps(adapter):
+    reading = adapter.read()
+    limits = reading.adjustable_current
+    if limits is None or not limits.permits(10_000):
+        return "unavailable"
+    return await adapter.request_current(reading.snapshot.context, 10_000)
+```
+
+- `request_current` takes positive integer milliamps. It checks HA's current
+  min, max and step, converts to the entity's A or mA unit and calls
+  `number.set_value`. No implicit phase or voltage assumptions.
+- `request_switch(context, Action.START)` and `Action.STOP` target the
+  configured charge control switch. Check `snapshot.capabilities.actions`
+  for currently available switch operations. These describe device capabilities
+  even when manual writes are disabled.
+- Requests recheck the observed context and capabilities under a per-adapter
+  lock. `HA_COMPLETED` means the HA service returned. Only the charger can
+  confirm acceptance. An exception yields `UNKNOWN` without retry.
+- A manual call can still race with a session change after HA receives it.
+  State polling can miss reconnects. Neither adapter offers guarded dispatch.
+  The common `Charger.apply` path always returns `NOT_SENT`. Automated watt
+  budgets require a backend capable of checking the session, revision and
+  deadline at actual transmission.
+
+### Mapping limits
+
+**[lbbrhzn/ocpp v0.15.0](https://github.com/lbbrhzn/ocpp/blob/v0.15.0/custom_components/ocpp/number.py)**
+uses a connector's Session Current Limit. The adapter reads `confirmed_current`
+instead of the optimistic slider position. It requires a transaction and
+charger generation to write that number. Keep station Maximum Current,
+default profiles and availability switches out of the mapping. The adapter
+never falls back to the station-wide [managed charge rate](https://github.com/lbbrhzn/ocpp/blob/v0.15.0/custom_components/ocpp/services.yaml).
+
+**[Matter in HA Core 2026.12.2](https://github.com/home-assistant/core/blob/2026.12.2/homeassistant/components/matter/sensor.py#L1868-L1878)**
+exposes the user maximum current as a sensor. Mapping a sensor can never
+enable a write. The writable number scenario is a [proposed feature](https://github.com/home-assistant/core/pull/198697).
+Start is disabled by default because the [2026.12.2 switch](https://github.com/home-assistant/core/blob/2026.12.2/homeassistant/components/matter/switch.py#L516-L525)
+requests a zero maximum. Set `start_supported=True` only after verifying the
+[fix](https://github.com/home-assistant/core/pull/198668) on the installed host.
+No discharge control is provided.
+
+## Reproduce the HA Core checks
+
+Use a separate Python 3.14.2+ environment for this optional suite.
+
+```sh
+python -m pip install . pytest homeassistant==2026.12.2
+python -m pytest integration_tests/ha_core.py
+```
+
+The [shared scenario](../integration_tests/ha_core.py) creates an isolated HA
+state machine and service registry, registers recording handlers and supplies
+synthetic states. It exercises OCPP, read-only Matter and a prospective
+writable Matter number. It does not load either device integration or send
+commands to hardware.
