@@ -15,9 +15,9 @@ pytestmark = pytest.mark.usefixtures("enable_custom_integrations")
 @pytest.fixture(autouse=True)
 def install(tmp_path, monkeypatch):
     archive = tmp_path / "integration.zip"
-    build(archive)
+    build(archive, marketplace=True)
     with ZipFile(archive) as package:
-        package.extractall(tmp_path)
+        package.extractall(tmp_path / "custom_components/chargeutils")
     monkeypatch.syspath_prepend(str(tmp_path))
     import custom_components
 
