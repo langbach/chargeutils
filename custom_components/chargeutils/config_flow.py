@@ -29,6 +29,20 @@ PROFILE_OPTIONS = ["unknown", "W", "A"]
 PHASE_OPTIONS = ["unknown", "1", "3"]
 
 
+def _selection_changed(flow, entries, selected):
+    """Pin registry IDs across a form. A reused entity name is a new choice."""
+    current = {item.entity_id: item.id for item in entries}
+    shown = getattr(flow, "_shown_ids", {})
+    flow._shown_ids = current
+    return any(
+        entity
+        and entity in current
+        and entity in shown
+        and shown[entity] != current[entity]
+        for entity in selected
+    )
+
+
 class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Select the backend, then the outlet and its measurements."""
 
@@ -59,6 +73,8 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
         }
         if not sources:
             return self.async_abort(reason="no_outlet")
+        if _selection_changed(self, sources.values(), [(user_input or {}).get(role)]):
+            return self.async_abort(reason="device_changed")
         errors = {}
         if user_input is not None:
             if source := sources.get(user_input[role]):
@@ -93,6 +109,9 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
             and not item.disabled
             and item.id != self.primary.id
         }
+        selected = [(user_input or {}).get(key) for key in FIELDS[self.backend]]
+        if _selection_changed(self, candidates.values(), selected):
+            return self.async_abort(reason="device_changed")
         role = PRIMARY[self.backend][0]
         sources = {role: self.primary.id}
         schema = {}
@@ -159,6 +178,21 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
             and not item.disabled
             and item.id not in set(sources.values())
         }
+        selected = [(user_input or {}).get(key) for key in CONTROL_FIELDS[backend]]
+        # A saved guard is checked against its persisted ID below.
+        proposed_guard = (user_input or {}).get("manual_guard")
+        if proposed_guard != (entry.options or {}).get("manual_guard"):
+            selected.append(proposed_guard)
+        offered = (
+            item
+            for item in registry.entities.values()
+            if item.entity_id in candidates or item.domain in GUARD_DOMAINS
+        )
+        if (
+            _selection_changed(self, offered, selected)
+            and user_input.get("manual_enabled") is True
+        ):
+            return self.async_abort(reason="device_changed")
         existing_ids = {
             item.entity_id
             for uid in sources.values()

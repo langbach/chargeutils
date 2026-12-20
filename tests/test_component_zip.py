@@ -2167,3 +2167,64 @@ def test_conflicting_profile_cannot_hide_a_future_watt_report(
         assert outlet.adapter.read().limit_source_at == now
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "role", ["power_limit", "charge_control", "manual_guard", "unchanged"]
+)
+def test_open_options_pin_registry_identity(
+    built_component: tuple[Path, Any], role: str
+) -> None:
+    from dataclasses import replace
+
+    async def run() -> None:
+        hass = FakeHomeAssistant()
+        ents = _setup_matter_device(hass, "carport")
+        power = hass.entity_registry.add(
+            FakeRegistryEntry(
+                "meter-a",
+                "number.carport_limit",
+                "number",
+                "matter",
+                "limit-a",
+                "carport",
+                translation_key="evse_user_max_charge_power",
+            )
+        )
+        entry = FakeConfigEntry(
+            entry_id="port",
+            unique_id=ents["plug"].id,
+            title="Carport",
+            data={
+                "backend": "matter",
+                "device": "carport",
+                "sources": {"plug": ents["plug"].id},
+            },
+            options={"control_sources": {"power_limit": power.id}},
+        )
+        flow = importlib.import_module("custom_components.chargeutils.config_flow")
+        options = flow.ChargeutilsFlow.async_get_options_flow(entry)
+        options.hass = hass
+        options.config_entry = entry
+        assert (await options.async_step_init())["type"] == "form"
+        selected = {
+            "manual_guard": GUARD,
+            "power_limit": power.entity_id,
+            "charge_control": ents["charge_control"].entity_id,
+        }
+        if role != "unchanged":
+            original = hass.entity_registry.async_get(selected[role])
+            assert original is not None
+            del hass.entity_registry.entities[original.id]
+            hass.entity_registry.add(
+                replace(original, id="new-id", unique_id="replacement")
+            )
+        result = await options.async_step_init({"manual_enabled": True, **selected})
+        if role == "unchanged":
+            assert result["data"]["control_sources"]["power_limit"] == power.id
+        else:
+            assert result == {"type": "abort", "reason": "device_changed"}
+            assert entry.options["control_sources"]["power_limit"] == power.id
+        assert not hass.services.calls
+
+    asyncio.run(run())
