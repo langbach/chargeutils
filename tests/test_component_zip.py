@@ -1999,3 +1999,42 @@ def test_missed_guard_transition_and_closed_outlet(
         assert not hass.services.calls
 
     asyncio.run(run())
+
+
+def test_watt_metadata_cannot_replace_operator_confirmation(
+    built_component: tuple[Path, Any],
+) -> None:
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1], None)
+        result = await outlet.async_request_power(7000)
+        assert not hass.services.calls
+        assert result.state == "not_sent"
+        assert result.reason == "unknown_profile_type"
+
+    asyncio.run(run())
+
+
+def test_delayed_disconnect_invalidates_queued_request(
+    built_component: tuple[Path, Any],
+) -> None:
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1])
+        hass.services.gate.clear()
+        first = asyncio.create_task(outlet.async_request_power(6900))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(outlet.async_request_power(5520))
+        await asyncio.sleep(0)
+        status = outlet.ids["status"]
+        for state in (
+            types.SimpleNamespace(state="Available"),
+            hass.states.require(status),
+        ):
+            hass.bus.fire("state_changed", {"entity_id": status, "new_state": state})
+        hass.services.gate.set()
+        result = await first
+        assert (await second).state == "not_sent"
+        assert len(hass.services.calls) == 1
+        assert result.verdict.value == "context_changed"
+        assert not outlet.manual_armed
+
+    asyncio.run(run())

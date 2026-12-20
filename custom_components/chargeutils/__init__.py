@@ -350,6 +350,23 @@ class Outlet(DataUpdateCoordinator):
 
     @callback
     def refresh_states(self, event=None):
+        # A queued event can describe a disconnect already hidden by a reconnect.
+        if event is not None and "new_state" in event.data:
+            source = event.data.get("entity_id")
+            if source and source in (self.ids.get("status"), self.ids.get("plug")):
+                reported = event.data["new_state"]
+                current = self.hass.states.get(source)
+                if (
+                    reported is None
+                    or current is None
+                    or reported.state != current.state
+                ):
+                    if self._window and self.last_record:
+                        self.last_record = replace(
+                            self.last_record, verdict=Verdict.CONTEXT_CHANGED
+                        )
+                    self._stop_observing()
+                    self.set_manual_armed(False)
         if self.manual_armed and not self._same_handover():
             self.set_manual_armed(False)
         reading = self.adapter.read() if self.adapter else None
@@ -389,7 +406,7 @@ class Outlet(DataUpdateCoordinator):
         if ceiling_w is not None:
             if self.phases not in (1, 3):
                 return "unknown_phases"
-            if reading.profile_type is None:
+            if self.profile_type is None or reading.profile_type is None:
                 return "unknown_profile_type"
             if reading.profile_type is not ProfileType.WATTS:
                 return "not_watt_profile"
@@ -481,7 +498,13 @@ class Outlet(DataUpdateCoordinator):
             )
 
         handoff = Handoff.NOT_SENT
-        if adapter and reading and self.manual_armed and adapter.yielding():
+        if (
+            adapter
+            and reading
+            and self.manual_armed
+            and adapter.yielding()
+            and (ceiling_w is None or self.profile_type is ProfileType.WATTS)
+        ):
             try:
                 handoff = await adapter.dispatch(
                     reading.snapshot.context,
