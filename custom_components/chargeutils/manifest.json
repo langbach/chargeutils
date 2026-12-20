@@ -1,6 +1,7 @@
 {
   "domain": "chargeutils",
   "name": "Chargeutils",
+  "categories": ["energy.ev_charging"],
   "codeowners": ["@langbach"],
   "config_flow": true,
   "documentation": "https://github.com/langbach/chargeutils/blob/main/docs/installation.md",

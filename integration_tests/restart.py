@@ -1,6 +1,8 @@
 """Restart two isolated HA Core instances with the same config directory."""
 
 import asyncio
+import json
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -73,14 +75,39 @@ async def run(path, first):
         await hass.async_stop(force=True)
 
 
-if __name__ == "__main__":
+def boot(path, stage):
+    """Use a fresh HA process so imports cannot survive the package change."""
+    subprocess.run(
+        [sys.executable, "-m", "integration_tests.restart", str(path), stage],
+        check=True,
+        timeout=90,
+    )
+    return json.loads((path / f"{stage}.json").read_text())
+
+
+def check_restart():
     with tempfile.TemporaryDirectory() as d:
         p = Path(d)
         build(p / "build.zip")
         with ZipFile(p / "build.zip") as archive:
             archive.extractall(p)
-        sys.path.insert(0, d)
-        before = asyncio.run(run(p, True))
-        after = asyncio.run(run(p, False))
+        before = boot(p, "manual")
+        component = p / "custom_components/chargeutils"
+        component.rename(p / "previous")
+        build(p / "chargeutils.zip", marketplace=True)
+        with ZipFile(p / "chargeutils.zip") as archive:
+            archive.extractall(component)
+        after = boot(p, "marketplace")
         assert before == after
         print("Stable after restart", after)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 1:
+        check_restart()
+    else:
+        directory, stage = sys.argv[1:]
+        assert stage in {"manual", "marketplace"}
+        sys.path.insert(0, directory)
+        identity = asyncio.run(run(Path(directory), stage == "manual"))
+        (Path(directory) / f"{stage}.json").write_text(json.dumps(identity))
