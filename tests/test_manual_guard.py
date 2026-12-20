@@ -183,3 +183,24 @@ def test_matter_telemetry_cannot_grant_permission(role: str) -> None:
             supply="binary_sensor.enabled",
             manual_guard="binary_sensor." + role,
         )
+
+
+@pytest.mark.parametrize("observed", [True, False])
+def test_guard_recovery_requires_new_manual_permission(observed: bool) -> None:
+    ha = FakeHA()
+    guard = "input_boolean.manual"
+    ha.states[guard] = FakeState("on")
+    adapter = guarded_ocpp(ha)
+    ctx = adapter.read().snapshot.context
+    assert asyncio.run(adapter.request_current(ctx, 10000)) is Handoff.HA_COMPLETED
+    ha.states[guard] = FakeState("off")
+    if observed:
+        assert asyncio.run(adapter.request_current(ctx, 9000)) is Handoff.NOT_SENT
+        adapter.set_manual(True)
+    ha.states[guard] = FakeState("on")
+    assert asyncio.run(adapter.request_current(ctx, 9000)) is Handoff.NOT_SENT
+    assert not adapter.allow_manual
+    assert len(ha.services.calls) == 1
+    adapter.set_manual(True)
+    assert asyncio.run(adapter.request_current(ctx, 9000)) is Handoff.HA_COMPLETED
+    assert len(ha.services.calls) == 2

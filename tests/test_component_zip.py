@@ -257,6 +257,7 @@ class FakeHomeAssistant:
     timer: tuple[float, Callable[[datetime], None]] | None = None
 
     def __init__(self) -> None:
+        self.saved: dict[str, Any] = {}
         self.bus = FakeBus()
         self.states = FakeStates(self.bus)
         self.services = FakeServices()
@@ -315,6 +316,29 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
     dr = types.ModuleType("homeassistant.helpers.device_registry")
     event_mod = types.ModuleType("homeassistant.helpers.event")
     selector = types.ModuleType("homeassistant.helpers.selector")
+    storage = types.ModuleType("homeassistant.helpers.storage")
+
+    class Store:
+        def __init__(
+            self, hass: FakeHomeAssistant, version: int, key: str, *, private: bool
+        ):
+            self.files = hass.saved
+            self.key = key
+
+        async def async_load(self) -> Any:
+            return self.files.get(self.key)
+
+        async def async_save(self, data: Any) -> None:
+            self.files[self.key] = data
+
+        def async_delay_save(self, fn: Any, delay: int) -> None:
+            self.files[self.key] = fn()
+
+        async def async_remove(self) -> None:
+            self.files.pop(self.key, None)
+
+    storage.Store = Store  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.storage", storage)
     coord_mod = types.ModuleType("homeassistant.helpers.update_coordinator")
     components = types.ModuleType("homeassistant.components")
     sensor_mod = types.ModuleType("homeassistant.components.sensor")
@@ -2256,5 +2280,71 @@ def test_rearming_cannot_authorize_work_from_before_rearm(
         assert len(hass.services.calls) == 1
         assert (await outlet.async_request_power(5520)).sent_watts == 5520
         assert len(hass.services.calls) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_start_rejects_reuse_after_reload(
+    built_component: tuple[Path, Any], conflict: bool
+) -> None:
+    async def run() -> None:
+        c = built_component[1]
+        h, o, _ = await armed_outlet(c)
+        tx = 43 if conflict else 42
+        attrs = dict(h.states.require(POWER).attributes, transaction_id=tx)
+        if conflict:
+            h.states.set(POWER, "6900", attrs, fire=False)
+            await h.config_entries.async_reload(o.entry.entry_id)
+            o = o.entry.runtime_data
+        h.states.remove(POWER)
+        h.states.remove(o.ids["session_current"])
+        h.states.set(o.ids["status"], "Preparing")
+        h.states.set(o.ids["charge_control"], "off")
+        await h.config_entries.async_reload(o.entry.entry_id)
+        o = o.entry.runtime_data
+        now = datetime.now(UTC)
+        o._clock = lambda: now
+        o.set_manual_armed(True)
+        assert (await o.async_request_switch(c.Action.START)).state == "pending"
+        now += timedelta(seconds=2)
+        h.states.set(POWER, "6900", attrs, last_changed=now, last_updated=now)
+        now += timedelta(seconds=2)
+        h.states.set(
+            o.ids["status"],
+            "Charging",
+            {"source_timestamp": now.isoformat()},
+            last_changed=now,
+        )
+        assert o.evaluate_last_request().state == "context_changed"
+        assert o.last_record.bound_session_id is None
+
+    asyncio.run(run())
+
+
+def test_full_session_history_blocks_start_after_reload(
+    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        c = built_component[1]
+        monkeypatch.setattr(c, "MAX_SESSIONS", 2)
+        h, o, _ = await armed_outlet(c)
+        o._remember("43")
+        o._remember("44")
+        assert o._seen_sessions == {"42", "43"}
+        h.states.remove(POWER)
+        h.states.remove(o.ids["session_current"])
+        h.states.set(o.ids["status"], "Preparing")
+        h.states.set(o.ids["charge_control"], "off")
+        await h.config_entries.async_reload(o.entry.entry_id)
+        o = o.entry.runtime_data
+        o.set_manual_armed(True)
+        assert (
+            await o.async_request_switch(c.Action.START)
+        ).reason == "session_history_full"
+        assert not h.services.calls
+        assert await c.async_unload_entry(h, o.entry)
+        await c.async_remove_entry(h, o.entry)
+        assert not h.saved
 
     asyncio.run(run())

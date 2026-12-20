@@ -69,6 +69,11 @@ async def run(path, first):
         await hass.async_block_till_done()
         assert all(hass.states.get(x.entity_id).state == "on" for x in sensors)
         identity = (entry.entry_id, sorted(x.entity_id for x in sensors))
+        if first:
+            entry.runtime_data._remember("42")
+        else:
+            assert "42" in entry.runtime_data._seen_sessions
+            assert not entry.runtime_data.manual_armed
         assert await hass.config_entries.async_unload(entry.entry_id)
         return identity
     finally:

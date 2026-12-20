@@ -347,6 +347,7 @@ class Reading:
     status_changed_at: datetime | None = None
     transaction_at: datetime | None = None
     transaction_conflict: bool = False
+    connection_epoch: str | None = None
 
 
 def _utcnow() -> datetime:
@@ -411,11 +412,13 @@ class Adapter:
         self._profile_type = parsed_profile
         self._permission_epoch = 0
         self._guard_since: datetime | None = None
-        self._manual = allow_manual is True
+        self._manual = False
         self._guard = manual_guard
+        self.set_manual(allow_manual)
         self._clock = clock
         self._lock = asyncio.Lock()
         self._future: dict[str, datetime] = {}
+        self._connection_epoch: str | None = None
         self._identity: tuple[object, ...] | None = None
         self._since = self._clock()
 
@@ -425,9 +428,10 @@ class Adapter:
 
     def set_manual(self, enabled: bool) -> None:
         """Toggle runtime manual enablement without resetting session identity."""
-        if self._manual != (enabled is True):
+        armed = enabled is True and self._live_guard() is not None
+        if self._manual != armed:
             self._permission_epoch += 1
-        self._manual = enabled is True
+        self._manual = armed
 
     @property
     def phases(self) -> int | None:
@@ -542,6 +546,7 @@ class Adapter:
             and self._power_limit is not None
             and self._power_limit.startswith("number.")
             and self._phases in (1, 3)
+            and self._profile_type is ProfileType.WATTS
             and effective_profile is ProfileType.WATTS
             and not profile_conflict
             and not _invalid_purpose(power_limit)
@@ -603,6 +608,7 @@ class Adapter:
             read_at=now,
             transaction_at=transaction_at,
             transaction_conflict=transaction_conflict,
+            connection_epoch=self._connection_epoch,
             limit_changed_at=_changed_at(limit_entity)
             if state_limits and channel not in self._future
             else None,
@@ -640,6 +646,7 @@ class Adapter:
         if since != self._guard_since:
             self._permission_epoch += 1
             self._guard_since = since
+            self._manual = False
         return since
 
     def _permission(self) -> tuple[int, datetime] | None:
@@ -659,6 +666,7 @@ class Adapter:
         current_reading = reading if reading is not None else self.read()
         if (
             self._phases not in (1, 3)
+            or self._profile_type is not ProfileType.WATTS
             or current_reading.profile_type is not ProfileType.WATTS
             or current_reading.adjustable_power is None
         ):
@@ -780,7 +788,7 @@ def _ocpp_session_meta(
         tx is not None and (type(tx) not in (int, str) or not str(tx).strip())
     ) or (generation is not None and (type(generation) is not int or generation < 0))
     return (
-        str(tx) if tx is not None and not malformed else None,
+        str(tx).strip() if tx is not None and not malformed else None,
         generation,
         present,
         malformed,
@@ -829,6 +837,31 @@ class OcppAdapter(Adapter):
             clock=clock,
         )
         self._status = status
+        self._last_phase: str | None = None
+        self._last_generation: int | None = None
+
+    def _track_connection(
+        self, state: str, generation: int | None, conflict: bool
+    ) -> None:
+        """A transaction may appear mid-connection, including after Preparing."""
+        phase = (
+            "active"
+            if state in ("charging", "occupied", "suspendedev", "suspendedevse")
+            else state
+        )
+        if (
+            self._connection_epoch is None
+            or conflict
+            or phase not in ("preparing", "active")
+            or (phase == "preparing" and self._last_phase != phase)
+            or (
+                self._last_generation is not None
+                and generation != self._last_generation
+            )
+        ):
+            self._connection_epoch = uuid4().hex
+        self._last_phase = phase
+        self._last_generation = generation
 
     def read(self) -> Reading:
         status = self._get(self._status)
@@ -903,6 +936,7 @@ class OcppAdapter(Adapter):
             else None
         )
         valid_gen = generation if type(generation) is int and generation >= 0 else None
+        self._track_connection(state, valid_gen, meta_conflict)
         bound = (
             not meta_conflict
             and (active or state == "occupied")

@@ -152,3 +152,20 @@ state machine and service registry, registers recording handlers and supplies
 synthetic states. It exercises OCPP, read-only Matter and a prospective
 writable Matter number. It does not load either device integration or send
 commands to hardware.
+
+### Manual control and session identity
+
+Enable manual control only after the handover guard is live. If the guard
+changes or disappears, explicitly rearm control. Watt requests also require a
+configured watt profile. An unsent request cannot be confirmed by a state change.
+
+For OCPP, Chargeutils keeps transaction IDs from both session sources in
+Home Assistant storage per config entry, including IDs from conflicting
+reports. A reused ID cannot confirm a new start. The history survives normal
+restarts and reloads. A sudden power loss can interrupt a pending save.
+Removing the entry deletes its history. Manual permission is never restored.
+
+The history holds up to 4,096 distinct IDs of at most 128 characters each.
+If a new ID exceeds either limit or the stored data has an invalid structure,
+manual starts are blocked (`session_history_full`). Monitoring and stop
+requests remain available under their usual conditions.

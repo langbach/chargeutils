@@ -282,35 +282,16 @@ def test_watt_path_respects_hand_over_guard(guard_state: str | None) -> None:
     )
 
     ha2 = FakeHA()
-    if guard_state is not None:
+    adapter2 = watt_ocpp(ha2, include_current=False)
+    ctx = adapter2.read().snapshot.context
+    # Positive control proves this exact TxProfile is usable with permission.
+    assert asyncio.run(adapter2.request_power(ctx, 6900)) is Handoff.HA_COMPLETED
+    if guard_state is None:
+        del ha2.states["input_boolean.manual"]
+    else:
         ha2.states["input_boolean.manual"] = FakeState(guard_state)
-    adapter2 = OcppAdapter(
-        ha2,
-        TARGET,
-        status="sensor.status",
-        session_power="number.session_power",
-        allow_manual=True,
-        manual_guard="input_boolean.manual",
-        phases=3,
-        profile_type=ProfileType.WATTS,
-    )
-    ha2.states["number.session_power"] = FakeState(
-        "11040",
-        {
-            "unit_of_measurement": "W",
-            "min": 4140,
-            "max": 11040,
-            "step": 1,
-            "confirmed_power": 11040,
-            "transaction_id": 42,
-            "charger_generation": 3,
-        },
-    )
-    assert (
-        asyncio.run(adapter2.request_power(adapter2.read().snapshot.context, 6900))
-        is Handoff.NOT_SENT
-    )
-    assert not ha.services.calls and not ha2.services.calls
+    assert asyncio.run(adapter2.request_power(ctx, 6900)) is Handoff.NOT_SENT
+    assert not ha.services.calls and len(ha2.services.calls) == 1
 
 
 def test_matter_watt_path_and_invalid_constructor_args() -> None:
@@ -533,6 +514,19 @@ def test_malformed_transaction_never_authorizes_start(tx: object) -> None:
         asyncio.run(
             adapter.request_switch(adapter.read().snapshot.context, Action.START)
         )
+        is Handoff.NOT_SENT
+    )
+    assert not ha.services.calls
+
+
+def test_live_w_metadata_is_not_operator_permission() -> None:
+    ha = FakeHA()
+    adapter = watt_ocpp(ha, profile_type=None)
+    ha.states["number.session_power"].attributes["charging_rate_unit"] = "W"
+    reading = adapter.read()
+    assert reading.profile_type is ProfileType.WATTS
+    assert (
+        asyncio.run(adapter.request_power(reading.snapshot.context, 7000))
         is Handoff.NOT_SENT
     )
     assert not ha.services.calls

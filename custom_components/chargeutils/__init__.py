@@ -13,6 +13,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
@@ -103,6 +104,13 @@ class RequestRecord:
         }
 
 
+MAX_SESSIONS = 4096
+
+
+def _history_store(hass, entry):
+    return Store(hass, 1, f"{DOMAIN}.sessions.{entry.entry_id}", private=True)
+
+
 class Outlet(DataUpdateCoordinator):
     """Observe the selected registry IDs even when entity names change.
 
@@ -163,6 +171,57 @@ class Outlet(DataUpdateCoordinator):
         self._cancel_expiry = None
         self._window: ObservationWindow | None = None
         self._seen_sessions: set[str] = set()
+        self._history = (
+            _history_store(hass, entry) if "status" in self.sources else None
+        )
+        self._history_dirty = False
+        self._history_full = False
+
+    async def restore_sessions(self):
+        if self._history is None:
+            return
+        saved = await self._history.async_load()
+        if saved is None:
+            return
+        if (
+            not isinstance(saved, dict)
+            or not isinstance(saved.get("ids"), list)
+            or len(saved["ids"]) > MAX_SESSIONS
+            or not all(isinstance(s, str) and 0 < len(s) <= 128 for s in saved["ids"])
+        ):
+            self._history_full = True
+            return
+        self._seen_sessions.update(saved["ids"])
+        self._history_full = saved.get("full") is not False
+
+    def _history_data(self):
+        return {"ids": sorted(self._seen_sessions), "full": self._history_full}
+
+    def _remember(self, tx):
+        if self._history is None or self._history_full or type(tx) not in (int, str):
+            return
+        session = str(tx).strip()
+        if not session or session in self._seen_sessions:
+            return
+        # Never evict an ID and subsequently treat it as proof of a new START.
+        if len(self._seen_sessions) >= MAX_SESSIONS or len(session) > 128:
+            self._history_full = True
+        else:
+            self._seen_sessions.add(session)
+        self._history_dirty = True
+        data = self._history_data()
+        self._history.async_delay_save(lambda: data, 0)
+
+    async def flush_sessions(self):
+        if self._history_dirty:
+            await self._history.async_save(self._history_data())
+
+    def _remember_sources(self):
+        # Even conflicting, partial and restored reports rule out a fresh ID.
+        for role in ("session_current", "session_power"):
+            entity = self.ids.get(role)
+            if entity and (state := self.hass.states.get(entity)):
+                self._remember(state.attributes.get("transaction_id"))
 
     @property
     def all_sources(self) -> dict[str, str]:
@@ -389,6 +448,9 @@ class Outlet(DataUpdateCoordinator):
             self.ids.get("session_current"),
         ):
             return False
+        for key in ("old_state", "new_state"):
+            if state := event.data.get(key):
+                self._remember(state.attributes.get("transaction_id"))
         if (
             reported is None
             or reported.state in ("unknown", "unavailable")
@@ -396,9 +458,6 @@ class Outlet(DataUpdateCoordinator):
         ):
             return True
         attrs = reported.attributes
-        tx = attrs.get("transaction_id")
-        if type(tx) in (str, int) and str(tx).strip():
-            self._seen_sessions.add(str(tx))
         return current is None or any(
             type(attrs.get(key)) is not type(current.attributes.get(key))
             or attrs.get(key) != current.attributes.get(key)
@@ -414,9 +473,7 @@ class Outlet(DataUpdateCoordinator):
             self.set_manual_armed(False)
         reading = self.adapter.read() if self.adapter else None
         if reading is not None:
-            session_id = reading.snapshot.context.session_id
-            if session_id is not None:
-                self._seen_sessions.add(session_id)
+            self._remember_sources()
             if self._window is not None:
                 self._window.observe(
                     sample_from_reading(
@@ -436,6 +493,8 @@ class Outlet(DataUpdateCoordinator):
     ) -> str:
         if not self.manual_configured or self.adapter is None:
             return "not_configured"
+        if action is Action.START and self._history_full:
+            return "session_history_full"
         if not self.adapter.yielding():
             return "guard_not_on"
         if not self.manual_armed:
@@ -502,6 +561,7 @@ class Outlet(DataUpdateCoordinator):
             primary = "status" if "status" in self.sources else "plug"
             if (
                 adapter is not self.adapter
+                or (action is Action.START and self._history_full)
                 or not self._same_handover()
                 or self._resolve_guard(registry) != self._effective_guard
                 or self._resolve_sources(registry, primary) != self.ids
@@ -516,7 +576,9 @@ class Outlet(DataUpdateCoordinator):
                 action=action,
                 milliamps=requested_ma,
                 watts=watts,
-                prior_session_ids=frozenset(self._seen_sessions),
+                prior_session_ids=frozenset(self._seen_sessions)
+                if action is Action.START
+                else frozenset(),
                 charger_generation=before.charger_generation,
                 baseline=sample_from_reading(before, for_action=action is not None),
             )
@@ -549,6 +611,7 @@ class Outlet(DataUpdateCoordinator):
             adapter
             and reading
             and self.manual_armed
+            and not (action is Action.START and self._history_full)
             and adapter.yielding()
             and (ceiling_w is None or self.profile_type is ProfileType.WATTS)
         ):
@@ -647,6 +710,7 @@ async def _async_reload_entry(hass, entry):
 
 async def async_setup_entry(hass, entry):
     outlet = entry.runtime_data = Outlet(hass, entry)
+    await outlet.restore_sessions()
     outlet.bind()
     entry.async_on_unload(outlet.close)
     entry.async_on_unload(
@@ -658,4 +722,13 @@ async def async_setup_entry(hass, entry):
 
 
 async def async_unload_entry(hass, entry):
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        entry.runtime_data.close()
+        await entry.runtime_data.flush_sessions()
+    return unloaded
+
+
+async def async_remove_entry(hass, entry):
+    if entry.data["backend"] == "ocpp":
+        await _history_store(hass, entry).async_remove()

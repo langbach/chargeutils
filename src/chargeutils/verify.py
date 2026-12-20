@@ -32,6 +32,7 @@ class ProtocolStatus(StrEnum):
     REJECTED = "rejected"
     UNKNOWN = "unknown"
     NOT_OBSERVED = "not_observed"
+    NOT_SENT = "not_sent"
 
 
 class PowerEvidence(StrEnum):
@@ -50,7 +51,7 @@ def protocol_status_from_outcome(outcome: Outcome) -> ProtocolStatus:
         Outcome.ACCEPTED: ProtocolStatus.ACCEPTED,
         Outcome.REJECTED: ProtocolStatus.REJECTED,
         Outcome.UNKNOWN: ProtocolStatus.UNKNOWN,
-        Outcome.NOT_SENT: ProtocolStatus.NOT_OBSERVED,
+        Outcome.NOT_SENT: ProtocolStatus.NOT_SENT,
     }[outcome]
 
 
@@ -67,6 +68,7 @@ class Sample:
     changed_at: datetime | None = None
     transaction_at: datetime | None = None
     transaction_conflict: bool = False
+    connection_epoch: str | None = None
 
     def __post_init__(self) -> None:
         for stamp in (
@@ -118,6 +120,7 @@ def sample_from_reading(reading: Reading, *, for_action: bool = False) -> Sample
         charger_generation=reading.charger_generation,
         transaction_at=reading.transaction_at,
         transaction_conflict=reading.transaction_conflict,
+        connection_epoch=reading.connection_epoch,
     )
 
 
@@ -220,6 +223,12 @@ class ObservationWindow:
                 self._baseline = sample
         if self._baseline is not None and self._generation is None:
             self._generation = self._baseline.charger_generation
+        self._connection_epoch = (
+            self._baseline.connection_epoch if self._baseline else None
+        )
+        self._ocpp = bool(
+            self._baseline and isinstance(self._baseline.snapshot, OcppSnapshot)
+        )
         self._reset_evidence()
 
     def _reset_evidence(self) -> None:
@@ -231,7 +240,17 @@ class ObservationWindow:
     def _bind(self, sample: Sample) -> Context | None:
         req = self.request
         ctx = sample.snapshot.context
-        if sample.transaction_conflict:
+        if sample.transaction_conflict or (
+            self._connection_epoch is not None
+            and sample.connection_epoch != self._connection_epoch
+        ):
+            return None
+        if self._ocpp and not isinstance(sample.snapshot, OcppSnapshot):
+            return None
+        if req.expected_session_id is not None and ctx.session_id not in (
+            None,
+            req.expected_session_id,
+        ):
             return None
         if (
             self._generation is not None
@@ -244,14 +263,19 @@ class ObservationWindow:
             return ctx if ctx == req.context else None
         if ctx.target != req.context.target or sample.snapshot.connected is False:
             return None
+        return self._bind_start(sample, ctx)
+
+    def _bind_start(self, sample: Sample, ctx: Context) -> Context | None:
+        req = self.request
         if isinstance(sample.snapshot, OcppSnapshot):
+            self._ocpp = True
             # Recheck the proof even after binding. A replay can keep the same ID.
             if ctx.session_id is None:
                 if self.context != req.context:
                     return None
                 return (
                     self.context
-                    if ctx == req.context or self._generation is not None
+                    if ctx == req.context or self._connection_epoch is not None
                     else None
                 )
             if (
@@ -266,10 +290,7 @@ class ObservationWindow:
             return ctx
         if self.context != req.context or ctx.session_id is None:
             return None
-        if ctx.session_id in self._prior or req.expected_session_id not in (
-            None,
-            ctx.session_id,
-        ):
+        if ctx.session_id in self._prior:
             return None
         return ctx
 
@@ -285,10 +306,9 @@ class ObservationWindow:
         if context is None:
             return
 
-        if (
-            req.action is Action.START
-            and isinstance(sample.snapshot, OcppSnapshot)
-            and context.session_id is None
+        if context.session_id is None and (
+            req.expected_session_id is not None
+            or (req.action is Action.START and self._ocpp)
         ):
             return
 
@@ -342,7 +362,10 @@ class ObservationWindow:
     ) -> Assessment:
         _aware(now)
         req = self.request
-        if ha_reply is Handoff.NOT_SENT:
+        if (
+            ha_reply is Handoff.NOT_SENT
+            or protocol_acceptance is ProtocolStatus.NOT_SENT
+        ):
             verdict = Verdict.UNKNOWN
         elif self.context is None:
             verdict = Verdict.CONTEXT_CHANGED

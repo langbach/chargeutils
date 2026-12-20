@@ -668,3 +668,63 @@ def test_first_observed_generation_pins_a_pending_limit() -> None:
         assess(req, samples, now=T0 + timedelta(seconds=6)).verdict
         is Verdict.CONTEXT_CHANGED
     )
+
+
+def test_unsent_outcome_cannot_be_confirmed_by_matching_state() -> None:
+    req = Request(CTX, T0, T0 + timedelta(seconds=30), watts=6900)
+    result = assess(
+        req,
+        [make_sample(4, offered_w=6900, source_seconds=3)],
+        now=T0 + timedelta(seconds=6),
+        protocol_acceptance=protocol_status_from_outcome(Outcome.NOT_SENT),
+    )
+    assert result.verdict is Verdict.UNKNOWN
+
+
+def test_expected_session_must_arrive_before_confirmation() -> None:
+    req = Request(
+        IDLE_CTX,
+        T0,
+        T0 + timedelta(seconds=30),
+        action=Action.START,
+        expected_session_id="43",
+    )
+    first = make_sample(2, ctx=IDLE_CTX, source_seconds=1)
+    assert (
+        assess(req, [first], now=T0 + timedelta(seconds=3)).verdict is Verdict.PENDING
+    )
+    for tx, expected in [("42", Verdict.CONTEXT_CHANGED), ("43", Verdict.CONFIRMED)]:
+        second = make_sample(5, ctx=Context(TARGET, "b", tx), source_seconds=4)
+        assert (
+            assess(req, [first, second], now=T0 + timedelta(seconds=6)).verdict
+            is expected
+        )
+
+
+def test_known_generation_cannot_bridge_an_unrelated_idle_epoch() -> None:
+    from chargeutils.home_assistant import OcppSnapshot
+
+    req = Request(
+        IDLE_CTX,
+        T0,
+        T0 + timedelta(seconds=30),
+        action=Action.START,
+        charger_generation=3,
+    )
+    observations = []
+    for t, tx in [(1, None), (3, "43")]:
+        now = T0 + timedelta(seconds=t)
+        snap = OcppSnapshot(
+            Context(TARGET, "new", tx),
+            Capabilities(),
+            now,
+            connected=True,
+            charging=True,
+        )
+        observations.append(
+            Sample(snap, charger_generation=3, source_at=now, transaction_at=now)
+        )
+    assert (
+        assess(req, observations, now=T0 + timedelta(seconds=4)).verdict
+        is Verdict.CONTEXT_CHANGED
+    )
