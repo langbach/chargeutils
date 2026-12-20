@@ -151,12 +151,16 @@ def test_adapter_rejects_restored_guard_before_waiting_for_lock() -> None:
         ha.services.gate.clear()
         first = asyncio.create_task(adapter.request_current(ctx, 10000))
         await asyncio.sleep(0)
-        ha.states[guard] = FakeState("on", {"restored": True})
+        queued = asyncio.create_task(adapter.request_current(ctx, 9000))
+        await asyncio.sleep(0)
+        ha.states[guard].attributes["restored"] = True
         second = asyncio.create_task(adapter.request_switch(ctx, Action.STOP))
         await asyncio.sleep(0)
-        ha.states[guard] = FakeState("on")
+        assert second.done()
+        del ha.states[guard].attributes["restored"]
         ha.services.gate.set()
         assert await first is Handoff.HA_COMPLETED
+        assert await queued is Handoff.NOT_SENT
         assert await second is Handoff.NOT_SENT
         assert len(ha.services.calls) == 1
 

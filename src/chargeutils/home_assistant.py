@@ -410,6 +410,7 @@ class Adapter:
         self._phases = phases
         self._profile_type = parsed_profile
         self._permission_epoch = 0
+        self._guard_since: datetime | None = None
         self._manual = allow_manual is True
         self._guard = manual_guard
         self._clock = clock
@@ -630,16 +631,26 @@ class Adapter:
             reason = Reason.UNSUPPORTED
         return Result(command, Outcome.NOT_SENT, reason=reason)
 
-    def _permission(self) -> tuple[int, datetime] | None:
+    def _live_guard(self) -> datetime | None:
+        """Invalidate queued work on every observed interruption, including restore."""
         state = self._get(self._guard)
-        if not self._manual or state is None or state.state != "on":
+        since = (
+            state.last_changed if state is not None and state.state == "on" else None
+        )
+        if since != self._guard_since:
+            self._permission_epoch += 1
+            self._guard_since = since
+        return since
+
+    def _permission(self) -> tuple[int, datetime] | None:
+        since = self._live_guard()
+        if not self._manual or since is None:
             return None
-        return self._permission_epoch, state.last_changed
+        return self._permission_epoch, since
 
     def yielding(self) -> bool:
         """True only while a hand-over entity is configured and explicitly on."""
-        state = self._get(self._guard)
-        return state is not None and state.state == "on"
+        return self._live_guard() is not None
 
     def resolve_power_limit(
         self, ceiling_w: int, reading: Reading | None = None
