@@ -65,6 +65,11 @@ class FakeHA:
 TARGET = Target("garage", "1")
 
 
+def hand_over(ha: FakeHA) -> str:
+    ha.states.setdefault("input_boolean.manual", FakeState("on"))
+    return "input_boolean.manual"
+
+
 def ocpp(ha: FakeHA, *, manual: bool = True) -> OcppAdapter:
     return OcppAdapter(
         ha,
@@ -74,6 +79,8 @@ def ocpp(ha: FakeHA, *, manual: bool = True) -> OcppAdapter:
         charge_control="switch.control",
         power="sensor.power",
         allow_manual=manual,
+        manual_guard=hand_over(ha),
+        profile_type="A",
     )
 
 
@@ -90,6 +97,8 @@ def matter(
         charge_control="switch.control",
         power="sensor.power",
         allow_manual=True,
+        manual_guard=hand_over(ha),
+        profile_type="A",
         start_supported=start,
     )
 
@@ -271,3 +280,18 @@ def test_invalid_metadata_does_not_enable_writes() -> None:
         attrs["step"] = invalid
         assert adapter.read().adjustable_current is None
     assert not ha.services.calls
+
+
+def test_round2_undated_snapshot() -> None:
+    from chargeutils.verify import Request, Verdict, judge
+
+    ha = FakeHA()
+    adapter = ocpp(ha)
+    now = datetime.now(UTC)
+    adapter._clock = lambda: now
+    ctx = adapter.read().snapshot.context
+    req = Request(ctx, now, now + timedelta(seconds=90), milliamps=12000)
+    assert asyncio.run(adapter.request_current(ctx, 12000)) is Handoff.HA_COMPLETED
+    now += timedelta(seconds=4)
+    snapshot = asyncio.run(adapter.snapshot(TARGET))
+    assert judge(req, [snapshot], now=req.deadline) is Verdict.UNKNOWN

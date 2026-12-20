@@ -1,36 +1,191 @@
-"""One event-driven, read-only view per charging outlet."""
+"""One event-driven view per charging outlet, read-only until explicitly armed."""
 
+from __future__ import annotations
+
+import asyncio
 import logging
+import re
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 
 from homeassistant.const import STATE_UNAVAILABLE, Platform
 from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
 )
 
-from .lib.home_assistant import MatterAdapter, OcppAdapter
-from .lib.model import Target
+from .lib.home_assistant import (
+    Handoff,
+    MatterAdapter,
+    OcppAdapter,
+    ProfileType,
+)
+from .lib.model import Action, Target
+from .lib.verify import (
+    ObservationWindow,
+    PowerEvidence,
+    ProtocolStatus,
+    Request,
+    Verdict,
+    sample_from_reading,
+)
 from .sources import matches
 
 DOMAIN = "chargeutils"
-PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR]
+PLATFORMS = [
+    Platform.BINARY_SENSOR,
+    Platform.SENSOR,
+    Platform.SWITCH,
+    Platform.BUTTON,
+    Platform.NUMBER,
+]
+DEFAULT_VERIFY_TIMEOUT = timedelta(seconds=90)
+_GUARD_RE = re.compile(r"(?:input_boolean|binary_sensor|switch)\.[a-z0-9_]+")
+
+
+def valid_guard_entity(entity_id: object) -> bool:
+    return isinstance(entity_id, str) and bool(_GUARD_RE.fullmatch(entity_id))
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+@dataclass(frozen=True)
+class RequestRecord:
+    """Visible summary of the latest manual request for one outlet."""
+
+    kind: str
+    ha_reply: Handoff
+    protocol_acceptance: ProtocolStatus
+    verdict: Verdict | None
+    reason: str | None = None
+    requested_watts: int | None = None
+    sent_watts: int | None = None
+    requested_ma: int | None = None
+    offered_limit_ma: int | None = None
+    offered_limit_w: int | None = None
+    measured_power_w: int | None = None
+    power_evidence: PowerEvidence = PowerEvidence.UNKNOWN
+    bound_session_id: str | None = None
+    sent_at: datetime | None = None
+    deadline: datetime | None = None
+
+    @property
+    def state(self) -> str:
+        if self.ha_reply is Handoff.NOT_SENT:
+            return Handoff.NOT_SENT.value
+        return self.verdict.value if self.verdict is not None else Verdict.UNKNOWN.value
+
+    def as_attributes(self) -> dict[str, object]:
+        return {
+            "request_kind": self.kind,
+            "ha_reply": self.ha_reply.value,
+            "protocol_acceptance": self.protocol_acceptance.value,
+            "verdict": self.verdict.value if self.verdict is not None else None,
+            "reason": self.reason,
+            "requested_watts": self.requested_watts,
+            "sent_watts": self.sent_watts,
+            "requested_ma": self.requested_ma,
+            "offered_limit_ma": self.offered_limit_ma,
+            "offered_limit_w": self.offered_limit_w,
+            "measured_power_w": self.measured_power_w,
+            "power_evidence": self.power_evidence.value,
+            "bound_session_id": self.bound_session_id,
+            "sent_at": self.sent_at.isoformat() if self.sent_at is not None else None,
+            "deadline": self.deadline.isoformat()
+            if self.deadline is not None
+            else None,
+        }
 
 
 class Outlet(DataUpdateCoordinator):
-    """Observe the selected registry IDs even when entity names change."""
+    """Observe the selected registry IDs even when entity names change.
 
-    def __init__(self, hass, entry):
+    Manual control is opt-in per outlet and always starts disarmed (read-only)
+    after install, reload and restart.
+    """
+
+    def __init__(
+        self,
+        hass,
+        entry,
+        *,
+        clock=_utcnow,
+        verify_timeout: timedelta = DEFAULT_VERIFY_TIMEOUT,
+    ):
         super().__init__(
             hass, logging.getLogger(__name__), name=entry.title, config_entry=entry
         )
         self.entry = entry
-        self.sources = entry.data["sources"]
-        self.ids = {}
+        self.sources = dict(entry.data["sources"])
+        opts = entry.options or {}
+        guard = opts.get("manual_guard")
+        self.manual_configured = opts.get(
+            "manual_enabled"
+        ) is True and valid_guard_entity(guard)
+        self.guard_entity_id: str | None = guard if self.manual_configured else None
+        raw_ctrl = opts.get("control_sources") if self.manual_configured else None
+        self.control_sources: dict[str, str] = (
+            dict(raw_ctrl) if isinstance(raw_ctrl, dict) else {}
+        )
+        raw_phases = opts.get("phases") if self.manual_configured else None
+        self.phases: int | None = (
+            raw_phases if type(raw_phases) is int and raw_phases in (1, 3) else None
+        )
+        raw_profile = opts.get("profile_type") if self.manual_configured else None
+        try:
+            self.profile_type: ProfileType | None = (
+                ProfileType(raw_profile) if isinstance(raw_profile, str) else None
+            )
+        except ValueError:
+            self.profile_type = None
+        self.start_supported: bool = (
+            self.manual_configured and opts.get("start_supported") is True
+        )
+        # Runtime-only arming: never restored across reload or restart.
+        self.manual_armed: bool = False
+        self._effective_guard: str | None = None
+        self._clock = clock
+        self._verify_timeout = verify_timeout
+        self.ids: dict[str, str] = {}
+        self.adapter: OcppAdapter | MatterAdapter | None = None
         self.unsubscribe = None
+        self.last_record: RequestRecord | None = None
+        self._active_handoff: Handoff | None = None
+        self._cancel_expiry = None
+        self._window: ObservationWindow | None = None
+        self._seen_sessions: set[str] = set()
+
+    @property
+    def all_sources(self) -> dict[str, str]:
+        combined = dict(self.sources)
+        if self.manual_configured:
+            for role, uid in self.control_sources.items():
+                if role not in combined:
+                    combined[role] = uid
+        return combined
+
+    def _resolve_guard(self, registry) -> str | None:
+        if not self.manual_configured or not valid_guard_entity(self.guard_entity_id):
+            return None
+        # If the guard exists in the entity registry and is disabled, fail closed.
+        if hasattr(registry, "async_get_entity_id"):
+            item = registry.async_get(self.guard_entity_id)
+        else:
+            item = None
+        if item is None and hasattr(registry, "entities"):
+            for candidate in registry.entities.values():
+                if candidate.entity_id == self.guard_entity_id:
+                    item = candidate
+                    break
+        if item is not None and item.disabled:
+            return None
+        return self.guard_entity_id
 
     @callback
     def bind(self, event=None):
@@ -38,7 +193,7 @@ class Outlet(DataUpdateCoordinator):
         primary = "status" if "status" in self.sources else "plug"
         anchor = registry.async_get(self.sources[primary])
         ids = {}
-        for role, uid in self.sources.items():
+        for role, uid in self.all_sources.items():
             item = registry.async_get(uid)
             if (
                 item
@@ -49,32 +204,284 @@ class Outlet(DataUpdateCoordinator):
                 and matches(item, role, anchor)
             ):
                 ids[role] = item.entity_id
-        if event is not None and self.ids == ids:
+        effective_guard = self._resolve_guard(registry)
+        if (
+            event is not None
+            and self.ids == ids
+            and self._effective_guard == effective_guard
+        ):
             return
+        if event is not None:
+            # Fail closed if underlying entities or guard registration changed.
+            self.manual_armed = False
         self.close()
         self.ids = ids
+        self._effective_guard = effective_guard
         target = Target(self.entry.data["device"], self.sources[primary])
         self.adapter = None
+        allow = (
+            self.manual_armed and self.manual_configured and effective_guard is not None
+        )
         if primary in ids:
             if primary == "status":
-                self.adapter = OcppAdapter(self.hass, target, **ids)
+                self.adapter = OcppAdapter(
+                    self.hass,
+                    target,
+                    allow_manual=allow,
+                    manual_guard=effective_guard,
+                    phases=self.phases,
+                    profile_type=self.profile_type,
+                    power_limit_required="session_power" in self.all_sources,
+                    clock=lambda: self._clock(),
+                    **ids,
+                )
             elif {"supply", "charging"} <= ids.keys():
-                self.adapter = MatterAdapter(self.hass, target, **ids)
-        if ids:
+                self.adapter = MatterAdapter(
+                    self.hass,
+                    target,
+                    allow_manual=allow,
+                    start_supported=self.start_supported,
+                    manual_guard=effective_guard,
+                    phases=self.phases,
+                    profile_type=self.profile_type,
+                    power_limit_required="power_limit" in self.all_sources,
+                    clock=lambda: self._clock(),
+                    **ids,
+                )
+        tracked = list(ids.values())
+        if effective_guard and effective_guard not in tracked:
+            tracked.append(effective_guard)
+        if tracked:
             self.unsubscribe = async_track_state_change_event(
-                self.hass, list(ids.values()), self.refresh_states
+                self.hass, tracked, self.refresh_states
             )
         self.refresh_states()
 
     @callback
+    def set_manual_armed(self, armed: bool) -> None:
+        """Arm or disarm manual writes at runtime. Always resets to False on reload/restart."""
+        can_arm = self.manual_configured and self._effective_guard is not None
+        self.manual_armed = bool(armed) and can_arm
+        if self.adapter is not None:
+            self.adapter.set_manual(self.manual_armed)
+        self.async_set_updated_data(self.data)
+
+    @callback
     def close(self):
+        self._stop_observing()
+        self.manual_armed = False
+        if self.adapter is not None:
+            self.adapter.set_manual(False)
         if self.unsubscribe:
             self.unsubscribe()
             self.unsubscribe = None
 
+    def _stop_observing(self):
+        if self._cancel_expiry is not None:
+            self._cancel_expiry()
+            self._cancel_expiry = None
+        self._active_handoff = None
+        self._window = None
+
+    def _evaluate(self, now):
+        if self._window is None or self.last_record is None:
+            return
+        assessment = self._window.assess(
+            now=now, ha_reply=self._active_handoff or Handoff.UNKNOWN
+        )
+        bound = assessment.bound_context
+        self.last_record = replace(
+            self.last_record,
+            ha_reply=assessment.ha_reply or Handoff.UNKNOWN,
+            verdict=assessment.verdict,
+            offered_limit_ma=assessment.offered_limit_ma,
+            offered_limit_w=assessment.offered_limit_w,
+            measured_power_w=assessment.measured_power_w,
+            power_evidence=assessment.power_evidence,
+            bound_session_id=bound.session_id if bound else None,
+        )
+        # A late HA reply can still classify the frozen window. observe()
+        # accepts no further evidence past the deadline or a context change.
+        if self._active_handoff is not None and (
+            now >= self._window.request.deadline
+            or assessment.verdict is Verdict.CONTEXT_CHANGED
+        ):
+            self._stop_observing()
+
+    @callback
+    def evaluate_last_request(self) -> RequestRecord | None:
+        self._evaluate(self._clock())
+        self.async_set_updated_data(self.data)
+        return self.last_record
+
     @callback
     def refresh_states(self, event=None):
-        self.async_set_updated_data(self.adapter.read() if self.adapter else None)
+        reading = self.adapter.read() if self.adapter else None
+        if reading is not None:
+            session_id = reading.snapshot.context.session_id
+            if session_id is not None:
+                self._seen_sessions.add(session_id)
+            if self._window is not None:
+                self._window.observe(
+                    sample_from_reading(
+                        reading, for_action=self._window.request.action is not None
+                    )
+                )
+                self._evaluate(self._clock())
+        self.async_set_updated_data(reading)
+
+    def _refusal_reason(
+        self,
+        *,
+        reading,
+        action: Action | None = None,
+        ceiling_w: int | None = None,
+        milliamps: int | None = None,
+    ) -> str:
+        if not self.manual_configured or self.adapter is None:
+            return "not_configured"
+        if not self.manual_armed:
+            return "manual_disabled"
+        if not self.adapter.yielding():
+            return "guard_not_on"
+        if reading is None:
+            return "unavailable"
+        if action is not None:
+            if action not in reading.snapshot.capabilities.actions:
+                return "unsupported"
+            return "context_changed"
+        if ceiling_w is not None:
+            if self.phases not in (1, 3):
+                return "unknown_phases"
+            if reading.profile_type is None:
+                return "unknown_profile_type"
+            if reading.profile_type is not ProfileType.WATTS:
+                return "not_watt_profile"
+            if reading.adjustable_power is None:
+                return "no_session_power"
+            if self.adapter.resolve_power_limit(ceiling_w, reading) is None:
+                return "out_of_range"
+            return "context_changed"
+        if milliamps is not None:
+            if reading.profile_type is ProfileType.WATTS:
+                return "watt_only_profile"
+            if reading.adjustable_current is None:
+                return "not_adjustable"
+            if not reading.adjustable_current.permits(milliamps):
+                return "out_of_range"
+            return "context_changed"
+        return "not_sent"
+
+    async def async_request_switch(self, action: Action) -> RequestRecord:
+        return await self._request(action.value, action=action)
+
+    async def async_request_power(self, ceiling_w: int) -> RequestRecord:
+        return await self._request("power", ceiling_w=ceiling_w)
+
+    async def async_request_current(self, milliamps: int) -> RequestRecord:
+        return await self._request("current", milliamps=milliamps)
+
+    async def _request(
+        self,
+        kind: str,
+        *,
+        action: Action | None = None,
+        ceiling_w: int | None = None,
+        milliamps: int | None = None,
+    ) -> RequestRecord:
+        adapter = self.adapter
+        reading = adapter.read() if adapter else None
+        requested_w = ceiling_w if type(ceiling_w) is int else None
+        requested_ma = milliamps if type(milliamps) is int else None
+        window = None
+
+        def on_send(before, watts, sent_at):
+            nonlocal window
+            self._stop_observing()
+            request = Request(
+                context=before.snapshot.context,
+                sent_at=sent_at,
+                deadline=sent_at + self._verify_timeout,
+                action=action,
+                milliamps=requested_ma,
+                watts=watts,
+                prior_session_ids=frozenset(self._seen_sessions),
+                charger_generation=before.charger_generation,
+                baseline=sample_from_reading(before, for_action=action is not None),
+            )
+            window = self._window = ObservationWindow(request)
+            self.last_record = RequestRecord(
+                kind=kind,
+                ha_reply=Handoff.UNKNOWN,
+                protocol_acceptance=ProtocolStatus.NOT_OBSERVED,
+                verdict=Verdict.UNKNOWN,
+                requested_watts=requested_w,
+                requested_ma=requested_ma,
+                sent_watts=watts,
+                sent_at=sent_at,
+                deadline=request.deadline,
+            )
+
+            @callback
+            def expire(_now):
+                if self._window is window:
+                    self._cancel_expiry = None
+                    self._evaluate(max(self._clock(), request.deadline))
+                    self.async_set_updated_data(self.data)
+
+            self._cancel_expiry = async_call_later(
+                self.hass, self._verify_timeout.total_seconds(), expire
+            )
+
+        handoff = Handoff.NOT_SENT
+        if adapter and reading and self.manual_armed and adapter.yielding():
+            try:
+                handoff = await adapter.dispatch(
+                    reading.snapshot.context,
+                    action=action,
+                    ma=milliamps,
+                    ceiling_w=ceiling_w,
+                    on_send=on_send,
+                )
+            except asyncio.CancelledError:
+                if window is not None and self._window is window:
+                    self._stop_observing()
+                    self.async_set_updated_data(self.data)
+                raise
+        if handoff is Handoff.NOT_SENT:
+            record = RequestRecord(
+                kind=kind,
+                ha_reply=handoff,
+                protocol_acceptance=ProtocolStatus.NOT_OBSERVED,
+                verdict=None,
+                requested_watts=requested_w,
+                requested_ma=requested_ma,
+                reason=self._refusal_reason(
+                    reading=adapter.read() if adapter else None,
+                    action=action,
+                    ceiling_w=ceiling_w,
+                    milliamps=milliamps,
+                ),
+            )
+            # A refusal cannot interrupt a service call still in progress.
+            if self._window is window or self._active_handoff is not None:
+                self._stop_observing()
+                self.last_record = record
+                self.async_set_updated_data(self.data)
+            return record
+
+        if window is not self._window:
+            # The outlet was closed or rebound while HA was responding.
+            return RequestRecord(
+                kind=kind,
+                ha_reply=handoff,
+                protocol_acceptance=ProtocolStatus.NOT_OBSERVED,
+                verdict=Verdict.CONTEXT_CHANGED,
+            )
+        self._active_handoff = handoff
+        result = self.evaluate_last_request()
+        assert result is not None
+        return result
 
 
 class OutletEntity(CoordinatorEntity):
@@ -112,6 +519,10 @@ class OutletEntity(CoordinatorEntity):
         return True
 
 
+async def _async_reload_entry(hass, entry):
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
 async def async_setup_entry(hass, entry):
     outlet = entry.runtime_data = Outlet(hass, entry)
     outlet.bind()
@@ -119,6 +530,7 @@ async def async_setup_entry(hass, entry):
     entry.async_on_unload(
         hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, outlet.bind)
     )
+    entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 

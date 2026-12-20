@@ -2,11 +2,12 @@
 
 import probatio as vol
 from homeassistant import config_entries
+from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.selector import EntitySelector, EntitySelectorConfig
 
-from . import DOMAIN
+from . import DOMAIN, valid_guard_entity
 from .sources import matches
 
 PRIMARY = {"ocpp": ("status", "sensor"), "matter": ("plug", "binary_sensor")}
@@ -19,10 +20,22 @@ FIELDS = {
         "power": ["sensor"],
     },
 }
+CONTROL_FIELDS = {
+    "ocpp": {"charge_control": ["switch"], "session_power": ["number"]},
+    "matter": {"charge_control": ["switch"], "power_limit": ["number"]},
+}
+GUARD_DOMAINS = ["input_boolean", "binary_sensor", "switch"]
+PROFILE_OPTIONS = ["unknown", "W", "A"]
+PHASE_OPTIONS = ["unknown", "1", "3"]
 
 
 class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Select the backend, then the outlet and its measurements."""
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        return ChargeutilsOptionsFlow()
 
     async def async_step_user(self, user_input=None):
         return self.async_show_menu(step_id="user", menu_options=list(PRIMARY))
@@ -123,4 +136,139 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data_schema=vol.Schema(schema),
             errors=errors,
             description_placeholders={"outlet": self.primary.entity_id},
+        )
+
+
+class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
+    """Per-outlet opt-in for manual control and explicit hand-over entity."""
+
+    async def async_step_init(self, user_input=None):
+        entry = self.config_entry
+        backend = entry.data["backend"]
+        device_id = entry.data["device"]
+        sources = entry.data["sources"]
+        primary_role = PRIMARY[backend][0]
+        registry = er.async_get(self.hass)
+        primary = registry.async_get(sources[primary_role])
+        if primary is None:
+            return self.async_abort(reason="device_changed")
+        candidates = {
+            item.entity_id: item
+            for item in er.async_entries_for_device(registry, device_id)
+            if item.platform == backend
+            and not item.disabled
+            and item.id not in set(sources.values())
+        }
+        existing_ids = {
+            item.entity_id
+            for uid in sources.values()
+            if (item := registry.async_get(uid)) is not None
+        }
+        current = entry.options or {}
+        current_ctrl = current.get("control_sources") or {}
+        errors = {}
+        allowed_by_role = {}
+        for key, domains in CONTROL_FIELDS[backend].items():
+            allowed_by_role[key] = sorted(
+                k
+                for k, v in candidates.items()
+                if v.domain in domains and matches(v, key, primary)
+            )
+
+        if user_input is not None:
+            enabled = user_input.get("manual_enabled") is True
+            if not enabled:
+                return self.async_create_entry(title="", data={"manual_enabled": False})
+            guard = user_input.get("manual_guard")
+            if not guard:
+                errors["manual_guard"] = "missing_guard"
+            elif not valid_guard_entity(guard) or guard in existing_ids:
+                errors["manual_guard"] = "invalid_guard"
+            control_sources = {}
+            for key, allowed in allowed_by_role.items():
+                selected = user_input.get(key)
+                if selected:
+                    if selected in allowed:
+                        control_sources[key] = candidates[selected].id
+                        if selected == guard:
+                            errors["manual_guard"] = "invalid_guard"
+                    else:
+                        errors["base"] = "invalid_source"
+                elif key == "session_power" and current_ctrl.get(key):
+                    # An unavailable binding has no selectable default to clear.
+                    uid = current_ctrl[key]
+                    if all(candidates[entity].id != uid for entity in allowed):
+                        control_sources[key] = uid
+            raw_profile = user_input.get("profile_type", "unknown")
+            if raw_profile not in PROFILE_OPTIONS:
+                errors["base"] = "invalid_profile"
+            raw_phases = user_input.get("phases", "unknown")
+            if raw_phases not in PHASE_OPTIONS:
+                errors["base"] = "invalid_phases"
+            if not errors:
+                data = {
+                    "manual_enabled": True,
+                    "manual_guard": guard,
+                    "control_sources": control_sources,
+                    "profile_type": None if raw_profile == "unknown" else raw_profile,
+                    "phases": None if raw_phases == "unknown" else int(raw_phases),
+                }
+                if backend == "matter":
+                    data["start_supported"] = user_input.get("start_supported") is True
+                return self.async_create_entry(title="", data=data)
+
+        schema = {
+            vol.Required(
+                "manual_enabled", default=current.get("manual_enabled") is True
+            ): bool,
+            vol.Optional(
+                "manual_guard",
+                default=current.get("manual_guard") or "",
+            ): EntitySelector(EntitySelectorConfig(domain=GUARD_DOMAINS)),
+        }
+        for key, domains in CONTROL_FIELDS[backend].items():
+            allowed = allowed_by_role[key]
+            if allowed:
+                default_uid = current_ctrl.get(key)
+                default_entity = (
+                    item.entity_id
+                    if default_uid and (item := registry.async_get(default_uid))
+                    else None
+                )
+                field_key = (
+                    vol.Optional(key, default=default_entity)
+                    if default_entity in allowed
+                    else vol.Optional(key)
+                )
+                schema[field_key] = EntitySelector(
+                    EntitySelectorConfig(include_entities=allowed, domain=domains)
+                )
+        schema[
+            vol.Optional(
+                "profile_type",
+                default=current.get("profile_type") or "unknown",
+            )
+        ] = vol.In(PROFILE_OPTIONS)
+        schema[
+            vol.Optional(
+                "phases",
+                default=(
+                    str(current["phases"])
+                    if current.get("phases") in (1, 3)
+                    else "unknown"
+                ),
+            )
+        ] = vol.In(PHASE_OPTIONS)
+        if backend == "matter":
+            schema[
+                vol.Optional(
+                    "start_supported",
+                    default=current.get("start_supported") is True,
+                )
+            ] = bool
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema(schema),
+            errors=errors,
+            description_placeholders={"outlet": primary.entity_id},
         )

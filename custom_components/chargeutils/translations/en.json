@@ -22,7 +22,7 @@
       },
       "measurements": {
         "title": "Choose sources",
-        "description": "Use only entities for the same outlet as {outlet}. Leave optional measurements blank when unsure. This integration cannot control charging.",
+        "description": "Use only entities for the same outlet as {outlet}. Leave optional measurements blank when unsure. New outlets start read-only.",
         "data": {
           "charging": "Charging",
           "supply": "Charging enabled",
@@ -43,6 +43,34 @@
       "no_outlet": "No supported outlets found. Enable the OCPP connector status or Matter EVSE plug sensor first."
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Manual control for {outlet}",
+        "description": "Opt in per outlet and name the hand-over entity. After reload or restart, the outlet remains read-only until its manual control switch is turned on and the hand-over entity is on.",
+        "data": {
+          "manual_enabled": "Enable manual control entities for this outlet",
+          "manual_guard": "Hand-over entity (must be on to send)",
+          "charge_control": "Charge control switch (start/stop)",
+          "session_power": "Session power limit (W, never station maximum)",
+          "power_limit": "Power limit (W)",
+          "profile_type": "Charger limit profile type (W, A or unknown)",
+          "phases": "Fixed phase count (1, 3 or unknown)",
+          "start_supported": "Allow Matter start (only after verifying HA fix)"
+        }
+      }
+    },
+    "error": {
+      "missing_guard": "Name a hand-over entity to enable manual control.",
+      "invalid_guard": "Select a single input_boolean, binary_sensor or switch that is not an entity on this outlet.",
+      "invalid_source": "Select an active entity on this device.",
+      "invalid_profile": "Choose W, A or unknown.",
+      "invalid_phases": "Choose 1, 3 or unknown."
+    },
+    "abort": {
+      "device_changed": "Source changed. Reconfigure the outlet first."
+    }
+  },
   "entity": {
     "binary_sensor": {
       "connected": {
@@ -61,6 +89,33 @@
       },
       "current_limit": {
         "name": "Current limit"
+      },
+      "power_limit": {
+        "name": "Power limit"
+      },
+      "last_request": {
+        "name": "Last manual request"
+      }
+    },
+    "switch": {
+      "manual_control": {
+        "name": "Manual control"
+      }
+    },
+    "button": {
+      "start_charging": {
+        "name": "Start charging"
+      },
+      "stop_charging": {
+        "name": "Stop charging"
+      }
+    },
+    "number": {
+      "power_limit_request": {
+        "name": "Request power limit (W)"
+      },
+      "current_limit_request": {
+        "name": "Request current limit (A)"
       }
     }
   }

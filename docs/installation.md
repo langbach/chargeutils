@@ -1,9 +1,14 @@
 # Read one charging outlet in Home Assistant
 
-Chargeutils creates a read-only device for each outlet you add. Keep the existing
-OCPP or Matter integration connected. It remains responsible for communication.
-Chargeutils listens to state changes inside Home Assistant. It registers no
-services, switches, control numbers or automations.
+Chargeutils creates a read-only device for each outlet you add. Keep the
+existing OCPP or Matter integration connected. It remains responsible for
+communication. Chargeutils listens to state changes inside Home Assistant.
+After install, reload and restart every outlet is read-only. Manual start/stop
+and regulation are strictly opt-in per outlet through **Configure** (Options),
+where the owner names a hand-over entity (`input_boolean`, `binary_sensor` or
+`switch`) and must arm the outlet's runtime-only **Manual control** switch
+while the hand-over entity is `on`. The result of each request is shown on the
+**Last manual request** sensor.
 
 ## Install
 

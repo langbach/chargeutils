@@ -22,7 +22,7 @@
       },
       "measurements": {
         "title": "Vælg målinger",
-        "description": "Vælg kun entiteter for samme stik som {outlet}. Lad valgfri felter være tomme ved tvivl. Integrationen kan kun læse data.",
+        "description": "Vælg kun entiteter for samme stik som {outlet}. Lad valgfri felter være tomme ved tvivl. Nye stik starter som skrivebeskyttede.",
         "data": {
           "charging": "Opladning i gang",
           "supply": "Opladning tilladt",
@@ -43,6 +43,34 @@
       "no_outlet": "Ingen understøttede stik fundet. Aktivér stikkets OCPP-status eller Matter EVSE-tilslutningssensor først."
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Manuel styring for {outlet}",
+        "description": "Vælg manuel styring til pr. stik og angiv overdragelsesentiteten. Efter genindlæsning eller genstart er stikket skrivebeskyttet, indtil kontakten til manuel styring tændes, og overdragelsesentiteten er tændt.",
+        "data": {
+          "manual_enabled": "Aktivér entiteter til manuel styring for dette stik",
+          "manual_guard": "Overdragelsesentitet (skal være tændt for at sende)",
+          "charge_control": "Kontakt til ladestyring (start/stop)",
+          "session_power": "Effektgrænse for sessionen (W, aldrig stationsmaksimum)",
+          "power_limit": "Effektgrænse (W)",
+          "profile_type": "Laderens profiltype (W, A eller ukendt)",
+          "phases": "Fast antal faser (1, 3 eller ukendt)",
+          "start_supported": "Tillad Matter-start (kun efter verificeret HA-rettelse)"
+        }
+      }
+    },
+    "error": {
+      "missing_guard": "Angiv en overdragelsesentitet for at aktivere manuel styring.",
+      "invalid_guard": "Vælg én input_boolean, binary_sensor eller switch, som ikke tilhører dette stik.",
+      "invalid_source": "Vælg en aktiv entitet på enheden.",
+      "invalid_profile": "Vælg W, A eller ukendt.",
+      "invalid_phases": "Vælg 1, 3 eller ukendt."
+    },
+    "abort": {
+      "device_changed": "Kilden er ændret. Konfigurér stikket igen først."
+    }
+  },
   "entity": {
     "binary_sensor": {
       "connected": {
@@ -61,6 +89,33 @@
       },
       "current_limit": {
         "name": "Strømgrænse"
+      },
+      "power_limit": {
+        "name": "Effektgrænse"
+      },
+      "last_request": {
+        "name": "Seneste manuelle forespørgsel"
+      }
+    },
+    "switch": {
+      "manual_control": {
+        "name": "Manuel styring"
+      }
+    },
+    "button": {
+      "start_charging": {
+        "name": "Start opladning"
+      },
+      "stop_charging": {
+        "name": "Stop opladning"
+      }
+    },
+    "number": {
+      "power_limit_request": {
+        "name": "Anmod om effektgrænse (W)"
+      },
+      "current_limit_request": {
+        "name": "Anmod om strømgrænse (A)"
       }
     }
   }

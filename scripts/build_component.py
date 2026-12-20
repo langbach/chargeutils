@@ -1,4 +1,4 @@
-"""Bundle the two library modules used by HA without installing a package in HA."""
+"""Bundle the library modules used by HA without installing a package in HA."""
 
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -16,7 +16,7 @@ def build(destination: Path) -> None:
                 and "lib" not in path.relative_to(ROOT / COMPONENT).parts
             ):
                 archive.write(path, path.relative_to(ROOT))
-        for name in ("__init__.py", "home_assistant.py", "model.py"):
+        for name in ("__init__.py", "home_assistant.py", "model.py", "verify.py"):
             archive.write(ROOT / "src/chargeutils" / name, COMPONENT / "lib" / name)
         archive.write(ROOT / "LICENSE", COMPONENT / "LICENSE")
 

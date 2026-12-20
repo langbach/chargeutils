@@ -1,0 +1,163 @@
+"""A manual write needs an explicit hand-over from the controller that normally owns the outlet."""
+
+import asyncio
+
+import pytest
+from test_home_assistant import TARGET, FakeHA, FakeState
+
+from chargeutils.home_assistant import Handoff, MatterAdapter, OcppAdapter
+from chargeutils.model import Action
+
+
+def guarded_ocpp(ha: FakeHA, guard: str = "input_boolean.manual") -> OcppAdapter:
+    return OcppAdapter(
+        ha,
+        TARGET,
+        status="sensor.status",
+        session_current="number.session",
+        charge_control="switch.control",
+        profile_type="A",
+        allow_manual=True,
+        manual_guard=guard,
+    )
+
+
+@pytest.mark.parametrize("state", [None, "off", "unavailable", "unknown", "ON"])
+def test_only_an_explicit_on_hands_over(state: str | None) -> None:
+    ha = FakeHA()
+    if state is not None:
+        ha.states["input_boolean.manual"] = FakeState(state)
+    adapter = guarded_ocpp(ha)
+    ctx = adapter.read().snapshot.context
+    assert asyncio.run(adapter.request_current(ctx, 10000)) is Handoff.NOT_SENT
+    assert asyncio.run(adapter.request_switch(ctx, Action.STOP)) is Handoff.NOT_SENT
+    assert not ha.services.calls
+
+
+def test_on_allows_the_request() -> None:
+    ha = FakeHA()
+    ha.states["input_boolean.manual"] = FakeState("on")
+    adapter = guarded_ocpp(ha)
+    ctx = adapter.read().snapshot.context
+    assert asyncio.run(adapter.request_current(ctx, 10000)) is Handoff.HA_COMPLETED
+    assert len(ha.services.calls) == 1
+
+
+def test_hand_over_withdrawn_while_a_request_waits() -> None:
+    async def run() -> None:
+        ha = FakeHA()
+        ha.states["input_boolean.manual"] = FakeState("on")
+        adapter = guarded_ocpp(ha)
+        ctx = adapter.read().snapshot.context
+        ha.services.gate.clear()
+        first = asyncio.create_task(adapter.request_current(ctx, 10000))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(adapter.request_current(ctx, 12000))
+        await asyncio.sleep(0)
+        ha.states["input_boolean.manual"] = FakeState("off")
+        ha.services.gate.set()
+        assert await first is Handoff.HA_COMPLETED
+        assert await second is Handoff.NOT_SENT
+        assert len(ha.services.calls) == 1
+
+    asyncio.run(run())
+
+
+def test_guard_cannot_enable_manual_writes_on_its_own() -> None:
+    ha = FakeHA()
+    ha.states["input_boolean.manual"] = FakeState("on")
+    adapter = OcppAdapter(
+        ha,
+        TARGET,
+        status="sensor.status",
+        session_current="number.session",
+        profile_type="A",
+        allow_manual=False,
+        manual_guard="input_boolean.manual",
+    )
+    ctx = adapter.read().snapshot.context
+    assert asyncio.run(adapter.request_current(ctx, 10000)) is Handoff.NOT_SENT
+    assert not ha.services.calls
+
+
+@pytest.mark.parametrize(
+    "entity", ["sensor.guard", "input_boolean.a,input_boolean.b", "x"]
+)
+def test_guard_must_be_one_boolean_like_entity(entity: str) -> None:
+    with pytest.raises(ValueError):
+        guarded_ocpp(FakeHA(), entity)
+
+
+def test_matter_accepts_the_same_guard() -> None:
+    ha = FakeHA()
+    ha.states["input_boolean.manual"] = FakeState("off")
+    adapter = MatterAdapter(
+        ha,
+        TARGET,
+        plug="binary_sensor.plug",
+        charging="binary_sensor.charging",
+        supply="binary_sensor.enabled",
+        current_limit="sensor.current",
+        charge_control="switch.control",
+        profile_type="A",
+        allow_manual=True,
+        manual_guard="input_boolean.manual",
+    )
+    ctx = adapter.read().snapshot.context
+    assert asyncio.run(adapter.request_switch(ctx, Action.STOP)) is Handoff.NOT_SENT
+    assert not ha.services.calls
+
+
+@pytest.mark.parametrize("kind", ["ocpp", "matter"])
+def test_manual_writes_without_a_guard_send_nothing(kind: str) -> None:
+    """Enabling manual writes is not a hand-over: a missing guard fails closed."""
+    ha = FakeHA()
+    adapter: OcppAdapter | MatterAdapter
+    if kind == "ocpp":
+        adapter = OcppAdapter(
+            ha,
+            TARGET,
+            status="sensor.status",
+            session_current="number.session",
+            charge_control="switch.control",
+            profile_type="A",
+            allow_manual=True,
+        )
+    else:
+        adapter = MatterAdapter(
+            ha,
+            TARGET,
+            plug="binary_sensor.plug",
+            charging="binary_sensor.charging",
+            supply="binary_sensor.enabled",
+            current_limit="sensor.current",
+            charge_control="switch.control",
+            profile_type="A",
+            allow_manual=True,
+        )
+    ctx = adapter.read().snapshot.context
+    assert asyncio.run(adapter.request_current(ctx, 10000)) is Handoff.NOT_SENT
+    assert asyncio.run(adapter.request_switch(ctx, Action.STOP)) is Handoff.NOT_SENT
+    assert not ha.services.calls
+
+
+def test_adapter_rejects_restored_guard_before_waiting_for_lock() -> None:
+    async def run() -> None:
+        ha = FakeHA()
+        guard = "input_boolean.manual"
+        ha.states[guard] = FakeState("on")
+        adapter = guarded_ocpp(ha)
+        ctx = adapter.read().snapshot.context
+        ha.services.gate.clear()
+        first = asyncio.create_task(adapter.request_current(ctx, 10000))
+        await asyncio.sleep(0)
+        ha.states[guard] = FakeState("on", {"restored": True})
+        second = asyncio.create_task(adapter.request_switch(ctx, Action.STOP))
+        await asyncio.sleep(0)
+        ha.states[guard] = FakeState("on")
+        ha.services.gate.set()
+        assert await first is Handoff.HA_COMPLETED
+        assert await second is Handoff.NOT_SENT
+        assert len(ha.services.calls) == 1
+
+    asyncio.run(run())

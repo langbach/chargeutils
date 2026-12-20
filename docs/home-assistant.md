@@ -67,7 +67,7 @@ cannot establish the age of the underlying sample.
 
 By default, both manual request methods return `Handoff.NOT_SENT`.
 For a user-operated control, explicitly pass `allow_manual=True` to the
-constructor. Check the entity mapping first. A request can affect a real
+constructor and name a hand-over entity. Check the entity mapping first. A request can affect a real
 charger when the host connects to real devices.
 
 ```python
@@ -79,9 +79,26 @@ async def request_ten_amps(adapter):
     return await adapter.request_current(reading.snapshot.context, 10_000)
 ```
 
+- Also pass `manual_guard="input_boolean.<name>"` (`binary_sensor` or `switch`
+  work too). It is required: without a guard nothing is sent. A request is sent
+  only while that entity is live (not restored) and exactly `on`, checked
+  before queueing and again under the lock. The guard cannot enable writes
+  by itself. See [the physical test](physical-test.md).
+- `chargeutils.verify.assess` and `judge` classify later readings against a
+  `Request`, keeping HA reply, protocol acceptance, offered limit and measured
+  power apart. Re-reading the same old value is not evidence. A legitimate
+  new session created by `Action.START` is bound unambiguously before
+  confirming; reconnects and reused transaction IDs report `context_changed`.
 - `request_current` takes positive integer milliamps. It checks HA's current
   min, max and step, converts to the entity's A or mA unit and calls
-  `number.set_value`. No implicit phase or voltage assumptions.
+  `number.set_value`. Set `profile_type="A"` or provide an explicit live A
+  profile declaration. The display unit alone cannot enable current writes.
+  Missing, conflicting or W-only profiles block current writes.
+- `request_power(context, ceiling_w)` and `request_power_for_amps(context, amps)`
+  provide an explicit W path (`W = A × phases × 230`) that floors to whole-amp
+  steps without ever exceeding the requested ceiling, requires a session-scoped
+  W number entity (`TxProfile`, never station maximum), and refuses whenever
+  `phases` (`1` or `3`) or `profile_type` (`"W"`) is unknown.
 - `request_switch(context, Action.START)` and `Action.STOP` target the
   configured charge control switch. Check `snapshot.capabilities.actions`
   for currently available switch operations. These describe device capabilities
@@ -100,8 +117,17 @@ async def request_ten_amps(adapter):
 **[lbbrhzn/ocpp v0.15.0](https://github.com/lbbrhzn/ocpp/blob/v0.15.0/custom_components/ocpp/number.py)**
 uses a connector's Session Current Limit. The adapter reads `confirmed_current`
 instead of the optimistic slider position. It requires a transaction and
-charger generation to write that number. Keep station Maximum Current,
-default profiles and availability switches out of the mapping. The adapter
+charger generation on that number. The session power number must supply
+its own transaction, generation and explicit `TxProfile` purpose. Each OCPP
+confirmation attribute needs a fresh `source_timestamp` to count as evidence.
+A meter needs its own source time. For a state value such as Matter current
+or charging status, a change from the baseline can use `last_changed` when
+there is no source timestamp. An attribute-only update cannot establish this.
+The component observes from dispatch through the 90-second deadline, including
+events during the service call. It retains a bounded summary per request.
+
+Keep station Maximum Current, default profiles and availability switches out
+of the mapping. The adapter
 never falls back to the station-wide [managed charge rate](https://github.com/lbbrhzn/ocpp/blob/v0.15.0/custom_components/ocpp/services.yaml).
 
 **[Matter in HA Core 2026.12.2](https://github.com/home-assistant/core/blob/2026.12.2/homeassistant/components/matter/sensor.py#L1868-L1878)**

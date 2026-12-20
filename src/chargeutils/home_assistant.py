@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, DecimalException
@@ -87,6 +87,24 @@ def _scaled(value: object, factor: int) -> int | None:
         return None
 
 
+NOMINAL_VOLTS = 230
+
+
+class ProfileType(StrEnum):
+    """Charging rate unit accepted by the target charger profile."""
+
+    WATTS = "W"
+    AMPS = "A"
+
+
+class ProfilePurpose(StrEnum):
+    """OCPP charging profile purpose. Only TxProfile targets a single session."""
+
+    TX_PROFILE = "TxProfile"
+    TX_DEFAULT_PROFILE = "TxDefaultProfile"
+    CHARGE_POINT_MAX_PROFILE = "ChargePointMaxProfile"
+
+
 @dataclass(frozen=True)
 class CurrentRange:
     minimum_ma: int
@@ -103,8 +121,65 @@ class CurrentRange:
         )
 
 
+@dataclass(frozen=True)
+class PowerRange:
+    minimum_w: int
+    maximum_w: int
+    step_w: int
+    unit: str = "W"
+
+    def permits(self, watts: int) -> bool:
+        return (
+            type(watts) is int
+            and watts > 0
+            and self.minimum_w <= watts <= self.maximum_w
+            and (watts - self.minimum_w) % self.step_w == 0
+        )
+
+
+def amps_to_watts(amps: int, *, phases: int | None) -> int | None:
+    """Convert whole amperes to watts (W = A * phases * 230). Refuses unknown phases."""
+    if (
+        type(amps) is not int
+        or amps <= 0
+        or type(phases) is not int
+        or phases not in (1, 3)
+    ):
+        return None
+    return amps * phases * NOMINAL_VOLTS
+
+
+def watt_limit_for_ceiling(
+    ceiling_w: int,
+    *,
+    phases: int | None,
+    power_range: PowerRange | None = None,
+) -> int | None:
+    """Highest whole-amp watt limit (W = A * phases * 230) that never exceeds ceiling_w."""
+    if (
+        type(ceiling_w) is not int
+        or ceiling_w <= 0
+        or type(phases) is not int
+        or phases not in (1, 3)
+    ):
+        return None
+    amp_step = phases * NOMINAL_VOLTS
+    watts = (ceiling_w // amp_step) * amp_step
+    if watts <= 0:
+        return None
+    if power_range is None:
+        return watts
+    if ceiling_w > power_range.maximum_w:
+        return None
+    while watts >= power_range.minimum_w and watts > 0:
+        if power_range.permits(watts):
+            return watts
+        watts -= amp_step
+    return None
+
+
 def _range(state: State | None) -> CurrentRange | None:
-    if state is None or state.state == "unavailable":
+    if state is None or _value(state) is None:
         return None
     attrs = state.attributes
     unit = str(attrs.get("unit_of_measurement"))
@@ -126,6 +201,120 @@ def _range(state: State | None) -> CurrentRange | None:
     return CurrentRange(low, high, step, unit)
 
 
+def _power_range(state: State | None) -> PowerRange | None:
+    if state is None or _value(state) is None:
+        return None
+    attrs = state.attributes
+    if attrs.get("unit_of_measurement") != "W":
+        return None
+    low, high, step = (_scaled(attrs.get(key), 1) for key in ("min", "max", "step"))
+    if (
+        low is None
+        or high is None
+        or step is None
+        or low < 0
+        or high <= low
+        or step <= 0
+    ):
+        return None
+    return PowerRange(low, high, step, "W")
+
+
+def _source_time(state: State | None) -> datetime | None:
+    if state is None:
+        return None
+    source = state.attributes.get("source_timestamp")
+    if not isinstance(source, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(source)
+    except ValueError:
+        return None
+    return timestamp if timestamp.utcoffset() is not None else None
+
+
+def _changed_at(state: State | None) -> datetime | None:
+    """Only for values carried by the state itself, never a confirmed_* attribute."""
+    if state is None or _value(state) is None or "source_timestamp" in state.attributes:
+        return None
+    changed = state.last_changed
+    return changed if changed.utcoffset() is not None else None
+
+
+def _state_updated_at(state: State | None) -> datetime | None:
+    if state is None:
+        return None
+    updated = getattr(state, "last_updated", None)
+    if isinstance(updated, datetime) and updated.utcoffset() is not None:
+        return updated
+    changed = getattr(state, "last_changed", None)
+    if isinstance(changed, datetime) and changed.utcoffset() is not None:
+        return changed
+    return None
+
+
+def _declared_profile(state: State | None) -> tuple[ProfileType | None, bool]:
+    """Return (profile_type, declared). Unknown or contradictory values give (None, True)."""
+    if state is None or state.state == "unavailable":
+        return None, False
+    attrs = state.attributes
+    raw_values = [
+        attrs[key]
+        for key in ("charging_rate_unit", "profile_type")
+        if key in attrs and attrs[key] is not None
+    ]
+    if not raw_values:
+        return None, False
+    parsed: set[ProfileType] = set()
+    for raw in raw_values:
+        if not isinstance(raw, str):
+            return None, True
+        try:
+            parsed.add(ProfileType(raw))
+        except ValueError:
+            return None, True
+    if len(parsed) != 1:
+        return None, True
+    return next(iter(parsed)), True
+
+
+def _resolve_profile(
+    configured: ProfileType | None, *states: State | None
+) -> tuple[ProfileType | None, bool]:
+    """Combine configured and entity-declared profile types.
+
+    Returns (effective_profile, has_conflict_or_unknown).
+    """
+    candidates: set[ProfileType] = set()
+    if configured is not None:
+        candidates.add(configured)
+    for state in states:
+        declared_profile, declared = _declared_profile(state)
+        if declared:
+            if declared_profile is None:
+                return None, True
+            candidates.add(declared_profile)
+    if len(candidates) > 1:
+        return None, True
+    if len(candidates) == 1:
+        return next(iter(candidates)), False
+    return None, False
+
+
+def _invalid_purpose(state: State | None, *, required: bool = False) -> bool:
+    """Reject conflicting aliases and require explicit TxProfile for OCPP watts."""
+    if state is None or _value(state) is None:
+        return required
+    purposes = [
+        state.attributes[key]
+        for key in ("charging_profile_purpose", "profile_purpose")
+        if key in state.attributes
+    ]
+    return (required and not purposes) or any(
+        value != ProfilePurpose.TX_PROFILE for value in purposes
+    )
+
+
 class Handoff(StrEnum):
     NOT_SENT = "not_sent"
     HA_COMPLETED = "ha_completed"
@@ -137,10 +326,36 @@ class Reading:
     snapshot: Snapshot
     adjustable_current: CurrentRange | None
     reported_power_w: int | None
+    adjustable_power: PowerRange | None = None
+    confirmed_power_limit_w: int | None = None
+    profile_type: ProfileType | None = None
+    charger_generation: int | None = None
+    limit_source_at: datetime | None = None
+    status_source_at: datetime | None = None
+    power_source_at: datetime | None = None
+    limit_updated_at: datetime | None = None
+    status_updated_at: datetime | None = None
+    read_at: datetime | None = None
+    limit_changed_at: datetime | None = None
+    status_changed_at: datetime | None = None
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+class HASnapshot(Snapshot):
+    """Composite read. Only Reading can date the individual fields."""
+
+
+class OcppSnapshot(HASnapshot):
+    """START requires a bound transaction, unlike Matter."""
 
 
 class Adapter:
     """Bind one outlet. Only explicitly enabled, human-initiated requests can write."""
+
+    snapshot_type = HASnapshot
 
     def __init__(
         self,
@@ -151,35 +366,90 @@ class Adapter:
         switch: str | None,
         allow_manual: bool,
         power: str | None,
+        manual_guard: str | None = None,
+        power_limit: str | None = None,
+        phases: int | None = None,
+        profile_type: ProfileType | str | None = None,
+        power_limit_required: bool = False,
+        clock: Callable[[], datetime] = _utcnow,
     ) -> None:
         if target.outlet is None:
             raise ValueError("An explicit outlet is required")
         if current is not None:
             _entity(current, "sensor", "number")
+        if power_limit is not None:
+            _entity(power_limit, "sensor", "number")
         if switch is not None:
             _entity(switch, "switch")
         if power is not None:
             _entity(power, "sensor")
+        if manual_guard is not None:
+            _entity(manual_guard, "input_boolean", "binary_sensor", "switch")
+        if phases is not None and (type(phases) is not int or phases not in (1, 3)):
+            raise ValueError("Expected 1 or 3 phases")
+        parsed_profile = ProfileType(profile_type) if profile_type is not None else None
         self.target = target
         self._hass = hass
         self._current = current
+        self._power_limit = power_limit
+        # A configured HA registry entry may have no live entity ID.
+        self._power_limit_required = power_limit_required or power_limit is not None
         self._switch = switch
         self._power = power
+        self._phases = phases
+        self._profile_type = parsed_profile
         self._manual = allow_manual is True
+        self._guard = manual_guard
+        self._clock = clock
         self._lock = asyncio.Lock()
+        self._future: dict[str, datetime] = {}
         self._identity: tuple[object, ...] | None = None
-        self._since = datetime.now(UTC)
+        self._since = self._clock()
+
+    @property
+    def allow_manual(self) -> bool:
+        return self._manual
+
+    def set_manual(self, enabled: bool) -> None:
+        """Toggle runtime manual enablement without resetting session identity."""
+        self._manual = enabled is True
+
+    @property
+    def phases(self) -> int | None:
+        return self._phases
+
+    @property
+    def configured_profile_type(self) -> ProfileType | None:
+        return self._profile_type
 
     def _get(self, entity: str | None) -> State | None:
-        return self._hass.states.get(entity) if entity else None
+        state = self._hass.states.get(entity) if entity else None
+        return None if state and state.attributes.get("restored") else state
 
     def _context(self, session: str | None, *identity: object) -> Context:
         key = (session, *identity)
         if key != self._identity:
             self._epoch = uuid4().hex
             self._identity = key
-            self._since = datetime.now(UTC)
+            self._since = self._clock()
         return Context(self.target, self._epoch, session)
+
+    def _source_stamp(
+        self, channel: str, state: State | None, now: datetime
+    ) -> datetime | None:
+        if channel != "meter" and _value(state) is None:
+            return None
+        stamp = _source_time(state)
+        if stamp is None:
+            return None
+        # Rereads and metadata edits cannot rehabilitate a future timestamp.
+        rejected = self._future.get(channel)
+        if rejected is not None and stamp <= rejected:
+            return None
+        if stamp > now:
+            self._future[channel] = stamp
+            return None
+        return stamp
 
     def _reading(
         self,
@@ -193,55 +463,122 @@ class Adapter:
         adjustable: bool,
         can_start: bool,
         can_stop: bool,
+        power_limit: State | None = None,
+        power_limit_value: object = None,
+        power_adjustable: bool = False,
+        status_state: State | None = None,
+        charger_generation: int | None = None,
+        state_limits: bool = False,
     ) -> Reading:
-        now = datetime.now(UTC)
+        now = self._clock()
+        effective_profile, profile_conflict = _resolve_profile(
+            self._profile_type, current, power_limit
+        )
+        # A lost second source could be hiding a contradictory W declaration.
+        if (
+            effective_profile is ProfileType.AMPS
+            and self._power_limit_required
+            and _value(power_limit) is None
+        ):
+            effective_profile = None
         ma = None
-        if current is not None and current.state != "unavailable":
+        if (
+            current is not None
+            and _value(current) is not None
+            and not _invalid_purpose(current)
+        ):
             unit = current.attributes.get("unit_of_measurement")
             if unit in ("A", "mA"):
                 ma = _scaled(value, 1000 if unit == "A" else 1)
+        confirmed_w = None
+        if (
+            power_limit is not None
+            and _value(power_limit) is not None
+            and power_limit.attributes.get("unit_of_measurement") == "W"
+            and not _invalid_purpose(power_limit)
+        ):
+            parsed_w = _scaled(power_limit_value, 1)
+            if parsed_w is not None and parsed_w >= 0:
+                confirmed_w = parsed_w
         actions = set[Action]()
         switch = _flag(self._get(self._switch))
         if switch is False and can_start:
             actions.add(Action.START)
         if switch is True and can_stop:
             actions.add(Action.STOP)
-        limits = (
-            _range(current)
-            if adjustable and self._current and self._current.startswith("number.")
-            else None
+        # Never expose an amp write range on a W-only or unknown/conflicting profile,
+        # or on a station-maximum / default profile entity.
+        amp_allowed = (
+            adjustable
+            and self._current is not None
+            and self._current.startswith("number.")
+            and effective_profile is ProfileType.AMPS
+            and not profile_conflict
+            and not _invalid_purpose(current)
         )
+        limits = _range(current) if amp_allowed else None
+        # Explicit W path requires known phases (1 or 3), explicit W profile,
+        # and a session-scoped W number entity (never station maximum).
+        watt_allowed = (
+            power_adjustable
+            and self._power_limit is not None
+            and self._power_limit.startswith("number.")
+            and self._phases in (1, 3)
+            and effective_profile is ProfileType.WATTS
+            and not profile_conflict
+            and not _invalid_purpose(power_limit)
+        )
+        power_limits = _power_range(power_limit) if watt_allowed else None
         power = self._get(self._power)
+        stamp = self._source_stamp("meter", power, now)
         watts = None
         reported = None
+        power_source_at = None
+        observed_at = now
         if power and _value(power) is not None:
-            source = power.attributes.get("source_timestamp")
             unit = power.attributes.get("unit_of_measurement")
             if unit in ("W", "kW"):
                 reported = _scaled(power.state, 1000 if unit == "kW" else 1)
-            if isinstance(source, str) and reported is not None:
-                try:
-                    timestamp = datetime.fromisoformat(source)
-                except ValueError:
-                    pass
-                else:
-                    if (
-                        timestamp.utcoffset() is not None
-                        and self._since <= timestamp <= now
-                    ):
-                        watts = reported
-                        now = timestamp
-        snapshot = Snapshot(
+            if reported is not None and stamp is not None and stamp >= self._since:
+                power_source_at = stamp
+                watts = reported
+                observed_at = power_source_at
+        limit_entity = (
+            power_limit
+            if effective_profile is ProfileType.WATTS and power_limit is not None
+            else (current if current is not None else power_limit)
+        )
+        limit_source_at = self._source_stamp("limit", limit_entity, now)
+        limit_updated_at = _state_updated_at(limit_entity)
+        status_source_at = self._source_stamp("status", status_state, now)
+        status_updated_at = _state_updated_at(status_state)
+        snapshot = self.snapshot_type(
             context,
             Capabilities(frozenset(actions)),
-            now,
+            observed_at,
             connected,
             enabled,
             charging,
             watts,
             ma if ma is not None and ma >= 0 else None,
         )
-        return Reading(snapshot, limits, reported)
+        return Reading(
+            snapshot,
+            limits,
+            reported,
+            adjustable_power=power_limits,
+            confirmed_power_limit_w=confirmed_w,
+            profile_type=None if profile_conflict else effective_profile,
+            charger_generation=charger_generation,
+            limit_source_at=limit_source_at,
+            status_source_at=status_source_at,
+            power_source_at=power_source_at,
+            limit_updated_at=limit_updated_at,
+            status_updated_at=status_updated_at,
+            read_at=now,
+            limit_changed_at=_changed_at(limit_entity) if state_limits else None,
+            status_changed_at=_changed_at(status_state),
+        )
 
     def read(self) -> Reading:
         raise NotImplementedError
@@ -257,32 +594,88 @@ class Adapter:
         reason = Reason.UNGUARDED
         if command.context != state.context:
             reason = Reason.STALE_CONTEXT
-        elif command.expires_at <= datetime.now(UTC):
+        elif command.expires_at <= self._clock():
             reason = Reason.EXPIRED
         elif command.action not in state.capabilities.actions:
             reason = Reason.UNSUPPORTED
         return Result(command, Outcome.NOT_SENT, reason=reason)
 
+    def yielding(self) -> bool:
+        """True only while a hand-over entity is configured and explicitly on."""
+        state = self._get(self._guard)
+        return state is not None and state.state == "on"
+
+    def resolve_power_limit(
+        self, ceiling_w: int, reading: Reading | None = None
+    ) -> int | None:
+        """Return the W = A * phases * 230 setpoint for ceiling_w, or None if refused."""
+        current_reading = reading if reading is not None else self.read()
+        if (
+            self._phases not in (1, 3)
+            or current_reading.profile_type is not ProfileType.WATTS
+            or current_reading.adjustable_power is None
+        ):
+            return None
+        return watt_limit_for_ceiling(
+            ceiling_w,
+            phases=self._phases,
+            power_range=current_reading.adjustable_power,
+        )
+
     async def request_current(self, context: Context, milliamps: int) -> Handoff:
-        """Explicit manual current request. Never convert a watt budget to amps."""
-        return await self._request(context, None, milliamps)
+        """Explicit manual current request. Refused on W-only chargers."""
+        return await self.dispatch(context, ma=milliamps)
+
+    async def request_power(self, context: Context, ceiling_w: int) -> Handoff:
+        """Explicit W path (W = A * phases * 230 <= ceiling_w). Never sends amps."""
+        return await self.dispatch(context, ceiling_w=ceiling_w)
+
+    async def request_power_for_amps(
+        self, context: Context, amps: int, *, ceiling_w: int | None = None
+    ) -> Handoff:
+        """Convert whole amps to W = A * phases * 230 and send over the W path."""
+        watts = amps_to_watts(amps, phases=self._phases)
+        if watts is None:
+            return Handoff.NOT_SENT
+        if ceiling_w is not None and (type(ceiling_w) is not int or watts > ceiling_w):
+            return Handoff.NOT_SENT
+        return await self.request_power(context, watts)
 
     async def request_switch(self, context: Context, action: Action) -> Handoff:
         if action is not Action.START and action is not Action.STOP:
             raise ValueError("Expected start or stop")
-        return await self._request(context, action, None)
+        return await self.dispatch(context, action=action)
 
-    async def _request(
-        self, context: Context, action: Action | None, ma: int | None
+    async def dispatch(
+        self,
+        context: Context,
+        *,
+        action: Action | None = None,
+        ma: int | None = None,
+        ceiling_w: int | None = None,
+        on_send: Callable[[Reading, int | None, datetime], None] | None = None,
     ) -> Handoff:
-        if not self._manual:
+        """Register the actual setpoint and baseline synchronously under the lock."""
+        if sum(x is not None for x in (action, ma, ceiling_w)) != 1:
+            return Handoff.NOT_SENT
+        if not self._manual or not self.yielding():
             return Handoff.NOT_SENT
         async with self._lock:
+            if not self._manual or not self.yielding():
+                # Manual control was disabled or the outlet was not handed over.
+                return Handoff.NOT_SENT
             reading = self.read()
             if reading.snapshot.context != context:
                 return Handoff.NOT_SENT
+            watts = None
             data: dict[str, object]
-            if action is None:
+            if ceiling_w is not None:
+                watts = self.resolve_power_limit(ceiling_w, reading)
+                if watts is None or self._power_limit is None:
+                    return Handoff.NOT_SENT
+                domain, service = "number", "set_value"
+                data = {"entity_id": self._power_limit, "value": watts}
+            elif action is None:
                 limits = reading.adjustable_current
                 if not limits or ma is None or not limits.permits(ma):
                     return Handoff.NOT_SENT
@@ -292,13 +685,29 @@ class Adapter:
                     "value": ma / 1000 if limits.unit == "A" else ma,
                 }
             else:
-                if action not in reading.snapshot.capabilities.actions:
+                if (
+                    not isinstance(action, Action)
+                    or action not in reading.snapshot.capabilities.actions
+                ):
                     return Handoff.NOT_SENT
                 domain, service = (
                     "switch",
                     "turn_on" if action is Action.START else "turn_off",
                 )
                 data = {"entity_id": self._switch}
+            if on_send is not None:
+                on_send(reading, watts, self._clock())
+                # A public callback can synchronously change HA state.
+                live = self.read()
+                if (
+                    live.snapshot.context != context
+                    or live.adjustable_current != reading.adjustable_current
+                    or live.adjustable_power != reading.adjustable_power
+                    or live.snapshot.capabilities != reading.snapshot.capabilities
+                ):
+                    return Handoff.NOT_SENT
+            if not self._manual or not self.yielding():
+                return Handoff.NOT_SENT
             try:
                 await self._hass.services.async_call(
                     domain, service, data, blocking=True
@@ -309,8 +718,26 @@ class Adapter:
             return Handoff.HA_COMPLETED
 
 
+def _ocpp_session_meta(
+    state: State | None,
+) -> tuple[str | None, object, bool]:
+    if state is None or state.state == "unavailable":
+        return None, None, False
+    attrs = state.attributes
+    has_meta = "transaction_id" in attrs or "charger_generation" in attrs
+    tx = attrs.get("transaction_id")
+    session = (
+        str(tx)
+        if isinstance(tx, (int, str)) and not isinstance(tx, bool) and str(tx).strip()
+        else None
+    )
+    return session, attrs.get("charger_generation"), has_meta
+
+
 class OcppAdapter(Adapter):
-    """lbbrhzn/ocpp connector status and session current, never station maximum."""
+    """lbbrhzn/ocpp connector status and session limit, never station maximum."""
+
+    snapshot_type = OcppSnapshot
 
     def __init__(
         self,
@@ -319,20 +746,34 @@ class OcppAdapter(Adapter):
         *,
         status: str,
         session_current: str | None = None,
+        session_power: str | None = None,
         charge_control: str | None = None,
         power: str | None = None,
         allow_manual: bool = False,
+        manual_guard: str | None = None,
+        phases: int | None = None,
+        profile_type: ProfileType | str | None = None,
+        power_limit_required: bool = False,
+        clock: Callable[[], datetime] = _utcnow,
     ) -> None:
         _entity(status, "sensor")
         if session_current is not None:
             _entity(session_current, "number")
+        if session_power is not None:
+            _entity(session_power, "number")
         super().__init__(
             hass,
             target,
             current=session_current,
+            power_limit=session_power,
             switch=charge_control,
             power=power,
             allow_manual=allow_manual,
+            manual_guard=manual_guard,
+            phases=phases,
+            profile_type=profile_type,
+            power_limit_required=power_limit_required,
+            clock=clock,
         )
         self._status = status
 
@@ -340,16 +781,28 @@ class OcppAdapter(Adapter):
         status = self._get(self._status)
         state = (_value(status) or "").lower()
         number = self._get(self._current)
-        attrs = number.attributes if number and number.state != "unavailable" else {}
-        tx = attrs.get("transaction_id")
-        session = (
-            str(tx)
-            if isinstance(tx, (int, str))
-            and not isinstance(tx, bool)
-            and str(tx).strip()
-            else None
+        power_num = self._get(self._power_limit)
+        cur_attrs = (
+            number.attributes if number and number.state != "unavailable" else {}
         )
-        generation = attrs.get("charger_generation")
+        pwr_attrs = (
+            power_num.attributes
+            if power_num and power_num.state != "unavailable"
+            else {}
+        )
+        cur_session, cur_gen, cur_meta = _ocpp_session_meta(number)
+        pwr_session, pwr_gen, pwr_meta = _ocpp_session_meta(power_num)
+        meta_conflict = False
+        if cur_meta and pwr_meta:
+            if cur_session != pwr_session or cur_gen != pwr_gen:
+                meta_conflict = True
+                session, generation = None, None
+            else:
+                session, generation = cur_session, cur_gen
+        elif pwr_meta:
+            session, generation = pwr_session, pwr_gen
+        else:
+            session, generation = cur_session, cur_gen
         active = state in ("charging", "suspendedev", "suspendedevse")
         connected = (
             True
@@ -359,12 +812,26 @@ class OcppAdapter(Adapter):
             else None
         )
         charging = state == "charging" if active or state == "available" else None
-        context = self._context(session, generation, connected)
+        # Preparing can advance before or after the transaction arrives.
+        # Preserve the epoch only on this forward status transition.
+        connection = "preparing" if state == "preparing" else connected
+        if connected and self._identity == (session, generation, "preparing"):
+            self._identity = (session, generation, connected)
+        context = self._context(session, generation, connection)
+        valid_gen = generation if type(generation) is int and generation >= 0 else None
         bound = (
-            (active or state == "occupied")
+            not meta_conflict
+            and (active or state == "occupied")
             and session is not None
-            and type(generation) is int
-            and generation >= 0
+            and valid_gen is not None
+        )
+        # Shared context detects conflicts. Each target must prove membership itself.
+        current_bound = bound and cur_meta and type(cur_gen) is int
+        power_bound = (
+            bound
+            and pwr_meta
+            and type(pwr_gen) is int
+            and not _invalid_purpose(power_num, required=True)
         )
         return self._reading(
             context,
@@ -372,10 +839,19 @@ class OcppAdapter(Adapter):
             None,
             charging,
             number,
-            attrs.get("confirmed_current") if bound else None,
-            adjustable=bound,
-            can_start=state in ("preparing", "occupied") and session is None,
+            cur_attrs.get("confirmed_current") if current_bound else None,
+            adjustable=current_bound,
+            can_start=(
+                not meta_conflict
+                and state in ("preparing", "occupied")
+                and session is None
+            ),
             can_stop=active or (state == "occupied" and session is not None),
+            power_limit=power_num,
+            power_limit_value=pwr_attrs.get("confirmed_power") if power_bound else None,
+            power_adjustable=power_bound,
+            status_state=status,
+            charger_generation=valid_gen,
         )
 
 
@@ -391,10 +867,16 @@ class MatterAdapter(Adapter):
         charging: str,
         supply: str,
         current_limit: str | None = None,
+        power_limit: str | None = None,
         charge_control: str | None = None,
         power: str | None = None,
         allow_manual: bool = False,
         start_supported: bool = False,
+        manual_guard: str | None = None,
+        phases: int | None = None,
+        profile_type: ProfileType | str | None = None,
+        power_limit_required: bool = False,
+        clock: Callable[[], datetime] = _utcnow,
     ) -> None:
         for entity in (plug, charging, supply):
             _entity(entity, "binary_sensor")
@@ -402,9 +884,15 @@ class MatterAdapter(Adapter):
             hass,
             target,
             current=current_limit,
+            power_limit=power_limit,
             switch=charge_control,
             power=power,
             allow_manual=allow_manual,
+            manual_guard=manual_guard,
+            phases=phases,
+            profile_type=profile_type,
+            power_limit_required=power_limit_required,
+            clock=clock,
         )
         self._plug, self._charging, self._supply = plug, charging, supply
         self._start_supported = start_supported is True
@@ -413,8 +901,10 @@ class MatterAdapter(Adapter):
         plug = self._get(self._plug)
         connected = _flag(plug)
         enabled = _flag(self._get(self._supply))
-        charging = _flag(self._get(self._charging))
+        charging_state = self._get(self._charging)
+        charging = _flag(charging_state)
         current = self._get(self._current)
+        power_num = self._get(self._power_limit)
         context = self._context(None, connected, plug.last_changed if plug else None)
         return self._reading(
             context,
@@ -429,4 +919,9 @@ class MatterAdapter(Adapter):
             and enabled is False
             and charging is False,
             can_stop=enabled is True,
+            power_limit=power_num,
+            power_limit_value=_value(power_num),
+            power_adjustable=connected is True and _value(power_num) is not None,
+            status_state=charging_state,
+            state_limits=True,
         )
