@@ -7,7 +7,7 @@ services, switches, control numbers or automations.
 
 ## Marketplace package
 
-This is a development build. To test it in an isolated configuration, run
+For a local build from source, run
 `python3 scripts/build_component.py`. The two archives install the same files.
 
 | Archive | Extract into |
