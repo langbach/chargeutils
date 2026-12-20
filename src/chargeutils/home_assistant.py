@@ -815,6 +815,8 @@ class OcppAdapter(Adapter):
         phases: int | None = None,
         profile_type: ProfileType | str | None = None,
         power_limit_required: bool = False,
+        closed_sessions: frozenset[str] = frozenset(),
+        on_session_closed: Callable[[str], None] | None = None,
         clock: Callable[[], datetime] = _utcnow,
     ) -> None:
         _entity(status, "sensor")
@@ -838,9 +840,25 @@ class OcppAdapter(Adapter):
         )
         self._status = status
         self._last_session: str | None = None
-        self._disconnected_session: str | None = None
+        self._closed = set(closed_sessions)
+        self._on_closed = on_session_closed
+        self._overflow = False
         self._last_phase: str | None = None
         self._last_generation: int | None = None
+
+    def record_disconnect(self, reported: str | None = None) -> None:
+        """Invalidate the last profile even when the status callback was delayed."""
+        self._connection_epoch = None
+        for tx in (self._last_session, reported):
+            if not tx or tx in self._closed:
+                continue
+            if len(self._closed) >= 4096 or len(tx) > 128:
+                self._overflow = True
+            else:
+                self._closed.add(tx)
+            if self._on_closed:
+                self._on_closed(tx)
+        self._last_session = None
 
     def _track_connection(
         self, state: str, generation: int | None, conflict: bool
@@ -942,15 +960,15 @@ class OcppAdapter(Adapter):
         if state in ("available", "finishing") or (
             state == "preparing" and self._last_phase == "active"
         ):
-            self._disconnected_session = (
-                self._last_session or session or self._disconnected_session
-            )
+            self.record_disconnect(session if state != "preparing" else None)
         elif connected and session is not None:
             self._last_session = session
+        if session in self._closed or self._overflow:
+            meta_conflict = True
+            transaction_at = None
         self._track_connection(state, valid_gen, meta_conflict)
         bound = (
-            session != self._disconnected_session
-            and not meta_conflict
+            not meta_conflict
             and (active or state == "occupied")
             and session is not None
             and valid_gen is not None

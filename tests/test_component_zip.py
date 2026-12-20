@@ -2340,6 +2340,7 @@ def test_full_session_history_blocks_start_after_reload(
         o._remember("43")
         o._remember("44")
         assert o._seen_sessions == {"42", "43"}
+        assert (await o.async_request_power(6900)).reason == "session_history_full"
         h.states.remove(POWER)
         h.states.remove(o.ids["session_current"])
         h.states.set(o.ids["status"], "Preparing")
@@ -2354,5 +2355,34 @@ def test_full_session_history_blocks_start_after_reload(
         assert await c.async_unload_entry(h, o.entry)
         await c.async_remove_entry(h, o.entry)
         assert not h.saved
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("queued", [True, False])
+def test_closed_profile_stays_blocked_after_reload(
+    built_component: tuple[Path, Any], queued: bool
+) -> None:
+    async def run() -> None:
+        h, o, _ = await armed_outlet(built_component[1])
+        status = o.ids["status"]
+        if queued:
+            h.states.set(status, "Occupied", fire=False)
+            h.bus.fire(
+                "state_changed",
+                {
+                    "entity_id": status,
+                    "new_state": FakeState(state="Available", attributes={}),
+                },
+            )
+        else:
+            h.states.set(status, "Available")
+            h.states.set(status, "Occupied")
+        for _ in range(2):
+            o.set_manual_armed(True)
+            assert (await o.async_request_power(6900)).state == "not_sent"
+            assert not h.services.calls
+            await h.config_entries.async_reload(o.entry.entry_id)
+            o = o.entry.runtime_data
 
     asyncio.run(run())

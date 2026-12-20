@@ -171,6 +171,7 @@ class Outlet(DataUpdateCoordinator):
         self._cancel_expiry = None
         self._window: ObservationWindow | None = None
         self._seen_sessions: set[str] = set()
+        self._closed_sessions: set[str] = set()
         self._history = (
             _history_store(hass, entry) if "status" in self.sources else None
         )
@@ -195,10 +196,29 @@ class Outlet(DataUpdateCoordinator):
             self._history_full = True
             return
         self._seen_sessions.update(saved["ids"])
+        closed = saved.get("closed", [])
+        if (
+            not isinstance(closed, list)
+            or len(closed) > MAX_SESSIONS
+            or not all(isinstance(s, str) and s in self._seen_sessions for s in closed)
+        ):
+            self._history_full = True
+            return
+        self._closed_sessions.update(closed)
         self._history_full = saved.get("full") is not False
 
     def _history_data(self):
-        return {"ids": sorted(self._seen_sessions), "full": self._history_full}
+        return {
+            "ids": sorted(self._seen_sessions),
+            "closed": sorted(self._closed_sessions),
+            "full": self._history_full,
+        }
+
+    def _mark_closed(self, tx):
+        self._remember(tx)
+        if tx in self._seen_sessions and tx not in self._closed_sessions:
+            self._closed_sessions.add(tx)
+            self._save_history()
 
     def _remember(self, tx):
         if self._history is None or self._history_full or type(tx) not in (int, str):
@@ -211,6 +231,9 @@ class Outlet(DataUpdateCoordinator):
             self._history_full = True
         else:
             self._seen_sessions.add(session)
+        self._save_history()
+
+    def _save_history(self):
         self._history_dirty = True
         data = self._history_data()
         self._history.async_delay_save(lambda: data, 0)
@@ -310,6 +333,8 @@ class Outlet(DataUpdateCoordinator):
                     manual_guard=effective_guard,
                     phases=self.phases,
                     profile_type=self.profile_type,
+                    closed_sessions=frozenset(self._closed_sessions),
+                    on_session_closed=self._mark_closed,
                     power_limit_required="session_power" in self.all_sources,
                     clock=lambda: self._clock(),
                     **{k: v for k, v in ids.items() if k in self.all_sources},
@@ -449,6 +474,12 @@ class Outlet(DataUpdateCoordinator):
             )
         current = self.hass.states.get(source)
         if source in (self.ids.get("status"), self.ids.get("plug")):
+            if (
+                reported
+                and reported.state.lower() in ("available", "finishing")
+                and isinstance(self.adapter, OcppAdapter)
+            ):
+                self.adapter.record_disconnect()
             return (
                 reported is None
                 or current is None
@@ -506,7 +537,7 @@ class Outlet(DataUpdateCoordinator):
     ) -> str:
         if not self.manual_configured or self.adapter is None:
             return "not_configured"
-        if action is Action.START and self._history_full:
+        if action is not Action.STOP and self._history_full:
             return "session_history_full"
         if not self.adapter.yielding():
             return "guard_not_on"
@@ -574,7 +605,7 @@ class Outlet(DataUpdateCoordinator):
             primary = "status" if "status" in self.sources else "plug"
             if (
                 adapter is not self.adapter
-                or (action is Action.START and self._history_full)
+                or (action is not Action.STOP and self._history_full)
                 or not self._same_handover()
                 or self._resolve_guard(registry) != self._effective_guard
                 or self._resolve_sources(registry, primary) != self.ids
@@ -624,7 +655,7 @@ class Outlet(DataUpdateCoordinator):
             adapter
             and reading
             and self.manual_armed
-            and not (action is Action.START and self._history_full)
+            and not (action is not Action.STOP and self._history_full)
             and adapter.yielding()
             and (ceiling_w is None or self.profile_type is ProfileType.WATTS)
         ):

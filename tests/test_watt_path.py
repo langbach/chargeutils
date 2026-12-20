@@ -551,3 +551,24 @@ def test_replug_cannot_reuse_previous_watt_profile(transition: str) -> None:
         is Handoff.HA_COMPLETED
     )
     assert len(ha.services.calls) == 1
+
+
+def test_replay_after_two_disconnects_is_not_a_new_session() -> None:
+    ha = FakeHA()
+    adapter = watt_ocpp(ha, include_current=False)
+    for tx in (42, 43):
+        ha.states["number.session_power"].attributes["transaction_id"] = tx
+        for state in ("Charging", "Available"):
+            ha.states["sensor.status"] = FakeState(state)
+            adapter.read()
+    ha.states["number.session_power"].attributes["transaction_id"] = 42
+    ha.states["sensor.status"] = FakeState("Occupied")
+    replay = adapter.read()
+    assert replay.adjustable_power is None
+    assert replay.transaction_conflict
+    assert replay.transaction_at is None
+    assert (
+        asyncio.run(adapter.request_power(replay.snapshot.context, 7000))
+        is Handoff.NOT_SENT
+    )
+    assert not ha.services.calls
