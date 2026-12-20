@@ -2284,23 +2284,31 @@ def test_rearming_cannot_authorize_work_from_before_rearm(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("conflict", [True, False])
+@pytest.mark.parametrize("mode", ["conflict", "disabled", "normal"])
 def test_start_rejects_reuse_after_reload(
-    built_component: tuple[Path, Any], conflict: bool
+    built_component: tuple[Path, Any], mode: str
 ) -> None:
     async def run() -> None:
         c = built_component[1]
         h, o, _ = await armed_outlet(c)
-        tx = 43 if conflict else 42
+        switch_id = o.ids["charge_control"]
+        tx = 42 if mode == "normal" else 43
         attrs = dict(h.states.require(POWER).attributes, transaction_id=tx)
-        if conflict:
+        if mode == "disabled":
+            o.entry.options["manual_enabled"] = False
+            await h.config_entries.async_reload(o.entry.entry_id)
+            o = o.entry.runtime_data
+            assert "session_power" not in o.all_sources
+            h.states.set(POWER, "6900", attrs)
+            o.entry.options["manual_enabled"] = True
+        if mode == "conflict":
             h.states.set(POWER, "6900", attrs, fire=False)
             await h.config_entries.async_reload(o.entry.entry_id)
             o = o.entry.runtime_data
         h.states.remove(POWER)
         h.states.remove(o.ids["session_current"])
         h.states.set(o.ids["status"], "Preparing")
-        h.states.set(o.ids["charge_control"], "off")
+        h.states.set(switch_id, "off")
         await h.config_entries.async_reload(o.entry.entry_id)
         o = o.entry.runtime_data
         now = datetime.now(UTC)

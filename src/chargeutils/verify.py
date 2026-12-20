@@ -263,7 +263,10 @@ class ObservationWindow:
             return ctx if ctx == req.context else None
         if ctx.target != req.context.target or sample.snapshot.connected is False:
             return None
-        return self._bind_start(sample, ctx)
+        bound = self._bind_start(sample, ctx)
+        if bound is not None and self._connection_epoch is None:
+            self._connection_epoch = sample.connection_epoch
+        return bound
 
     def _bind_start(self, sample: Sample, ctx: Context) -> Context | None:
         req = self.request

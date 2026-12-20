@@ -728,3 +728,26 @@ def test_known_generation_cannot_bridge_an_unrelated_idle_epoch() -> None:
         assess(req, observations, now=T0 + timedelta(seconds=4)).verdict
         is Verdict.CONTEXT_CHANGED
     )
+
+
+def test_first_observed_connection_binds_without_baseline() -> None:
+    from chargeutils.home_assistant import OcppSnapshot
+
+    req = Request(IDLE_CTX, T0, T0 + timedelta(seconds=30), action=Action.START)
+    observations = []
+    for t, ctx, epoch in [(1, IDLE_CTX, "a"), (3, Context(TARGET, "new", "43"), "b")]:
+        now = T0 + timedelta(seconds=t)
+        snap = OcppSnapshot(ctx, Capabilities(), now, connected=True, charging=True)
+        observations.append(
+            Sample(
+                snap,
+                charger_generation=3,
+                source_at=now,
+                transaction_at=now,
+                connection_epoch=epoch,
+            )
+        )
+    assert (
+        assess(req, observations, now=T0 + timedelta(seconds=4)).verdict
+        is Verdict.CONTEXT_CHANGED
+    )

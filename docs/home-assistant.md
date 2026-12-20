@@ -96,8 +96,10 @@ async def request_ten_amps(adapter):
   Missing, conflicting or W-only profiles block current writes.
 - `request_power(context, ceiling_w)` and `request_power_for_amps(context, amps)`
   provide an explicit W path (`W = A × phases × 230`) that floors to whole-amp
-  steps without ever exceeding the requested ceiling, requires a session-scoped
-  W number entity (`TxProfile`, never station maximum), and refuses whenever
+  steps without ever exceeding the requested ceiling. OCPP requires a session
+  W number with explicit `TxProfile` metadata. Matter has no OCPP profile
+  metadata. Only map a Matter number if you have independently verified its
+  scope and reset behavior. Never map a station maximum. Both paths refuse when
   `phases` (`1` or `3`) or `profile_type` (`"W"`) is unknown.
 - `request_switch(context, Action.START)` and `Action.STOP` target the
   configured charge control switch. Check `snapshot.capabilities.actions`

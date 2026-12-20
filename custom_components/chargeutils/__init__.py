@@ -249,7 +249,17 @@ class Outlet(DataUpdateCoordinator):
     def _resolve_sources(self, registry, primary):
         anchor = registry.async_get(self.sources[primary])
         ids = {}
-        for role, uid in self.all_sources.items():
+        watched = self.all_sources
+        # Keep tracking IDs without granting control or adding a sensor.
+        saved = self.entry.options.get("control_sources")
+        if (
+            primary == "status"
+            and not self.manual_configured
+            and isinstance(saved, dict)
+        ):
+            if isinstance(uid := saved.get("session_power"), str):
+                watched.setdefault("session_power", uid)
+        for role, uid in watched.items():
             item = registry.async_get(uid)
             if (
                 item
@@ -299,7 +309,7 @@ class Outlet(DataUpdateCoordinator):
                     profile_type=self.profile_type,
                     power_limit_required="session_power" in self.all_sources,
                     clock=lambda: self._clock(),
-                    **ids,
+                    **{k: v for k, v in ids.items() if k in self.all_sources},
                 )
             elif {"supply", "charging"} <= ids.keys():
                 self.adapter = MatterAdapter(
