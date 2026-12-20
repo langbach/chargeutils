@@ -345,6 +345,8 @@ class Reading:
     read_at: datetime | None = None
     limit_changed_at: datetime | None = None
     status_changed_at: datetime | None = None
+    transaction_at: datetime | None = None
+    transaction_conflict: bool = False
 
 
 def _utcnow() -> datetime:
@@ -479,6 +481,8 @@ class Adapter:
         status_state: State | None = None,
         charger_generation: int | None = None,
         state_limits: bool = False,
+        transaction_at: datetime | None = None,
+        transaction_conflict: bool = False,
     ) -> Reading:
         now = self._clock()
         effective_profile, profile_conflict = _resolve_profile(
@@ -586,6 +590,8 @@ class Adapter:
             limit_updated_at=limit_updated_at,
             status_updated_at=status_updated_at,
             read_at=now,
+            transaction_at=transaction_at,
+            transaction_conflict=transaction_conflict,
             limit_changed_at=_changed_at(limit_entity)
             if state_limits and "limit" not in self._future
             else None,
@@ -839,6 +845,19 @@ class OcppAdapter(Adapter):
         if connected and self._identity == (session, generation, "preparing"):
             self._identity = (session, generation, connected)
         context = self._context(session, generation, connection)
+        stamps = [
+            _source_time(item)
+            if "source_timestamp" in item.attributes
+            else _state_updated_at(item)
+            for item, present in ((number, cur_meta), (power_num, pwr_meta))
+            if session is not None and present and item is not None
+        ]
+        dated = [stamp for stamp in stamps if stamp is not None]
+        transaction_at = (
+            min(dated)
+            if dated and len(dated) == len(stamps) and max(dated) <= self._clock()
+            else None
+        )
         valid_gen = generation if type(generation) is int and generation >= 0 else None
         bound = (
             not meta_conflict
@@ -873,6 +892,8 @@ class OcppAdapter(Adapter):
             power_adjustable=power_bound,
             status_state=status,
             charger_generation=valid_gen,
+            transaction_at=transaction_at,
+            transaction_conflict=meta_conflict,
         )
 
 

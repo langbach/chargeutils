@@ -65,6 +65,8 @@ class Sample:
     offered_power_w: int | None = None
     charger_generation: int | None = None
     changed_at: datetime | None = None
+    transaction_at: datetime | None = None
+    transaction_conflict: bool = False
 
     def __post_init__(self) -> None:
         for stamp in (
@@ -72,6 +74,7 @@ class Sample:
             self.updated_at,
             self.power_source_at,
             self.changed_at,
+            self.transaction_at,
         ):
             if stamp is not None:
                 _aware(stamp)
@@ -113,6 +116,8 @@ def sample_from_reading(reading: Reading, *, for_action: bool = False) -> Sample
         if watts and not for_action
         else None,
         charger_generation=reading.charger_generation,
+        transaction_at=reading.transaction_at,
+        transaction_conflict=reading.transaction_conflict,
     )
 
 
@@ -226,6 +231,8 @@ class ObservationWindow:
     def _bind(self, sample: Sample) -> Context | None:
         req = self.request
         ctx = sample.snapshot.context
+        if sample.transaction_conflict:
+            return None
         if self._generation is not None and sample.charger_generation not in (
             None,
             self._generation,
@@ -239,6 +246,16 @@ class ObservationWindow:
             self._generation = sample.charger_generation
         if ctx == self.context:
             return ctx
+        if isinstance(sample.snapshot, OcppSnapshot) and self.context == req.context:
+            if ctx.session_id is None and sample.charger_generation is not None:
+                return self.context
+            if ctx.session_id is not None and (
+                sample.transaction_at is None
+                or not req.sent_at
+                < sample.transaction_at
+                <= sample.snapshot.observed_at
+            ):
+                return None
         if self.context != req.context or ctx.session_id is None:
             return None
         if ctx.session_id in self._prior or req.expected_session_id not in (

@@ -1670,8 +1670,9 @@ def test_round2_future_before_dispatch(
         assert result.offered_limit_w is None
         assert result.state == "unknown"
 
-        # A newer device report is still usable in the next window.
+        # A newer report is usable after a fresh hand-over and explicit arming.
         hass.states.set(GUARD, "on")
+        outlet.set_manual_armed(True)
         await outlet.async_request_power(7000)
         now += timedelta(seconds=2)
         attrs["source_timestamp"] = now.isoformat()
@@ -1690,7 +1691,9 @@ def test_round2_future_before_dispatch(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("order", ["no_tx", "tx_first", "status_first"])
+@pytest.mark.parametrize(
+    "order", ["no_tx", "tx_first", "status_first", "stale_tx", "partial"]
+)
 def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> None:
     async def run() -> None:
         component = built_component[1]
@@ -1708,12 +1711,21 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
         events = {
             "no_tx": ["status"],
             "tx_first": ["tx", "status"],
+            "stale_tx": ["status", "tx"],
+            "partial": ["partial", "tx", "status"],
             "status_first": ["status", "tx"],
         }[order]
         for event in events:
             now += timedelta(seconds=2)
-            if event == "tx":
-                hass.states.set(POWER, "6900", attrs, last_changed=now)
+            if event == "partial":
+                hass.states.set(
+                    POWER, "6900", dict(attrs, transaction_id=None), last_changed=now
+                )
+            elif event == "tx":
+                source = now if order != "stale_tx" else now - timedelta(minutes=10)
+                hass.states.set(
+                    POWER, "6900", attrs, last_changed=source, last_updated=source
+                )
             else:
                 hass.states.set(
                     status,
@@ -1725,6 +1737,10 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
                 assert outlet.last_record.state == "pending"
         now = record.deadline
         result = outlet.evaluate_last_request()
+        if order == "stale_tx":
+            assert result.state == "context_changed"
+            assert result.bound_session_id is None
+            return
         assert result.state == ("unknown" if order == "no_tx" else "confirmed")
         assert result.bound_session_id == (None if order == "no_tx" else "43")
 
