@@ -158,6 +158,7 @@ class Outlet(DataUpdateCoordinator):
         self.adapter: OcppAdapter | MatterAdapter | None = None
         self.unsubscribe = None
         self.last_record: RequestRecord | None = None
+        self._last_dispatch = None
         self._active_handoff: Handoff | None = None
         self._cancel_expiry = None
         self._window: ObservationWindow | None = None
@@ -274,6 +275,8 @@ class Outlet(DataUpdateCoordinator):
             and self.adapter.yielding()
         )
         guard = self.hass.states.get(self._effective_guard) if can_arm else None
+        if self.adapter and self.manual_armed and not self._same_handover():
+            self.adapter.set_manual(False)
         self.manual_armed = bool(armed) and guard is not None
         self._armed_since = guard.last_changed if self.manual_armed else None
         if self.adapter is not None:
@@ -481,6 +484,9 @@ class Outlet(DataUpdateCoordinator):
         ceiling_w: int | None = None,
         milliamps: int | None = None,
     ) -> RequestRecord:
+        # Do not let a later re-arm authorize work received in a stale lease.
+        if self.manual_armed and not self._same_handover():
+            self.set_manual_armed(False)
         adapter = self.adapter
         reading = adapter.read() if adapter else None
         requested_w = ceiling_w if type(ceiling_w) is int else None
@@ -514,7 +520,7 @@ class Outlet(DataUpdateCoordinator):
                 baseline=sample_from_reading(before, for_action=action is not None),
             )
             window = self._window = ObservationWindow(request)
-            dispatched = self.last_record = RequestRecord(
+            dispatched = self._last_dispatch = self.last_record = RequestRecord(
                 kind=kind,
                 ha_reply=Handoff.UNKNOWN,
                 protocol_acceptance=ProtocolStatus.NOT_OBSERVED,
@@ -578,6 +584,7 @@ class Outlet(DataUpdateCoordinator):
                 self._window is window or self._active_handoff is not None
             ):
                 self._stop_observing()
+                self._last_dispatch = None
                 self.last_record = record
                 self.async_set_updated_data(self.data)
             return record
@@ -588,7 +595,7 @@ class Outlet(DataUpdateCoordinator):
             result = replace(
                 dispatched, ha_reply=handoff, verdict=Verdict.CONTEXT_CHANGED
             )
-            if self.last_record and self.last_record.sent_at == dispatched.sent_at:
+            if self._last_dispatch is dispatched:
                 self.last_record = result
                 self.async_set_updated_data(self.data)
             return result

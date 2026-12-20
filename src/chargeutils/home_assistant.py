@@ -866,10 +866,13 @@ class OcppAdapter(Adapter):
             )
         context = self._context(session, generation, connection)
         stamps = [
-            _source_time(item)
+            self._source_stamp(channel, item, self._clock())
             if "source_timestamp" in item.attributes
             else _state_updated_at(item)
-            for item, present in ((number, cur_meta), (power_num, pwr_meta))
+            for channel, item, present in (
+                ("current", number, cur_meta),
+                ("power_limit", power_num, pwr_meta),
+            )
             if session is not None and present and item is not None
         ]
         dated = [stamp for stamp in stamps if stamp is not None]

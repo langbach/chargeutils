@@ -2162,6 +2162,7 @@ def test_conflicting_profile_cannot_hide_a_future_watt_report(
         current.attributes.pop("charging_rate_unit")
         now += timedelta(seconds=4)
         assert outlet.adapter.read().limit_source_at is None
+        assert outlet.adapter.read().transaction_at is None
         attrs["source_timestamp"] = now.isoformat()
         hass.states.set(POWER, "6900", attrs)
         assert outlet.adapter.read().limit_source_at == now
@@ -2226,5 +2227,31 @@ def test_open_options_pin_registry_identity(
             assert result == {"type": "abort", "reason": "device_changed"}
             assert entry.options["control_sources"]["power_limit"] == power.id
         assert not hass.services.calls
+
+    asyncio.run(run())
+
+
+def test_rearming_cannot_authorize_work_from_before_rearm(
+    built_component: tuple[Path, Any],
+) -> None:
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1])
+        hass.services.gate.clear()
+        first = asyncio.create_task(outlet.async_request_power(6900))
+        await asyncio.sleep(0)
+        previous = hass.states.require(GUARD).last_changed
+        hass.states.set(GUARD, "off", fire=False)
+        hass.states.set(
+            GUARD, "on", last_changed=previous + timedelta(seconds=5), fire=False
+        )
+        second = asyncio.create_task(outlet.async_request_power(5520))
+        await asyncio.sleep(0)
+        outlet.set_manual_armed(True)
+        hass.services.gate.set()
+        assert (await first).sent_watts == 6900
+        assert (await second).state == "not_sent"
+        assert len(hass.services.calls) == 1
+        assert (await outlet.async_request_power(5520)).sent_watts == 5520
+        assert len(hass.services.calls) == 2
 
     asyncio.run(run())
