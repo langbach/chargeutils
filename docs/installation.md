@@ -5,7 +5,19 @@ OCPP or Matter integration connected. It remains responsible for communication.
 Chargeutils listens to state changes inside Home Assistant. It registers no
 services, switches, control numbers or automations.
 
-## Marketplace package
+## Install through Marketplace
+
+1. Add [langbach/chargeutils](https://github.com/langbach/chargeutils) as a
+   custom repository of type **Integration** in Marketplace.
+2. Install [Chargeutils 0.1.0](https://github.com/langbach/chargeutils/releases/tag/0.1.0).
+   Restart Home Assistant when your existing controller can safely be interrupted.
+3. Under **Settings → Devices & services → Add integration**, choose **Chargeutils**,
+   select your backend and choose the connector or plug. For Matter, also choose
+   the charging and supply sensors. Check that all sources belong to one outlet.
+4. [Compare your outlet readings](#what-to-check-before-using-the-readings)
+   before trying the [examples](examples.md).
+
+## Package formats
 
 For a local build from source, run
 `python3 scripts/build_component.py`. The two archives install the same files.
@@ -22,8 +34,6 @@ manual archive separate. Check HACS and Hassfest, set GitHub topics such as
 `home-assistant`, `ocpp`, `matter` and `ev-charging`, then test installation,
 update and removal before submitting to the
 [Marketplace catalog](https://contributors.home-assistant.io/marketplace/guides/catalog/).
-After publication, add `langbach/chargeutils` as a custom integration repository
-in Marketplace and install Chargeutils. Restart HA and continue at step 3 below.
 
 ## Manual installation
 
@@ -46,11 +56,11 @@ in Marketplace and install Chargeutils. Restart HA and continue at step 3 below.
    share a device, check the endpoint of each selected source yourself.
    Leave optional sources empty when uncertain. Repeat for other outlets.
 
-This is an experimental custom component for manual installation. Home Assistant
-will display the usual custom integration warning. It has no HACS release.
+Home Assistant displays its usual custom integration warning.
 To change the source mapping, remove the Chargeutils entry and add it again.
-To uninstall, remove its entries first, delete only the `custom_components/chargeutils`
-folder and restart HA. Leave your backend integration in place.
+To uninstall, remove its entries first. Uninstall through Marketplace or, for a
+manual installation, delete only the `custom_components/chargeutils` folder.
+Restart HA. Leave your backend integration in place.
 
 ## What to check before using the readings
 
@@ -82,7 +92,7 @@ and load the archive with synthetic sources and require no physical charger.
 ```sh
 # HA 2026.10.4 with integration test fixtures
 python -m pip install pytest-homeassistant-custom-component==0.13.375
-python -m pytest --asyncio-mode=auto integration_tests/component.py
+python -m pytest --asyncio-mode=auto integration_tests/component.py integration_tests/examples.py
 
 # HA 2026.12.2 with a temporary configuration directory
 python -m pip install homeassistant==2026.12.2
@@ -90,5 +100,5 @@ python -m integration_tests.restart
 ```
 
 The first suite exercises both configuration flows, entity changes, removal,
-reload and unload. The second runs two HA instances in succession and checks
+reload, unload, notification timing and the history card configuration. The second runs two HA instances in succession and checks
 that an OCPP outlet retains its entity IDs and waits for live source states.
