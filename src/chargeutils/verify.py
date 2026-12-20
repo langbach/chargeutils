@@ -211,7 +211,7 @@ class ObservationWindow:
             self._prior.add(self._baseline.snapshot.context.session_id)
         for sample in pre:
             ctx = sample.snapshot.context
-            if ctx.session_id is not None:
+            if ctx.target == request.context.target and ctx.session_id is not None:
                 self._prior.add(ctx.session_id)
             if ctx == request.context and (
                 self._baseline is None
@@ -244,18 +244,26 @@ class ObservationWindow:
             return None
         if self._generation is None:
             self._generation = sample.charger_generation
-        if ctx == self.context:
-            return ctx
-        if isinstance(sample.snapshot, OcppSnapshot) and self.context == req.context:
-            if ctx.session_id is None and sample.charger_generation is not None:
-                return self.context
-            if ctx.session_id is not None and (
-                sample.transaction_at is None
+        if isinstance(sample.snapshot, OcppSnapshot):
+            # Recheck the proof even after binding. A replay can keep the same ID.
+            if ctx.session_id is None:
+                if self.context != req.context:
+                    return None
+                return (
+                    self.context
+                    if ctx == req.context or self._generation is not None
+                    else None
+                )
+            if (
+                sample.charger_generation is None
+                or sample.transaction_at is None
                 or not req.sent_at
                 < sample.transaction_at
                 <= sample.snapshot.observed_at
             ):
                 return None
+        if ctx == self.context:
+            return ctx
         if self.context != req.context or ctx.session_id is None:
             return None
         if ctx.session_id in self._prior or req.expected_session_id not in (

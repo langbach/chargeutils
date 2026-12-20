@@ -215,10 +215,9 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                     else:
                         errors["base"] = "invalid_source"
                 elif key in ("session_power", "power_limit") and current_ctrl.get(key):
-                    # An unavailable binding has no selectable default to clear.
-                    uid = current_ctrl[key]
-                    if all(candidates[entity].id != uid for entity in allowed):
-                        control_sources[key] = uid
+                    # An omitted field may have been hidden when the form opened.
+                    # Never infer permission to fall back to amps from omission.
+                    control_sources[key] = current_ctrl[key]
             raw_profile = user_input.get("profile_type", "unknown")
             if raw_profile not in PROFILE_OPTIONS:
                 errors["base"] = "invalid_profile"

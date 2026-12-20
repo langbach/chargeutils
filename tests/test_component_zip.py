@@ -1692,7 +1692,16 @@ def test_round2_future_before_dispatch(
 
 
 @pytest.mark.parametrize(
-    "order", ["no_tx", "tx_first", "status_first", "stale_tx", "partial"]
+    "order",
+    [
+        "no_tx",
+        "tx_first",
+        "status_first",
+        "stale_tx",
+        "partial",
+        "missing_generation",
+        "replay",
+    ],
 )
 def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> None:
     async def run() -> None:
@@ -1708,7 +1717,11 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
         hass.states.set(outlet.ids["charge_control"], "off")
         record = await outlet.async_request_switch(component.Action.START)
         assert record.state == "pending"
+        if order == "missing_generation":
+            attrs.pop("charger_generation")
         events = {
+            "missing_generation": ["status", "tx"],
+            "replay": ["tx", "old_tx", "status"],
             "no_tx": ["status"],
             "tx_first": ["tx", "status"],
             "stale_tx": ["status", "tx"],
@@ -1721,8 +1734,12 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
                 hass.states.set(
                     POWER, "6900", dict(attrs, transaction_id=None), last_changed=now
                 )
-            elif event == "tx":
-                source = now if order != "stale_tx" else now - timedelta(minutes=10)
+            elif event in ("tx", "old_tx"):
+                source = (
+                    now
+                    if order != "stale_tx" and event != "old_tx"
+                    else now - timedelta(minutes=10)
+                )
                 hass.states.set(
                     POWER, "6900", attrs, last_changed=source, last_updated=source
                 )
@@ -1737,7 +1754,7 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
                 assert outlet.last_record.state == "pending"
         now = record.deadline
         result = outlet.evaluate_last_request()
-        if order == "stale_tx":
+        if order in ("stale_tx", "missing_generation", "replay"):
             assert result.state == "context_changed"
             assert result.bound_session_id is None
             return
@@ -1777,8 +1794,10 @@ def test_round2_callback_loses_amp_profile(built_component: tuple[Path, Any]) ->
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("returns_before_save", [False, True])
 def test_round3_options_keep_missing_w_source(
     built_component: tuple[Path, Any],
+    returns_before_save: bool,
 ) -> None:
     async def run() -> None:
         hass, outlet, _ = await armed_outlet(built_component[1], None)
@@ -1789,6 +1808,7 @@ def test_round3_options_keep_missing_w_source(
         assert outlet.adapter.read().adjustable_current is None
         power_entry = hass.entity_registry.async_get(POWER)
         assert power_entry is not None
+        power = hass.states.require(POWER)
         power_entry.disabled = True
         hass.states.remove(POWER)
         hass.bus.fire("entity_registry_updated")
@@ -1805,6 +1825,9 @@ def test_round3_options_keep_missing_w_source(
         options.config_entry = entry
         form = await options.async_step_init(None)
         assert "session_power" not in form["data_schema"].schema
+        if returns_before_save:
+            power_entry.disabled = False
+            hass.states.set(POWER, power.state, power.attributes)
         result = await options.async_step_init(
             {
                 "manual_enabled": True,
@@ -1821,6 +1844,7 @@ def test_round3_options_keep_missing_w_source(
         outlet.set_manual_armed(True)
         await outlet.async_request_current(10000)
         assert not hass.services.calls
+        assert entry.options["control_sources"]["session_power"] == power_entry.id
 
     asyncio.run(run())
 
@@ -2014,8 +2038,12 @@ def test_watt_metadata_cannot_replace_operator_confirmation(
     asyncio.run(run())
 
 
-def test_delayed_disconnect_invalidates_queued_request(
+@pytest.mark.parametrize(
+    "change", ["disconnect", "transaction", "generation", "restored"]
+)
+def test_delayed_change_invalidates_queued_request(
     built_component: tuple[Path, Any],
+    change: str,
 ) -> None:
     async def run() -> None:
         hass, outlet, _ = await armed_outlet(built_component[1])
@@ -2024,17 +2052,46 @@ def test_delayed_disconnect_invalidates_queued_request(
         await asyncio.sleep(0)
         second = asyncio.create_task(outlet.async_request_power(5520))
         await asyncio.sleep(0)
-        status = outlet.ids["status"]
-        for state in (
-            types.SimpleNamespace(state="Available"),
-            hass.states.require(status),
-        ):
-            hass.bus.fire("state_changed", {"entity_id": status, "new_state": state})
+        source = {"disconnect": outlet.ids["status"], "restored": GUARD}.get(
+            change, POWER
+        )
+        current = hass.states.require(source)
+        attrs = dict(current.attributes)
+        if change == "transaction":
+            attrs["transaction_id"] = 43
+        elif change == "generation":
+            attrs["charger_generation"] = 4
+        elif change == "restored":
+            attrs["restored"] = True
+        intermediate = types.SimpleNamespace(
+            state="Available" if change == "disconnect" else current.state,
+            attributes=attrs,
+            last_changed=current.last_changed,
+        )
+        for state in (intermediate, current):
+            hass.bus.fire("state_changed", {"entity_id": source, "new_state": state})
         hass.services.gate.set()
         result = await first
         assert (await second).state == "not_sent"
         assert len(hass.services.calls) == 1
         assert result.verdict.value == "context_changed"
         assert not outlet.manual_armed
+        if change == "transaction":
+            assert "43" in outlet._seen_sessions
+
+    asyncio.run(run())
+
+
+def test_delayed_value_only_update_retains_permission(
+    built_component: tuple[Path, Any],
+) -> None:
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1])
+        current = hass.states.require(POWER)
+        previous = FakeState(state="5520", attributes=dict(current.attributes))
+        hass.bus.fire("state_changed", {"entity_id": POWER, "new_state": previous})
+        assert outlet.manual_armed
+        await outlet.async_request_power(6900)
+        assert len(hass.services.calls) == 1
 
     asyncio.run(run())

@@ -348,25 +348,54 @@ class Outlet(DataUpdateCoordinator):
             and self.adapter.yielding()
         )
 
+    def _lost_context(self, event):
+        """Check queued transitions even if the live state has since recovered."""
+        if event is None or "new_state" not in event.data:
+            return False
+        source = event.data.get("entity_id")
+        if not source:
+            return False
+        reported = event.data["new_state"]
+        if source == self._effective_guard:
+            return (
+                reported is None
+                or reported.state != "on"
+                or bool(reported.attributes.get("restored"))
+            )
+        current = self.hass.states.get(source)
+        if source in (self.ids.get("status"), self.ids.get("plug")):
+            return (
+                reported is None or current is None or reported.state != current.state
+            )
+        if source not in (
+            self.ids.get("session_power"),
+            self.ids.get("session_current"),
+        ):
+            return False
+        if (
+            reported is None
+            or reported.state in ("unknown", "unavailable")
+            or reported.attributes.get("restored")
+        ):
+            return True
+        attrs = reported.attributes
+        tx = attrs.get("transaction_id")
+        if type(tx) in (str, int) and str(tx).strip():
+            self._seen_sessions.add(str(tx))
+        return current is None or any(
+            attrs.get(key) != current.attributes.get(key)
+            for key in ("transaction_id", "charger_generation")
+        )
+
     @callback
     def refresh_states(self, event=None):
-        # A queued event can describe a disconnect already hidden by a reconnect.
-        if event is not None and "new_state" in event.data:
-            source = event.data.get("entity_id")
-            if source and source in (self.ids.get("status"), self.ids.get("plug")):
-                reported = event.data["new_state"]
-                current = self.hass.states.get(source)
-                if (
-                    reported is None
-                    or current is None
-                    or reported.state != current.state
-                ):
-                    if self._window and self.last_record:
-                        self.last_record = replace(
-                            self.last_record, verdict=Verdict.CONTEXT_CHANGED
-                        )
-                    self._stop_observing()
-                    self.set_manual_armed(False)
+        if self._lost_context(event):
+            if self._window and self.last_record:
+                self.last_record = replace(
+                    self.last_record, verdict=Verdict.CONTEXT_CHANGED
+                )
+            self._stop_observing()
+            self.set_manual_armed(False)
         if self.manual_armed and not self._same_handover():
             self.set_manual_armed(False)
         reading = self.adapter.read() if self.adapter else None

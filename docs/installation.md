@@ -53,11 +53,13 @@ in Marketplace and install Chargeutils. Restart HA and continue at step 3 below.
    share a device, check the endpoint of each selected source yourself.
    Leave optional sources empty when uncertain. Repeat for other outlets.
 
-This is an experimental custom component for manual installation. Home Assistant
-will display the usual custom integration warning. It has no HACS release.
+Marketplace release 0.1.0 provides monitoring only. Manual controls require
+a build from this branch. Home Assistant displays the usual custom integration warning.
+A configured power source remains bound even if temporarily missing from Options.
+To replace it, select a new source explicitly.
 To change the source mapping, remove the Chargeutils entry and add it again.
-To uninstall, remove its entries first, delete only the `custom_components/chargeutils`
-folder and restart HA. Leave your backend integration in place.
+To uninstall, remove its entries first. Uninstall through Marketplace or, for a manual
+installation, delete only the `custom_components/chargeutils` folder. Restart HA. Leave your backend integration in place.
 
 ## What to check before using the readings
 

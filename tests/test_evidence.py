@@ -643,3 +643,16 @@ def test_generation_loss_and_conflict_invalidate_measurements() -> None:
             assess(request, [changed], now=T0 + timedelta(seconds=5)).verdict
             is Verdict.CONTEXT_CHANGED
         )
+
+
+def test_other_outlet_can_share_the_same_transaction_number() -> None:
+    from chargeutils.model import Target
+
+    req = Request(IDLE_CTX, T0, T0 + timedelta(seconds=60), action=Action.START)
+    other = Context(Target("garage", "2"), "epoch-a", "42")
+    result = assess(
+        req,
+        [make_sample(-10, ctx=other), make_sample(3, ctx=CTX, source_seconds=2)],
+        now=T0 + timedelta(seconds=4),
+    )
+    assert result.verdict is Verdict.CONFIRMED
