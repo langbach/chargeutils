@@ -171,10 +171,17 @@ def watt_limit_for_ceiling(
         return watts
     if ceiling_w > power_range.maximum_w:
         return None
-    while watts >= power_range.minimum_w and watts > 0:
-        if power_range.permits(watts):
+    if power_range.step_w <= 0:
+        return None
+    # Descend the charger's supported steps. Remainders modulo one amp
+    # repeat within amp_step checks even for a very large power range.
+    watts -= (watts - power_range.minimum_w) % power_range.step_w
+    for _ in range(amp_step):
+        if watts < power_range.minimum_w or watts <= 0:
+            return None
+        if watts % amp_step == 0:
             return watts
-        watts -= amp_step
+        watts -= power_range.step_w
     return None
 
 
@@ -398,6 +405,7 @@ class Adapter:
         self._power = power
         self._phases = phases
         self._profile_type = parsed_profile
+        self._permission_epoch = 0
         self._manual = allow_manual is True
         self._guard = manual_guard
         self._clock = clock
@@ -412,6 +420,8 @@ class Adapter:
 
     def set_manual(self, enabled: bool) -> None:
         """Toggle runtime manual enablement without resetting session identity."""
+        if self._manual != (enabled is True):
+            self._permission_epoch += 1
         self._manual = enabled is True
 
     @property
@@ -437,8 +447,6 @@ class Adapter:
     def _source_stamp(
         self, channel: str, state: State | None, now: datetime
     ) -> datetime | None:
-        if channel != "meter" and _value(state) is None:
-            return None
         stamp = _source_time(state)
         if stamp is None:
             return None
@@ -448,6 +456,8 @@ class Adapter:
             return None
         if stamp > now:
             self._future[channel] = stamp
+            return None
+        if channel != "meter" and _value(state) is None:
             return None
         return stamp
 
@@ -576,8 +586,12 @@ class Adapter:
             limit_updated_at=limit_updated_at,
             status_updated_at=status_updated_at,
             read_at=now,
-            limit_changed_at=_changed_at(limit_entity) if state_limits else None,
-            status_changed_at=_changed_at(status_state),
+            limit_changed_at=_changed_at(limit_entity)
+            if state_limits and "limit" not in self._future
+            else None,
+            status_changed_at=_changed_at(status_state)
+            if "status" not in self._future
+            else None,
         )
 
     def read(self) -> Reading:
@@ -599,6 +613,12 @@ class Adapter:
         elif command.action not in state.capabilities.actions:
             reason = Reason.UNSUPPORTED
         return Result(command, Outcome.NOT_SENT, reason=reason)
+
+    def _permission(self) -> tuple[int, datetime] | None:
+        state = self._get(self._guard)
+        if not self._manual or state is None or state.state != "on":
+            return None
+        return self._permission_epoch, state.last_changed
 
     def yielding(self) -> bool:
         """True only while a hand-over entity is configured and explicitly on."""
@@ -658,10 +678,11 @@ class Adapter:
         """Register the actual setpoint and baseline synchronously under the lock."""
         if sum(x is not None for x in (action, ma, ceiling_w)) != 1:
             return Handoff.NOT_SENT
-        if not self._manual or not self.yielding():
+        permission = self._permission()
+        if permission is None:
             return Handoff.NOT_SENT
         async with self._lock:
-            if not self._manual or not self.yielding():
+            if permission != self._permission():
                 # Manual control was disabled or the outlet was not handed over.
                 return Handoff.NOT_SENT
             reading = self.read()
@@ -706,7 +727,7 @@ class Adapter:
                     or live.snapshot.capabilities != reading.snapshot.capabilities
                 ):
                     return Handoff.NOT_SENT
-            if not self._manual or not self.yielding():
+            if permission != self._permission():
                 return Handoff.NOT_SENT
             try:
                 await self._hass.services.async_call(

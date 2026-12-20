@@ -175,6 +175,10 @@ class FakeConfigEntry:
         self.title = title
         self.data = dict(data)
         self.options = dict(options or {})
+        if self.options.get("manual_guard"):
+            self.options.setdefault(
+                "manual_guard_id", "uid-" + self.options["manual_guard"].split(".")[1]
+            )
         self.runtime_data: Any = None
         self._on_unload: list[Any] = []
         self._update_listeners: list[Any] = []
@@ -242,6 +246,16 @@ class FakeHomeAssistant:
         self.states = FakeStates(self.bus)
         self.services = FakeServices()
         self.entity_registry = FakeEntityRegistry()
+        for name in ("manual", "manual_a", "manual_garage", "manual_carport"):
+            self.entity_registry.add(
+                FakeRegistryEntry(
+                    "uid-" + name,
+                    "input_boolean." + name,
+                    "input_boolean",
+                    "input_boolean",
+                    name,
+                )
+            )
         self.device_registry = FakeDeviceRegistry()
         self.config_entries = FakeConfigEntries(self)
 
@@ -1006,6 +1020,8 @@ def test_ocpp_watt_manual_control_lifecycle_disabling_reload_and_restart(
 
         # 3. Hand-over ON: W-only path sends 6900 W for 7000 W ceiling, blocks A.
         hass.states.set("input_boolean.manual_garage", "on")
+        assert not e["manual_control"].is_on
+        await e["manual_control"].async_turn_on()
         cur_refused = await entry.runtime_data.async_request_current(10000)
         assert cur_refused.state == "not_sent"
         assert cur_refused.reason == "watt_only_profile"
@@ -1835,5 +1851,106 @@ def test_round3_meter_future_before_unit(built_component: tuple[Path, Any]) -> N
             last_updated=now,
         )
         assert outlet.last_record.measured_power_w is None
+
+    asyncio.run(run())
+
+
+def test_handover_identity_and_options(built_component: tuple[Path, Any]) -> None:
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1])
+        entry = outlet.entry
+        flow = importlib.import_module("custom_components.chargeutils.config_flow")
+        options = flow.ChargeutilsFlow.async_get_options_flow(entry)
+        options.hass = hass
+        options.config_entry = entry
+        item = hass.entity_registry.add(
+            FakeRegistryEntry(
+                "own", "switch.own", "switch", "chargeutils", "manual_control"
+            )
+        )
+        response = await options.async_step_init(
+            {"manual_enabled": True, "manual_guard": item.entity_id}
+        )
+        assert response["errors"]["manual_guard"] == "invalid_guard"
+        del hass.entity_registry.entities["uid-manual"]
+        hass.entity_registry.add(
+            FakeRegistryEntry(
+                "replacement", GUARD, "input_boolean", "input_boolean", "replacement"
+            )
+        )
+        hass.bus.fire("entity_registry_updated")
+        assert not outlet.manual_armed
+        outlet.set_manual_armed(True)
+        await outlet.async_request_power(6900)
+        assert not hass.services.calls
+
+    asyncio.run(run())
+
+
+def test_permission_cannot_be_armed_in_advance(
+    built_component: tuple[Path, Any],
+) -> None:
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1])
+        hass.states.set(GUARD, "off")
+        outlet.set_manual_armed(True)
+        assert not outlet.manual_armed
+        hass.states.set(GUARD, "on")
+        await outlet.async_request_power(6900)
+        assert not hass.services.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("drop_guard", [True, False])
+def test_queued_requests_cannot_cross_handover(
+    built_component: tuple[Path, Any], drop_guard: bool
+) -> None:
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1])
+        hass.services.gate.clear()
+        first = asyncio.create_task(outlet.async_request_power(6900))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(outlet.async_request_power(5520))
+        await asyncio.sleep(0)
+        if drop_guard:
+            hass.states.set(GUARD, "off")
+            hass.states.set(GUARD, "on")
+        else:
+            outlet.set_manual_armed(False)
+        outlet.set_manual_armed(True)
+        hass.services.gate.set()
+        await first
+        assert (await second).state == "not_sent"
+        assert len(hass.services.calls) == 1
+
+    asyncio.run(run())
+
+
+def test_matter_missing_power_binding_survives_options(
+    built_component: tuple[Path, Any],
+) -> None:
+    async def run() -> None:
+        hass = FakeHomeAssistant()
+        ents = _setup_matter_device(hass, "carport")
+        entry = FakeConfigEntry(
+            entry_id="port",
+            unique_id=ents["plug"].id,
+            title="Carport",
+            data={
+                "backend": "matter",
+                "device": "carport",
+                "sources": {"plug": ents["plug"].id},
+            },
+            options={"control_sources": {"power_limit": "missing"}},
+        )
+        flow = importlib.import_module("custom_components.chargeutils.config_flow")
+        options = flow.ChargeutilsFlow.async_get_options_flow(entry)
+        options.hass = hass
+        options.config_entry = entry
+        result = await options.async_step_init(
+            {"manual_enabled": True, "manual_guard": GUARD}
+        )
+        assert result["data"]["control_sources"]["power_limit"] == "missing"
 
     asyncio.run(run())

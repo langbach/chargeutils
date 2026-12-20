@@ -564,3 +564,14 @@ def test_invalid_or_future_evidence_is_not_confirmation() -> None:
     result = assess(request, [stale, future], now=T0 + timedelta(seconds=30))
     assert result.verdict is Verdict.PENDING
     assert result.offered_limit_w is None
+
+
+def test_generation_change_invalidates_matching_limit() -> None:
+    request = Request(
+        CTX, T0, T0 + timedelta(seconds=30), watts=6900, charger_generation=3
+    )
+    sample = make_sample(4, offered_w=6900, source_seconds=3, generation=4)
+    assert (
+        assess(request, [sample], now=T0 + timedelta(seconds=5)).verdict
+        is Verdict.CONTEXT_CHANGED
+    )

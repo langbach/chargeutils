@@ -129,6 +129,7 @@ class Outlet(DataUpdateCoordinator):
             "manual_enabled"
         ) is True and valid_guard_entity(guard)
         self.guard_entity_id: str | None = guard if self.manual_configured else None
+        self.guard_id = opts.get("manual_guard_id")
         raw_ctrl = opts.get("control_sources") if self.manual_configured else None
         self.control_sources: dict[str, str] = (
             dict(raw_ctrl) if isinstance(raw_ctrl, dict) else {}
@@ -173,17 +174,14 @@ class Outlet(DataUpdateCoordinator):
     def _resolve_guard(self, registry) -> str | None:
         if not self.manual_configured or not valid_guard_entity(self.guard_entity_id):
             return None
-        # If the guard exists in the entity registry and is disabled, fail closed.
-        if hasattr(registry, "async_get_entity_id"):
-            item = registry.async_get(self.guard_entity_id)
-        else:
-            item = None
-        if item is None and hasattr(registry, "entities"):
-            for candidate in registry.entities.values():
-                if candidate.entity_id == self.guard_entity_id:
-                    item = candidate
-                    break
-        if item is not None and item.disabled:
+        item = registry.async_get(self.guard_entity_id)
+        if (
+            item is None
+            or item.disabled
+            or item.id != self.guard_id
+            or item.platform == DOMAIN
+            or item.device_id == self.entry.data["device"]
+        ):
             return None
         return self.guard_entity_id
 
@@ -260,7 +258,13 @@ class Outlet(DataUpdateCoordinator):
     @callback
     def set_manual_armed(self, armed: bool) -> None:
         """Arm or disarm manual writes at runtime. Always resets to False on reload/restart."""
-        can_arm = self.manual_configured and self._effective_guard is not None
+        can_arm = (
+            self.manual_configured
+            and self.adapter is not None
+            and self._effective_guard is not None
+            and self._resolve_guard(er.async_get(self.hass)) == self._effective_guard
+            and self.adapter.yielding()
+        )
         self.manual_armed = bool(armed) and can_arm
         if self.adapter is not None:
             self.adapter.set_manual(self.manual_armed)
@@ -268,6 +272,14 @@ class Outlet(DataUpdateCoordinator):
 
     @callback
     def close(self):
+        if (
+            self._window
+            and self.last_record
+            and self.last_record.verdict in (Verdict.PENDING, Verdict.UNKNOWN)
+        ):
+            self.last_record = replace(
+                self.last_record, verdict=Verdict.CONTEXT_CHANGED
+            )
         self._stop_observing()
         self.manual_armed = False
         if self.adapter is not None:
@@ -316,6 +328,8 @@ class Outlet(DataUpdateCoordinator):
 
     @callback
     def refresh_states(self, event=None):
+        if self.manual_armed and self.adapter and not self.adapter.yielding():
+            self.set_manual_armed(False)
         reading = self.adapter.read() if self.adapter else None
         if reading is not None:
             session_id = reading.snapshot.context.session_id
@@ -340,10 +354,10 @@ class Outlet(DataUpdateCoordinator):
     ) -> str:
         if not self.manual_configured or self.adapter is None:
             return "not_configured"
-        if not self.manual_armed:
-            return "manual_disabled"
         if not self.adapter.yielding():
             return "guard_not_on"
+        if not self.manual_armed:
+            return "manual_disabled"
         if reading is None:
             return "unavailable"
         if action is not None:
@@ -464,7 +478,9 @@ class Outlet(DataUpdateCoordinator):
                 ),
             )
             # A refusal cannot interrupt a service call still in progress.
-            if self._window is window or self._active_handoff is not None:
+            if adapter is self.adapter and (
+                self._window is window or self._active_handoff is not None
+            ):
                 self._stop_observing()
                 self.last_record = record
                 self.async_set_updated_data(self.data)

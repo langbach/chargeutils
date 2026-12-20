@@ -226,14 +226,17 @@ class ObservationWindow:
     def _bind(self, sample: Sample) -> Context | None:
         req = self.request
         ctx = sample.snapshot.context
+        if self._generation is not None and sample.charger_generation not in (
+            None,
+            self._generation,
+        ):
+            return None
         if req.action is not Action.START or req.context.session_id is not None:
             return ctx if ctx == req.context else None
         if ctx.target != req.context.target or sample.snapshot.connected is False:
             return None
         if self._generation is None:
             self._generation = sample.charger_generation
-        elif sample.charger_generation not in (None, self._generation):
-            return None
         if ctx == self.context:
             return ctx
         if self.context != req.context or ctx.session_id is None:

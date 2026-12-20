@@ -180,9 +180,18 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
             if not enabled:
                 return self.async_create_entry(title="", data={"manual_enabled": False})
             guard = user_input.get("manual_guard")
+            registration = (
+                registry.async_get(guard) if valid_guard_entity(guard) else None
+            )
             if not guard:
                 errors["manual_guard"] = "missing_guard"
-            elif not valid_guard_entity(guard) or guard in existing_ids:
+            elif (
+                registration is None
+                or registration.disabled
+                or registration.platform == DOMAIN
+                or registration.device_id == device_id
+                or guard in existing_ids
+            ):
                 errors["manual_guard"] = "invalid_guard"
             control_sources = {}
             for key, allowed in allowed_by_role.items():
@@ -194,7 +203,7 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                             errors["manual_guard"] = "invalid_guard"
                     else:
                         errors["base"] = "invalid_source"
-                elif key == "session_power" and current_ctrl.get(key):
+                elif key in ("session_power", "power_limit") and current_ctrl.get(key):
                     # An unavailable binding has no selectable default to clear.
                     uid = current_ctrl[key]
                     if all(candidates[entity].id != uid for entity in allowed):
@@ -209,6 +218,7 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                 data = {
                     "manual_enabled": True,
                     "manual_guard": guard,
+                    "manual_guard_id": registration.id,
                     "control_sources": control_sources,
                     "profile_type": None if raw_profile == "unknown" else raw_profile,
                     "phases": None if raw_phases == "unknown" else int(raw_phases),

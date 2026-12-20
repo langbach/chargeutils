@@ -483,3 +483,16 @@ def test_recheck_range_before_dispatch_and_do_not_retry_timeout() -> None:
     ha.services.timeout = True
     assert asyncio.run(adapter.request_power(ctx, 5520)) is Handoff.UNKNOWN
     assert len(ha.services.calls) == 1
+
+
+def test_incompatible_large_watt_range() -> None:
+    assert (
+        watt_limit_for_ceiling(
+            9999999999, phases=1, power_range=PowerRange(1, 9999999999, 2)
+        )
+        is None
+    )
+    assert (
+        watt_limit_for_ceiling(7000, phases=1, power_range=PowerRange(0, 8000, 0))
+        is None
+    )
