@@ -166,6 +166,13 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
         }
         current = entry.options or {}
         current_ctrl = current.get("control_sources") or {}
+        saved_guard = current.get("manual_guard")
+        saved_item = (
+            registry.async_get(saved_guard) if valid_guard_entity(saved_guard) else None
+        )
+        guard_replaced = saved_item is None or saved_item.id != current.get(
+            "manual_guard_id"
+        )
         errors = {}
         allowed_by_role = {}
         for key, domains in CONTROL_FIELDS[backend].items():
@@ -193,6 +200,7 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                 or registration.disabled
                 or registration.platform == DOMAIN
                 or registration.device_id == device_id
+                or (guard == saved_guard and guard_replaced)
                 or guard in existing_ids
             ):
                 errors["manual_guard"] = "invalid_guard"
@@ -236,7 +244,7 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
             ): bool,
             vol.Optional(
                 "manual_guard",
-                default=current.get("manual_guard") or "",
+                default="" if guard_replaced else saved_guard,
             ): EntitySelector(EntitySelectorConfig(domain=GUARD_DOMAINS)),
         }
         for key, domains in CONTROL_FIELDS[backend].items():

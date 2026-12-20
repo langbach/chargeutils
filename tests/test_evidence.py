@@ -626,3 +626,20 @@ def test_start_rejects_replayed_id_from_pre_dispatch_samples() -> None:
         now=T0 + timedelta(seconds=4),
     )
     assert result.verdict is Verdict.CONTEXT_CHANGED
+
+
+def test_generation_loss_and_conflict_invalidate_measurements() -> None:
+    from dataclasses import replace
+
+    request = Request(
+        CTX, T0, T0 + timedelta(seconds=30), watts=6900, charger_generation=3
+    )
+    sample = make_sample(4, offered_w=6900, source_seconds=3, generation=3)
+    for changed in (
+        replace(sample, transaction_conflict=True),
+        replace(sample, charger_generation=None),
+    ):
+        assert (
+            assess(request, [changed], now=T0 + timedelta(seconds=5)).verdict
+            is Verdict.CONTEXT_CHANGED
+        )

@@ -394,6 +394,8 @@ class Adapter:
             _entity(power, "sensor")
         if manual_guard is not None:
             _entity(manual_guard, "input_boolean", "binary_sensor", "switch")
+            if manual_guard == switch:
+                raise ValueError("Hand-over must be independent of charge control")
         if phases is not None and (type(phases) is not int or phases not in (1, 3)):
             raise ValueError("Expected 1 or 3 phases")
         parsed_profile = ProfileType(profile_type) if profile_type is not None else None
@@ -459,6 +461,7 @@ class Adapter:
         if stamp > now:
             self._future[channel] = stamp
             return None
+        self._future.pop(channel, None)
         if channel != "meter" and _value(state) is None:
             return None
         return stamp
@@ -841,9 +844,19 @@ class OcppAdapter(Adapter):
         charging = state == "charging" if active or state == "available" else None
         # Preparing can advance before or after the transaction arrives.
         # Preserve the epoch only on this forward status transition.
-        connection = "preparing" if state == "preparing" else connected
+        connection: object = "preparing" if state == "preparing" else connected
         if connected and self._identity == (session, generation, "preparing"):
             self._identity = (session, generation, connected)
+        # A conflicting pair must never collapse to the same identity as idle.
+        if meta_conflict:
+            connection = (
+                "conflict",
+                cur_session,
+                cur_gen,
+                pwr_session,
+                pwr_gen,
+                connected,
+            )
         context = self._context(session, generation, connection)
         stamps = [
             _source_time(item)
@@ -920,6 +933,8 @@ class MatterAdapter(Adapter):
         power_limit_required: bool = False,
         clock: Callable[[], datetime] = _utcnow,
     ) -> None:
+        if manual_guard in (plug, charging, supply):
+            raise ValueError("Hand-over must be independent of charging telemetry")
         for entity in (plug, charging, supply):
             _entity(entity, "binary_sensor")
         super().__init__(

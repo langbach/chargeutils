@@ -1894,6 +1894,10 @@ def test_handover_identity_and_options(built_component: tuple[Path, Any]) -> Non
                 "replacement", GUARD, "input_boolean", "input_boolean", "replacement"
             )
         )
+        result = await options.async_step_init(
+            {"manual_enabled": True, "manual_guard": GUARD, "phases": "3"}
+        )
+        assert result["errors"]["manual_guard"] == "invalid_guard"
         # No registry event has reached the listener yet.
         await outlet.async_request_power(6900)
         assert not hass.services.calls

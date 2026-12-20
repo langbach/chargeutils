@@ -161,3 +161,21 @@ def test_adapter_rejects_restored_guard_before_waiting_for_lock() -> None:
         assert len(ha.services.calls) == 1
 
     asyncio.run(run())
+
+
+def test_control_switch_cannot_grant_itself_permission() -> None:
+    with pytest.raises(ValueError, match="independent"):
+        guarded_ocpp(FakeHA(), "switch.control")
+
+
+@pytest.mark.parametrize("role", ["plug", "charging", "enabled"])
+def test_matter_telemetry_cannot_grant_permission(role: str) -> None:
+    with pytest.raises(ValueError, match="independent"):
+        MatterAdapter(
+            FakeHA(),
+            TARGET,
+            plug="binary_sensor.plug",
+            charging="binary_sensor.charging",
+            supply="binary_sensor.enabled",
+            manual_guard="binary_sensor." + role,
+        )
