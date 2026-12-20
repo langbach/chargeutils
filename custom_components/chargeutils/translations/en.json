@@ -47,7 +47,7 @@
     "step": {
       "init": {
         "title": "Manual control for {outlet}",
-        "description": "Opt in per outlet and name the hand-over entity. After reload or restart, the outlet remains read-only until its manual control switch is turned on and the hand-over entity is on.",
+        "description": "Choose a registered entity independent of the charger and Chargeutils. Turn it on before arming manual control. Arm again after a reload, restart or loss of hand-over.",
         "data": {
           "manual_enabled": "Enable manual control entities for this outlet",
           "manual_guard": "Hand-over entity (must be on to send)",
@@ -62,7 +62,7 @@
     },
     "error": {
       "missing_guard": "Name a hand-over entity to enable manual control.",
-      "invalid_guard": "Select a single input_boolean, binary_sensor or switch that is not an entity on this outlet.",
+      "invalid_guard": "Choose a registered input_boolean, binary_sensor or switch independent of the charger and Chargeutils.",
       "invalid_source": "Select an active entity on this device.",
       "invalid_profile": "Choose W, A or unknown.",
       "invalid_phases": "Choose 1, 3 or unknown."

@@ -47,7 +47,7 @@
     "step": {
       "init": {
         "title": "Manuel styring for {outlet}",
-        "description": "Vælg manuel styring til pr. stik og angiv overdragelsesentiteten. Efter genindlæsning eller genstart er stikket skrivebeskyttet, indtil kontakten til manuel styring tændes, og overdragelsesentiteten er tændt.",
+        "description": "Vælg en registreret hjælper, som er uafhængig af ladeboksen og Chargeutils. Tænd den, før du aktiverer manuel styring. Når den slukkes, eller integrationen genstarter, skal du aktivere styringen igen.",
         "data": {
           "manual_enabled": "Aktivér entiteter til manuel styring for dette stik",
           "manual_guard": "Overdragelsesentitet (skal være tændt for at sende)",
@@ -62,7 +62,7 @@
     },
     "error": {
       "missing_guard": "Angiv en overdragelsesentitet for at aktivere manuel styring.",
-      "invalid_guard": "Vælg én input_boolean, binary_sensor eller switch, som ikke tilhører dette stik.",
+      "invalid_guard": "Vælg en registreret input_boolean, binary_sensor eller switch, der er uafhængig af ladeboksen og Chargeutils.",
       "invalid_source": "Vælg en aktiv entitet på enheden.",
       "invalid_profile": "Vælg W, A eller ukendt.",
       "invalid_phases": "Vælg 1, 3 eller ukendt."

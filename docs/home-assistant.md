@@ -1,7 +1,7 @@
 # Home Assistant adapters
 
-For the read-only UI, see [Install the custom integration](installation.md).
-The optional manual methods below are available only in the Python library.
+For the UI and per-outlet hand-over, see [Install the custom integration](installation.md).
+The integration calls the library methods below when you enable manual controls.
 
 These are Python adapters for a host integration running on the Home Assistant
 event loop. They use `hass.states.get` and, with explicit opt-in,

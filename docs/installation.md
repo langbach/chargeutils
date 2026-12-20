@@ -5,9 +5,11 @@ existing OCPP or Matter integration connected. It remains responsible for
 communication. Chargeutils listens to state changes inside Home Assistant.
 After install, reload and restart every outlet is read-only. Manual start/stop
 and regulation are strictly opt-in per outlet through **Configure** (Options),
-where the owner names an independent registered hand-over entity (`input_boolean`, `binary_sensor` or
+where the owner names an independent registered hand-over entity
+(`input_boolean`, `binary_sensor` or
 `switch`) and must arm the outlet's runtime-only **Manual control** switch
-while the hand-over entity is `on`. Losing hand-over disarms the outlet. After replacing a guard, select it again in Configure. The result of each request is shown on the
+while the hand-over entity is `on`. Losing hand-over disarms the outlet. After
+replacing a guard, select it again in Configure. The result of each request is shown on the
 **Last manual request** sensor.
 
 ## Install

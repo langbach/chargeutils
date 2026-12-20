@@ -185,10 +185,7 @@ class Outlet(DataUpdateCoordinator):
             return None
         return self.guard_entity_id
 
-    @callback
-    def bind(self, event=None):
-        registry = er.async_get(self.hass)
-        primary = "status" if "status" in self.sources else "plug"
+    def _resolve_sources(self, registry, primary):
         anchor = registry.async_get(self.sources[primary])
         ids = {}
         for role, uid in self.all_sources.items():
@@ -202,6 +199,13 @@ class Outlet(DataUpdateCoordinator):
                 and matches(item, role, anchor)
             ):
                 ids[role] = item.entity_id
+        return ids
+
+    @callback
+    def bind(self, event=None):
+        registry = er.async_get(self.hass)
+        primary = "status" if "status" in self.sources else "plug"
+        ids = self._resolve_sources(registry, primary)
         effective_guard = self._resolve_guard(registry)
         if (
             event is not None
@@ -411,6 +415,16 @@ class Outlet(DataUpdateCoordinator):
 
         def on_send(before, watts, sent_at):
             nonlocal window
+            # A registry mutation can precede its callback while the service waits.
+            registry = er.async_get(self.hass)
+            primary = "status" if "status" in self.sources else "plug"
+            if (
+                adapter is not self.adapter
+                or self._resolve_guard(registry) != self._effective_guard
+                or self._resolve_sources(registry, primary) != self.ids
+            ):
+                self.set_manual_armed(False)
+                return
             self._stop_observing()
             request = Request(
                 context=before.snapshot.context,

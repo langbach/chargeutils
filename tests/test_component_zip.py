@@ -1894,6 +1894,9 @@ def test_handover_identity_and_options(built_component: tuple[Path, Any]) -> Non
                 "replacement", GUARD, "input_boolean", "input_boolean", "replacement"
             )
         )
+        # No registry event has reached the listener yet.
+        await outlet.async_request_power(6900)
+        assert not hass.services.calls
         hass.bus.fire("entity_registry_updated")
         assert not outlet.manual_armed
         outlet.set_manual_armed(True)

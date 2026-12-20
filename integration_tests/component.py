@@ -43,6 +43,7 @@ def add_sources(hass, backend, device, items):
         domain, key = name.split(".")
         uid = {
             "status": f"ocpp.{device}.conn1.status_connector.sensor",
+            "watts": f"number.ocpp.{device}.conn1.session_power_limit",
             "limit": f"number.ocpp.{device}.conn1.session_current_limit",
             "power": f"ocpp.{device}.conn1.power_active_import.sensor",
             "other": f"ocpp.{device}.conn1.power_active_import.sensor",
@@ -209,3 +210,81 @@ async def test_no_writes_or_rebinding(hass):
     assert not set(calls).intersection(
         {"number", "switch", "ocpp", "matter", "chargeutils"}
     )
+
+
+@pytest.mark.asyncio
+async def test_manual_watt_handover(hass):
+    """Use real HA settings, entities and services with a simulated OCPP outlet."""
+    from homeassistant.core import callback
+
+    add_sources(
+        hass,
+        "ocpp",
+        "Garage",
+        [
+            ("sensor.status", "Charging", {}),
+            (
+                "number.watts",
+                "11040",
+                {
+                    "unit_of_measurement": "W",
+                    "min": 4140,
+                    "max": 11040,
+                    "step": 1,
+                    "transaction_id": 42,
+                    "charger_generation": 3,
+                    "charging_profile_purpose": "TxProfile",
+                    "confirmed_power": 11040,
+                    "charging_rate_unit": "W",
+                },
+            ),
+        ],
+    )
+    registry = er.async_get(hass)
+    guard = registry.async_get_or_create(
+        "input_boolean", "input_boolean", "handover", suggested_object_id="handover"
+    )
+    hass.states.async_set(guard.entity_id, "on")
+    form = await begin(hass, "ocpp")
+    result = await hass.config_entries.flow.async_configure(
+        form["flow_id"], {"status": "sensor.status"}
+    )
+    entry = result["result"]
+    await hass.async_block_till_done()
+    options = hass.config_entries.options
+    form = await options.async_init(entry.entry_id)
+    result = await options.async_configure(
+        form["flow_id"],
+        {
+            "manual_enabled": True,
+            "manual_guard": guard.entity_id,
+            "session_power": "number.watts",
+            "profile_type": "W",
+            "phases": "3",
+        },
+    )
+    assert result["type"] == "create_entry", result
+    await hass.async_block_till_done()
+    assert entry.options["manual_guard_id"] == guard.id
+    assert view(hass, entry)["manual_control"] == "off"
+    calls = []
+
+    @callback
+    def record(call):
+        calls.append(dict(call.data))
+
+    hass.services.async_register("number", "set_value", record)
+    outlet = entry.runtime_data
+    await outlet.async_request_power(7000)
+    assert not calls
+    outlet.set_manual_armed(True)
+    await outlet.async_request_power(7000)
+    assert calls == [{"entity_id": "number.watts", "value": 6900}]
+    hass.states.async_set(guard.entity_id, "off")
+    await hass.async_block_till_done()
+    assert view(hass, entry)["manual_control"] == "off"
+    hass.states.async_set(guard.entity_id, "on")
+    await hass.async_block_till_done()
+    await outlet.async_request_power(7000)
+    assert len(calls) == 1
+    assert await hass.config_entries.async_unload(entry.entry_id)
