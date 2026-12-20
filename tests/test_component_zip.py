@@ -145,6 +145,7 @@ class FakeStates:
         fire: bool = True,
     ) -> None:
         now = datetime.now(UTC)
+        old = self.get(entity_id)
         self._states[entity_id] = FakeState(
             state=state,
             attributes=dict(attributes or {}),
@@ -152,12 +153,26 @@ class FakeStates:
             last_updated=last_updated,
         )
         if fire:
-            self._bus.fire("state_changed", {"entity_id": entity_id})
+            self._bus.fire(
+                "state_changed",
+                {
+                    "entity_id": entity_id,
+                    "old_state": old,
+                    "new_state": self.get(entity_id),
+                },
+            )
 
     def remove(self, entity_id: str, *, fire: bool = True) -> None:
-        self._states.pop(entity_id, None)
+        old = self._states.pop(entity_id, None)
         if fire:
-            self._bus.fire("state_changed", {"entity_id": entity_id})
+            self._bus.fire(
+                "state_changed",
+                {
+                    "entity_id": entity_id,
+                    "old_state": old,
+                    "new_state": self.get(entity_id),
+                },
+            )
 
 
 class FakeConfigEntry:
@@ -1461,7 +1476,7 @@ def test_review_stale_offer(built_component: tuple[Path, Any], unknown: bool) ->
         )
         outlet._clock = lambda: sent + timedelta(seconds=100)
         result = outlet.evaluate_last_request()
-        assert result.state == "unknown"
+        assert result.state == ("context_changed" if unknown else "unknown")
         assert result.offered_limit_w is None
 
     asyncio.run(run())
@@ -1714,6 +1729,7 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
         hass.states.set(outlet.ids["session_current"], "unavailable")
         hass.states.set(POWER, "unavailable")
         hass.states.set(status, "Occupied" if order == "no_tx" else "Preparing")
+        outlet.set_manual_armed(True)
         hass.states.set(outlet.ids["charge_control"], "off")
         record = await outlet.async_request_switch(component.Action.START)
         assert record.state == "pending"
@@ -2039,7 +2055,16 @@ def test_watt_metadata_cannot_replace_operator_confirmation(
 
 
 @pytest.mark.parametrize(
-    "change", ["disconnect", "transaction", "generation", "restored"]
+    "change",
+    [
+        "disconnect",
+        "transaction",
+        "generation",
+        "restored",
+        "restored_status",
+        "registry_guard",
+        "registry_power",
+    ],
 )
 def test_delayed_change_invalidates_queued_request(
     built_component: tuple[Path, Any],
@@ -2052,29 +2077,50 @@ def test_delayed_change_invalidates_queued_request(
         await asyncio.sleep(0)
         second = asyncio.create_task(outlet.async_request_power(5520))
         await asyncio.sleep(0)
-        source = {"disconnect": outlet.ids["status"], "restored": GUARD}.get(
-            change, POWER
-        )
+        source = {
+            "disconnect": outlet.ids["status"],
+            "restored_status": outlet.ids["status"],
+            "restored": GUARD,
+            "registry_guard": GUARD,
+        }.get(change, POWER)
         current = hass.states.require(source)
         attrs = dict(current.attributes)
         if change == "transaction":
             attrs["transaction_id"] = 43
         elif change == "generation":
             attrs["charger_generation"] = 4
-        elif change == "restored":
+        elif change in ("restored", "restored_status"):
             attrs["restored"] = True
         intermediate = types.SimpleNamespace(
             state="Available" if change == "disconnect" else current.state,
             attributes=attrs,
             last_changed=current.last_changed,
         )
-        for state in (intermediate, current):
-            hass.bus.fire("state_changed", {"entity_id": source, "new_state": state})
+        if change.startswith("registry_"):
+            entry = hass.entity_registry.async_get(source)
+            assert entry
+            entry.disabled = True
+            entry.disabled = False
+            for before in (None, "user"):
+                hass.bus.fire(
+                    "entity_registry_updated",
+                    {
+                        "action": "update",
+                        "entity_id": source,
+                        "changes": {"disabled_by": before},
+                    },
+                )
+        else:
+            for state in (intermediate, current):
+                hass.bus.fire(
+                    "state_changed", {"entity_id": source, "new_state": state}
+                )
         hass.services.gate.set()
         result = await first
         assert (await second).state == "not_sent"
         assert len(hass.services.calls) == 1
         assert result.verdict.value == "context_changed"
+        assert result.sent_watts == 6900 and result.sent_at is not None
         assert not outlet.manual_armed
         if change == "transaction":
             assert "43" in outlet._seen_sessions
@@ -2093,5 +2139,31 @@ def test_delayed_value_only_update_retains_permission(
         assert outlet.manual_armed
         await outlet.async_request_power(6900)
         assert len(hass.services.calls) == 1
+
+    asyncio.run(run())
+
+
+def test_conflicting_profile_cannot_hide_a_future_watt_report(
+    built_component: tuple[Path, Any],
+) -> None:
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1])
+        now = datetime.now(UTC)
+        outlet._clock = lambda: now
+        current = hass.states.require(outlet.ids["session_current"])
+        current.attributes["charging_rate_unit"] = "A"
+        attrs = dict(
+            hass.states.require(POWER).attributes,
+            confirmed_power=6900,
+            source_timestamp=(now + timedelta(seconds=2)).isoformat(),
+        )
+        hass.states.set(POWER, "6900", attrs)
+        assert outlet.adapter.read().profile_type is None
+        current.attributes.pop("charging_rate_unit")
+        now += timedelta(seconds=4)
+        assert outlet.adapter.read().limit_source_at is None
+        attrs["source_timestamp"] = now.isoformat()
+        hass.states.set(POWER, "6900", attrs)
+        assert outlet.adapter.read().limit_source_at == now
 
     asyncio.run(run())

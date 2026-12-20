@@ -210,6 +210,9 @@ class Outlet(DataUpdateCoordinator):
         effective_guard = self._resolve_guard(registry)
         if (
             event is not None
+            # A source can be disabled and enabled before either callback runs.
+            and event.data.get("entity_id")
+            not in {*self.ids.values(), self._effective_guard}
             and self.ids == ids
             and self._effective_guard == effective_guard
         ):
@@ -279,15 +282,7 @@ class Outlet(DataUpdateCoordinator):
 
     @callback
     def close(self):
-        if (
-            self._window
-            and self.last_record
-            and self.last_record.verdict in (Verdict.PENDING, Verdict.UNKNOWN)
-        ):
-            self.last_record = replace(
-                self.last_record, verdict=Verdict.CONTEXT_CHANGED
-            )
-        self._stop_observing()
+        self._invalidate_window()
         self.manual_armed = False
         self._armed_since = None
         if self.adapter is not None:
@@ -296,6 +291,19 @@ class Outlet(DataUpdateCoordinator):
         if self.unsubscribe:
             self.unsubscribe()
             self.unsubscribe = None
+
+    def _invalidate_window(self):
+        if self._window and self.last_record:
+            self.last_record = replace(
+                self.last_record,
+                verdict=Verdict.CONTEXT_CHANGED,
+                bound_session_id=None,
+                offered_limit_ma=None,
+                offered_limit_w=None,
+                measured_power_w=None,
+                power_evidence=PowerEvidence.UNKNOWN,
+            )
+        self._stop_observing()
 
     def _stop_observing(self):
         if self._cancel_expiry is not None:
@@ -357,7 +365,9 @@ class Outlet(DataUpdateCoordinator):
             return False
         reported = event.data["new_state"]
         if source == self._effective_guard:
-            return (
+            # A live loss disarms in refresh_states. Invalidate stale evidence
+            # when a queued loss was already masked by a subsequent recovery.
+            return self._same_handover() and (
                 reported is None
                 or reported.state != "on"
                 or bool(reported.attributes.get("restored"))
@@ -365,7 +375,11 @@ class Outlet(DataUpdateCoordinator):
         current = self.hass.states.get(source)
         if source in (self.ids.get("status"), self.ids.get("plug")):
             return (
-                reported is None or current is None or reported.state != current.state
+                reported is None
+                or current is None
+                or reported.attributes.get("restored")
+                or reported.state in ("unknown", "unavailable")
+                or reported.state != current.state
             )
         if source not in (
             self.ids.get("session_power"),
@@ -390,11 +404,7 @@ class Outlet(DataUpdateCoordinator):
     @callback
     def refresh_states(self, event=None):
         if self._lost_context(event):
-            if self._window and self.last_record:
-                self.last_record = replace(
-                    self.last_record, verdict=Verdict.CONTEXT_CHANGED
-                )
-            self._stop_observing()
+            self._invalidate_window()
             self.set_manual_armed(False)
         if self.manual_armed and not self._same_handover():
             self.set_manual_armed(False)
@@ -476,9 +486,10 @@ class Outlet(DataUpdateCoordinator):
         requested_w = ceiling_w if type(ceiling_w) is int else None
         requested_ma = milliamps if type(milliamps) is int else None
         window = None
+        dispatched = None
 
         def on_send(before, watts, sent_at):
-            nonlocal window
+            nonlocal window, dispatched
             # A registry mutation can precede its callback while the service waits.
             registry = er.async_get(self.hass)
             primary = "status" if "status" in self.sources else "plug"
@@ -503,7 +514,7 @@ class Outlet(DataUpdateCoordinator):
                 baseline=sample_from_reading(before, for_action=action is not None),
             )
             window = self._window = ObservationWindow(request)
-            self.last_record = RequestRecord(
+            dispatched = self.last_record = RequestRecord(
                 kind=kind,
                 ha_reply=Handoff.UNKNOWN,
                 protocol_acceptance=ProtocolStatus.NOT_OBSERVED,
@@ -573,12 +584,14 @@ class Outlet(DataUpdateCoordinator):
 
         if window is not self._window:
             # The outlet was closed or rebound while HA was responding.
-            return RequestRecord(
-                kind=kind,
-                ha_reply=handoff,
-                protocol_acceptance=ProtocolStatus.NOT_OBSERVED,
-                verdict=Verdict.CONTEXT_CHANGED,
+            assert dispatched is not None
+            result = replace(
+                dispatched, ha_reply=handoff, verdict=Verdict.CONTEXT_CHANGED
             )
+            if self.last_record and self.last_record.sent_at == dispatched.sent_at:
+                self.last_record = result
+                self.async_set_updated_data(self.data)
+            return result
         self._active_handoff = handoff
         result = self.evaluate_last_request()
         assert result is not None

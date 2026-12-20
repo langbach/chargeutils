@@ -656,3 +656,15 @@ def test_other_outlet_can_share_the_same_transaction_number() -> None:
         now=T0 + timedelta(seconds=4),
     )
     assert result.verdict is Verdict.CONFIRMED
+
+
+def test_first_observed_generation_pins_a_pending_limit() -> None:
+    req = Request(CTX, T0, T0 + timedelta(seconds=30), watts=6900)
+    samples = [
+        make_sample(2, generation=3),
+        make_sample(5, generation=4, offered_w=6900, source_seconds=4),
+    ]
+    assert (
+        assess(req, samples, now=T0 + timedelta(seconds=6)).verdict
+        is Verdict.CONTEXT_CHANGED
+    )

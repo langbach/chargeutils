@@ -560,12 +560,19 @@ class Adapter:
                 power_source_at = stamp
                 watts = reported
                 observed_at = power_source_at
-        limit_entity = (
-            power_limit
-            if effective_profile is ProfileType.WATTS and power_limit is not None
-            else (current if current is not None else power_limit)
-        )
-        limit_source_at = self._source_stamp("limit", limit_entity, now)
+        # Quarantine future reports even while their channel is not selected.
+        current_stamp = self._source_stamp("current", current, now)
+        power_stamp = self._source_stamp("power_limit", power_limit, now)
+        if current is None or (
+            effective_profile is ProfileType.WATTS and power_limit is not None
+        ):
+            channel, limit_entity, limit_source_at = (
+                "power_limit",
+                power_limit,
+                power_stamp,
+            )
+        else:
+            channel, limit_entity, limit_source_at = "current", current, current_stamp
         limit_updated_at = _state_updated_at(limit_entity)
         status_source_at = self._source_stamp("status", status_state, now)
         status_updated_at = _state_updated_at(status_state)
@@ -596,7 +603,7 @@ class Adapter:
             transaction_at=transaction_at,
             transaction_conflict=transaction_conflict,
             limit_changed_at=_changed_at(limit_entity)
-            if state_limits and "limit" not in self._future
+            if state_limits and channel not in self._future
             else None,
             status_changed_at=_changed_at(status_state)
             if "status" not in self._future
