@@ -282,7 +282,8 @@ class ObservationWindow:
                     else None
                 )
             if (
-                sample.charger_generation is None
+                self._connection_epoch is None
+                or sample.charger_generation is None
                 or sample.transaction_at is None
                 or not req.sent_at
                 < sample.transaction_at

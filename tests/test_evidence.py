@@ -751,3 +751,7 @@ def test_first_observed_connection_binds_without_baseline() -> None:
         assess(req, observations, now=T0 + timedelta(seconds=4)).verdict
         is Verdict.CONTEXT_CHANGED
     )
+    assert (
+        assess(req, observations[1:], now=T0 + timedelta(seconds=4)).verdict
+        is Verdict.CONTEXT_CHANGED
+    )

@@ -837,6 +837,8 @@ class OcppAdapter(Adapter):
             clock=clock,
         )
         self._status = status
+        self._last_session: str | None = None
+        self._disconnected_session: str | None = None
         self._last_phase: str | None = None
         self._last_generation: int | None = None
 
@@ -936,9 +938,19 @@ class OcppAdapter(Adapter):
             else None
         )
         valid_gen = generation if type(generation) is int and generation >= 0 else None
+        # Status may advance before the numbers clear their old TxProfile.
+        if state in ("available", "finishing") or (
+            state == "preparing" and self._last_phase == "active"
+        ):
+            self._disconnected_session = (
+                self._last_session or session or self._disconnected_session
+            )
+        elif connected and session is not None:
+            self._last_session = session
         self._track_connection(state, valid_gen, meta_conflict)
         bound = (
-            not meta_conflict
+            session != self._disconnected_session
+            and not meta_conflict
             and (active or state == "occupied")
             and session is not None
             and valid_gen is not None

@@ -171,3 +171,9 @@ The history holds up to 4,096 distinct IDs of at most 128 characters each.
 If a new ID exceeds either limit or the stored data has an invalid structure,
 manual starts are blocked (`session_history_full`). Monitoring and stop
 requests remain available under their usual conditions.
+
+For direct Python use, pass the pre-dispatch reading as
+`baseline=sample_from_reading(before, for_action=True)` for START.
+A new OCPP transaction alone cannot prove continuity. After observing a
+disconnect, the adapter rejects the previous session's profile even if the
+number entity still reports it when the next vehicle connects.

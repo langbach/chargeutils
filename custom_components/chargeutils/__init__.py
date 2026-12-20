@@ -187,7 +187,10 @@ class Outlet(DataUpdateCoordinator):
             not isinstance(saved, dict)
             or not isinstance(saved.get("ids"), list)
             or len(saved["ids"]) > MAX_SESSIONS
-            or not all(isinstance(s, str) and 0 < len(s) <= 128 for s in saved["ids"])
+            or not all(
+                isinstance(s, str) and s == s.strip() and 0 < len(s) <= 128
+                for s in saved["ids"]
+            )
         ):
             self._history_full = True
             return

@@ -530,3 +530,24 @@ def test_live_w_metadata_is_not_operator_permission() -> None:
         is Handoff.NOT_SENT
     )
     assert not ha.services.calls
+
+
+@pytest.mark.parametrize("transition", ["Available", "Finishing", "Preparing"])
+def test_replug_cannot_reuse_previous_watt_profile(transition: str) -> None:
+    ha = FakeHA()
+    adapter = watt_ocpp(ha, include_current=False)
+    for status in ("Charging", transition, "Occupied"):
+        ha.states["sensor.status"] = FakeState(status)
+        reading = adapter.read()
+    assert (
+        asyncio.run(adapter.request_power(reading.snapshot.context, 7000))
+        is Handoff.NOT_SENT
+    )
+    assert not ha.services.calls
+    ha.states["number.session_power"].attributes["transaction_id"] = 43
+    fresh = adapter.read()
+    assert (
+        asyncio.run(adapter.request_power(fresh.snapshot.context, 7000))
+        is Handoff.HA_COMPLETED
+    )
+    assert len(ha.services.calls) == 1
