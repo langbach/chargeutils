@@ -3,6 +3,7 @@
     "step": {
       "user": {
         "title": "Vælg ladeintegration",
+        "description": "Vælg den integration, der allerede forbinder din ladeboks med Home Assistant.",
         "menu_options": {
           "ocpp": "OCPP",
           "matter": "Matter EVSE"

@@ -12,7 +12,27 @@ while the hand-over entity is `on`. Losing hand-over disarms the outlet. After
 replacing a guard, give it a distinct entity ID and select it in Configure. The result of each request is shown on the
 **Last manual request** sensor.
 
-## Install
+## Marketplace package
+
+For a local build from source, run
+`python3 scripts/build_component.py`. The two archives install the same files.
+
+| Archive | Extract into |
+| --- | --- |
+| `dist/chargeutils.zip` | `custom_components/chargeutils/` under the HA configuration directory |
+| `dist/chargeutils-ha.zip` | The HA configuration directory |
+
+For maintainers, set a new version in the manifest, run the tests and attach
+**chargeutils.zip** to the GitHub release tagged with the same version. The
+Actions artifact is a wrapper. Download it and use the inner ZIP. Keep the
+manual archive separate. Check HACS and Hassfest, set GitHub topics such as
+`home-assistant`, `ocpp`, `matter` and `ev-charging`, then test installation,
+update and removal before submitting to the
+[Marketplace catalog](https://contributors.home-assistant.io/marketplace/guides/catalog/).
+After publication, add `langbach/chargeutils` as a custom integration repository
+in Marketplace and install Chargeutils. Restart HA and continue at step 3 below.
+
+## Manual installation
 
 1. On a computer with Python 3.11 or newer, run the following from the repository root.
 
