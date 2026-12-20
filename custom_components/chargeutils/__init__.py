@@ -400,7 +400,8 @@ class Outlet(DataUpdateCoordinator):
         if type(tx) in (str, int) and str(tx).strip():
             self._seen_sessions.add(str(tx))
         return current is None or any(
-            attrs.get(key) != current.attributes.get(key)
+            type(attrs.get(key)) is not type(current.attributes.get(key))
+            or attrs.get(key) != current.attributes.get(key)
             for key in ("transaction_id", "charger_generation")
         )
 

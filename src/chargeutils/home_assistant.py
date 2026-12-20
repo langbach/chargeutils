@@ -757,18 +757,23 @@ class Adapter:
 
 def _ocpp_session_meta(
     state: State | None,
-) -> tuple[str | None, object, bool]:
+) -> tuple[str | None, object, bool, bool]:
+    """Distinguish missing identity from invalid reports before comparing IDs."""
     if state is None or state.state == "unavailable":
-        return None, None, False
+        return None, None, False, False
     attrs = state.attributes
-    has_meta = "transaction_id" in attrs or "charger_generation" in attrs
     tx = attrs.get("transaction_id")
-    session = (
-        str(tx)
-        if isinstance(tx, (int, str)) and not isinstance(tx, bool) and str(tx).strip()
-        else None
+    generation = attrs.get("charger_generation")
+    present = "transaction_id" in attrs or "charger_generation" in attrs
+    malformed = (
+        tx is not None and (type(tx) not in (int, str) or not str(tx).strip())
+    ) or (generation is not None and (type(generation) is not int or generation < 0))
+    return (
+        str(tx) if tx is not None and not malformed else None,
+        generation,
+        present,
+        malformed,
     )
-    return session, attrs.get("charger_generation"), has_meta
 
 
 class OcppAdapter(Adapter):
@@ -827,15 +832,20 @@ class OcppAdapter(Adapter):
             if power_num and power_num.state != "unavailable"
             else {}
         )
-        cur_session, cur_gen, cur_meta = _ocpp_session_meta(number)
-        pwr_session, pwr_gen, pwr_meta = _ocpp_session_meta(power_num)
-        meta_conflict = False
-        if cur_meta and pwr_meta:
-            if cur_session != pwr_session or cur_gen != pwr_gen:
-                meta_conflict = True
-                session, generation = None, None
-            else:
-                session, generation = cur_session, cur_gen
+        cur_session, cur_gen, cur_meta, cur_bad = _ocpp_session_meta(number)
+        pwr_session, pwr_gen, pwr_meta, pwr_bad = _ocpp_session_meta(power_num)
+        # Compare only valid fields. In Python, True == 1 and 3.0 == 3.
+        meta_conflict = (
+            cur_bad
+            or pwr_bad
+            or (
+                cur_meta
+                and pwr_meta
+                and (cur_session != pwr_session or cur_gen != pwr_gen)
+            )
+        )
+        if meta_conflict:
+            session, generation = None, None
         elif pwr_meta:
             session, generation = pwr_session, pwr_gen
         else:

@@ -496,3 +496,43 @@ def test_incompatible_large_watt_range() -> None:
         watt_limit_for_ceiling(7000, phases=1, power_range=PowerRange(0, 8000, 0))
         is None
     )
+
+
+def test_invalid_generation_cannot_preserve_a_queued_command() -> None:
+    async def run() -> None:
+        ha = FakeHA()
+        adapter = watt_ocpp(ha, include_current=False)
+        context = adapter.read().snapshot.context
+        ha.services.gate.clear()
+        first = asyncio.create_task(adapter.request_power(context, 6900))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(adapter.request_power(context, 5520))
+        await asyncio.sleep(0)
+        attrs = ha.states["number.session_power"].attributes
+        attrs["charger_generation"] = 3.0
+        assert adapter.read().adjustable_power is None
+        attrs["charger_generation"] = 3
+        ha.services.gate.set()
+        assert await first is Handoff.HA_COMPLETED
+        assert await second is Handoff.NOT_SENT
+        assert len(ha.services.calls) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("tx", [True, False, 42.0, " "])
+def test_malformed_transaction_never_authorizes_start(tx: object) -> None:
+    from chargeutils.model import Action
+
+    ha = FakeHA()
+    adapter = watt_ocpp(ha, include_current=False)
+    ha.states["number.session_power"].attributes["transaction_id"] = tx
+    ha.states["sensor.status"] = FakeState("Occupied")
+    ha.states["switch.control"] = FakeState("off")
+    assert (
+        asyncio.run(
+            adapter.request_switch(adapter.read().snapshot.context, Action.START)
+        )
+        is Handoff.NOT_SENT
+    )
+    assert not ha.services.calls

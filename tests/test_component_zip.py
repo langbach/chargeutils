@@ -2060,6 +2060,7 @@ def test_watt_metadata_cannot_replace_operator_confirmation(
         "disconnect",
         "transaction",
         "generation",
+        "float_generation",
         "restored",
         "restored_status",
         "registry_guard",
@@ -2087,6 +2088,8 @@ def test_delayed_change_invalidates_queued_request(
         attrs = dict(current.attributes)
         if change == "transaction":
             attrs["transaction_id"] = 43
+        elif change == "float_generation":
+            attrs["charger_generation"] = 3.0
         elif change == "generation":
             attrs["charger_generation"] = 4
         elif change in ("restored", "restored_status"):
