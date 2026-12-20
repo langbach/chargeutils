@@ -1,0 +1,8 @@
+type: history-graph
+title: Planned and reported EV power
+hours_to_show: 12
+entities:
+  - entity: sensor.p_deferrable0
+    name: EMHASS plan
+  - entity: sensor.garage_reported_power
+    name: Outlet power

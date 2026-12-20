@@ -1,18 +1,22 @@
 # Read one charging outlet in Home Assistant
 
-Chargeutils creates a read-only device for each outlet you add. Keep the
-existing OCPP or Matter integration connected. It remains responsible for
-communication. Chargeutils listens to state changes inside Home Assistant.
-After install, reload and restart every outlet is read-only. Manual start/stop
-and regulation are strictly opt-in per outlet through **Configure** (Options),
-where the owner names an independent registered hand-over entity
-(`input_boolean`, `binary_sensor` or
-`switch`) and must arm the outlet's runtime-only **Manual control** switch
-while the hand-over entity is `on`. Losing hand-over disarms the outlet. After
-replacing a guard, give it a distinct entity ID and select it in Configure. The result of each request is shown on the
-**Last manual request** sensor.
+Marketplace release 0.1.0 creates a read-only device for each outlet.
+Keep OCPP or Matter connected. It provides the source entities and handles
+communication with the charger. The examples below work without manual controls.
 
-## Marketplace package
+## Install through Marketplace
+
+1. Add [langbach/chargeutils](https://github.com/langbach/chargeutils) as a
+   custom repository of type **Integration** in Marketplace.
+2. Install [Chargeutils 0.1.0](https://github.com/langbach/chargeutils/releases/tag/0.1.0).
+   Restart Home Assistant when your existing controller can safely be interrupted.
+3. Under **Settings → Devices & services → Add integration**, choose **Chargeutils**,
+   select your backend and choose the connector or plug. For Matter, also choose
+   the charging and supply sensors. Check that all sources belong to one outlet.
+4. [Compare your outlet readings](#what-to-check-before-using-the-readings)
+   before trying the [examples](examples.md).
+
+## Package formats
 
 For a local build from source, run
 `python3 scripts/build_component.py`. The two archives install the same files.
@@ -29,8 +33,6 @@ manual archive separate. Check HACS and Hassfest, set GitHub topics such as
 `home-assistant`, `ocpp`, `matter` and `ev-charging`, then test installation,
 update and removal before submitting to the
 [Marketplace catalog](https://contributors.home-assistant.io/marketplace/guides/catalog/).
-After publication, add `langbach/chargeutils` as a custom integration repository
-in Marketplace and install Chargeutils. Restart HA and continue at step 3 below.
 
 ## Manual installation
 
@@ -53,13 +55,27 @@ in Marketplace and install Chargeutils. Restart HA and continue at step 3 below.
    share a device, check the endpoint of each selected source yourself.
    Leave optional sources empty when uncertain. Repeat for other outlets.
 
-Marketplace release 0.1.0 provides monitoring only. Manual controls require
-a build from this branch. Home Assistant displays the usual custom integration warning.
-A configured power source remains bound even if temporarily missing from Options.
-To replace it, select a new source explicitly.
+Home Assistant displays its usual custom integration warning.
 To change the source mapping, remove the Chargeutils entry and add it again.
-To uninstall, remove its entries first. Uninstall through Marketplace or, for a manual
-installation, delete only the `custom_components/chargeutils` folder. Restart HA. Leave your backend integration in place.
+To uninstall, remove its entries first. Uninstall through Marketplace or, for a
+manual installation, delete only the `custom_components/chargeutils` folder.
+Restart HA. Leave your backend integration in place.
+
+## Manual controls in the development build
+
+[PR #2](https://github.com/langbach/chargeutils/pull/2) adds experimental
+controls for isolated testing. These are absent from Marketplace release 0.1.0.
+See the [test plan](physical-test.md) before considering hardware tests.
+
+Each outlet starts read-only after installation, reload and restart. In
+**Configure**, select an independent handover entity (`input_boolean`,
+`binary_sensor` or `switch`). While it is on, explicitly turn on **Manual
+control** for that outlet. Losing permission disarms it. The signal cannot
+stop other controllers from writing. Check **Last manual request** for results.
+
+Give a replacement handover entity a distinct ID and select it again in
+**Configure**. A configured power source stays bound when it temporarily
+disappears from Options. Select a replacement explicitly.
 
 ## What to check before using the readings
 
@@ -91,7 +107,7 @@ and load the archive with synthetic sources and require no physical charger.
 ```sh
 # HA 2026.10.4 with integration test fixtures
 python -m pip install pytest-homeassistant-custom-component==0.13.375
-python -m pytest --asyncio-mode=auto integration_tests/component.py
+python -m pytest --asyncio-mode=auto integration_tests/component.py integration_tests/examples.py
 
 # HA 2026.12.2 with a temporary configuration directory
 python -m pip install homeassistant==2026.12.2
@@ -99,5 +115,5 @@ python -m integration_tests.restart
 ```
 
 The first suite exercises both configuration flows, entity changes, removal,
-reload and unload. The second runs two HA instances in succession and checks
+reload, unload, notification timing and the history card configuration. The second runs two HA instances in succession and checks
 that an OCPP outlet retains its entity IDs and waits for live source states.

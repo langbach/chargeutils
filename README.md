@@ -1,18 +1,30 @@
 # chargeutils
 
-**Can one Home Assistant automation control an OCPP charger today and a Matter charger tomorrow?**
+**Your planner says “charge now”. Is the car actually charging?**
 
-chargeutils explores a common Python interface for EV charging. An outlet can be
-connected, enabled and still drawing zero watts. The interface keeps those facts
-separate and lets an optional home energy manager propose a temporary power budget.
+Chargeutils puts connection, charging state and optional power and current
+readings on one Home Assistant device per outlet. An OCPP charger can report
+a suspended session while a Matter EVSE reports a connected plug and no
+charging. Both can use the same dashboard layout and alert logic.
 
-**Monitor or manually control one outlet in Home Assistant.** [Build and install the
-custom integration](docs/installation.md) to display an OCPP or Matter EVSE
-outlet. Monitoring is the default. Manual controls require an independent
-hand-over entity and explicit arming after every reload or loss of permission.
-The CLI continues to use simulated chargers exclusively.
+[Install 0.1.0 from a custom Marketplace repository](docs/installation.md)
+and keep your existing controller. The release only reads HA entities.
+It sends no start, stop or limit commands.
 
-## Try it locally
+The draft in [PR #2](https://github.com/langbach/chargeutils/pull/2) adds
+opt-in manual control for testing. It requires an
+independent handover entity and explicit arming after every reload or loss
+of permission. The CLI uses simulated chargers exclusively.
+
+| What do you want to check? | Example |
+| --- | --- |
+| The car stayed idle during a planned window | [EV Smart Charging notification](docs/examples.md#1-check-a-planned-window) |
+| The plan called for more power than the car used | [EMHASS history card](docs/examples.md#2-compare-planned-and-reported-power) |
+| How a controller budget translates into a limit | [evcc simulator replay](docs/examples.md#3-replay-an-evcc-budget-offline) |
+
+See [what each backend exposes](docs/examples.md#compatibility) before you choose a source.
+
+## Try the simulator locally
 
 Use Python 3.11 or newer. The library has no runtime dependencies.
 
@@ -57,7 +69,17 @@ separates the command outcome from the measured power. See the
 [energy manager guide](docs/energy.md) for what was tested with upstream
 software and how to reproduce the MQTT exchange.
 
-## Proposed architecture
+## How the read-only integration works
+
+```mermaid
+flowchart LR
+    O["HA OCPP"] --> C["Chargeutils outlet"]
+    M["HA Matter EVSE"] --> C
+    C --> V["Dashboard or notification"]
+    P["Planner request or schedule"] --> V
+```
+
+## Proposed control architecture
 
 ```mermaid
 flowchart TB

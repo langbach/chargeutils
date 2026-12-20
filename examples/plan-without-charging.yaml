@@ -1,0 +1,26 @@
+alias: Check a planned charging window
+description: Notify once if a connected car has not started after five minutes.
+triggers:
+  - trigger: state
+    entity_id: sensor.ev_smart_charging_charging
+    to: "on"
+    for: "00:05:00"
+conditions:
+  - condition: state
+    entity_id: binary_sensor.garage_vehicle_connected
+    state: "on"
+    for: "00:05:00"
+  - condition: state
+    entity_id: binary_sensor.garage_charging
+    state: "off"
+    for: "00:05:00"
+actions:
+  - action: persistent_notification.create
+    data:
+      notification_id: garage_charging_window
+      title: Check garage charging
+      message: >-
+        The planner has requested charging for five minutes. The car is connected,
+        but the outlet has reported no charging during that time. Check the
+        vehicle target, its timer and the controller before taking action.
+mode: single
