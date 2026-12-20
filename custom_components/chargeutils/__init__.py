@@ -150,6 +150,7 @@ class Outlet(DataUpdateCoordinator):
         )
         # Runtime-only arming: never restored across reload or restart.
         self.manual_armed: bool = False
+        self._armed_since: datetime | None = None
         self._effective_guard: str | None = None
         self._clock = clock
         self._verify_timeout = verify_timeout
@@ -269,7 +270,9 @@ class Outlet(DataUpdateCoordinator):
             and self._resolve_guard(er.async_get(self.hass)) == self._effective_guard
             and self.adapter.yielding()
         )
-        self.manual_armed = bool(armed) and can_arm
+        guard = self.hass.states.get(self._effective_guard) if can_arm else None
+        self.manual_armed = bool(armed) and guard is not None
+        self._armed_since = guard.last_changed if self.manual_armed else None
         if self.adapter is not None:
             self.adapter.set_manual(self.manual_armed)
         self.async_set_updated_data(self.data)
@@ -286,8 +289,10 @@ class Outlet(DataUpdateCoordinator):
             )
         self._stop_observing()
         self.manual_armed = False
+        self._armed_since = None
         if self.adapter is not None:
             self.adapter.set_manual(False)
+            self.adapter = None
         if self.unsubscribe:
             self.unsubscribe()
             self.unsubscribe = None
@@ -330,9 +335,22 @@ class Outlet(DataUpdateCoordinator):
         self.async_set_updated_data(self.data)
         return self.last_record
 
+    def _same_handover(self):
+        guard = (
+            self.hass.states.get(self._effective_guard)
+            if self._effective_guard
+            else None
+        )
+        return (
+            guard is not None
+            and guard.last_changed == self._armed_since
+            and self.adapter is not None
+            and self.adapter.yielding()
+        )
+
     @callback
     def refresh_states(self, event=None):
-        if self.manual_armed and self.adapter and not self.adapter.yielding():
+        if self.manual_armed and not self._same_handover():
             self.set_manual_armed(False)
         reading = self.adapter.read() if self.adapter else None
         if reading is not None:
@@ -420,6 +438,7 @@ class Outlet(DataUpdateCoordinator):
             primary = "status" if "status" in self.sources else "plug"
             if (
                 adapter is not self.adapter
+                or not self._same_handover()
                 or self._resolve_guard(registry) != self._effective_guard
                 or self._resolve_sources(registry, primary) != self.ids
             ):

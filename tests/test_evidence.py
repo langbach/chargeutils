@@ -575,3 +575,54 @@ def test_generation_change_invalidates_matching_limit() -> None:
         assess(request, [sample], now=T0 + timedelta(seconds=5)).verdict
         is Verdict.CONTEXT_CHANGED
     )
+
+
+def test_reverted_offer_invalidates_earlier_match() -> None:
+    from dataclasses import replace
+
+    request = Request(CTX, T0, T0 + timedelta(seconds=60), milliamps=10000)
+    samples = [
+        replace(make_sample(t, ma=ma), changed_at=T0 + timedelta(seconds=t))
+        for t, ma in [(-1, 12000), (5, 10000), (10, 12000)]
+    ]
+    result = assess(request, samples, now=T0 + timedelta(seconds=65))
+    assert result.verdict is Verdict.NOT_CONFIRMED
+    assert result.offered_limit_ma == 12000
+
+
+def test_reading_selects_only_the_requested_channel() -> None:
+    from chargeutils.home_assistant import Reading
+
+    for profile in (ProfileType.WATTS, ProfileType.AMPS):
+        r = Reading(
+            make_sample(1, ma=10000).snapshot,
+            None,
+            None,
+            confirmed_power_limit_w=6900,
+            profile_type=profile,
+            read_at=T0 + timedelta(seconds=4),
+        )
+        sample = sample_from_reading(r)
+        assert sample.snapshot.observed_at == T0 + timedelta(seconds=4)
+        assert sample.offered_power_w == (
+            6900 if profile is ProfileType.WATTS else None
+        )
+        assert sample.snapshot.current_limit_ma == (
+            10000 if profile is ProfileType.AMPS else None
+        )
+        action = sample_from_reading(r, for_action=True)
+        assert action.snapshot.current_limit_ma is action.offered_power_w is None
+
+
+def test_start_rejects_replayed_id_from_pre_dispatch_samples() -> None:
+    req = Request(IDLE_CTX, T0, T0 + timedelta(seconds=60), action=Action.START)
+    result = assess(
+        req,
+        [
+            make_sample(-20, ctx=CTX),
+            make_sample(-10, ctx=IDLE_CTX),
+            make_sample(3, ctx=CTX, source_seconds=2),
+        ],
+        now=T0 + timedelta(seconds=4),
+    )
+    assert result.verdict is Verdict.CONTEXT_CHANGED

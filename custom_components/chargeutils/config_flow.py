@@ -178,7 +178,10 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             enabled = user_input.get("manual_enabled") is True
             if not enabled:
-                return self.async_create_entry(title="", data={"manual_enabled": False})
+                # Keep unavailable power bindings across disable/enable cycles.
+                return self.async_create_entry(
+                    title="", data={**current, "manual_enabled": False}
+                )
             guard = user_input.get("manual_guard")
             registration = (
                 registry.async_get(guard) if valid_guard_entity(guard) else None

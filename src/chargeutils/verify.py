@@ -233,9 +233,9 @@ class ObservationWindow:
         ctx = sample.snapshot.context
         if sample.transaction_conflict:
             return None
-        if self._generation is not None and sample.charger_generation not in (
-            None,
-            self._generation,
+        if (
+            self._generation is not None
+            and sample.charger_generation != self._generation
         ):
             return None
         if req.action is not Action.START or req.context.session_id is not None:
@@ -300,7 +300,8 @@ class ObservationWindow:
         if stamp is None:
             # Only a state transition can use last_changed. Attribute updates
             # never date a confirmed limit or a meter reading.
-            if self._baseline and value == _target_value(req, self._baseline):
+            previous = self._latest or self._baseline
+            if previous and value == _target_value(req, previous):
                 return
             stamp = sample.changed_at
         if stamp is None or not self._limit_time < stamp <= observed:
@@ -312,8 +313,7 @@ class ObservationWindow:
         self._limit_time = stamp
         self._latest = sample
         expected = req.milliamps or req.watts or (req.action is Action.START)
-        if value == expected:
-            self._matched = True
+        self._matched = value == expected
 
     def _power_evidence(self) -> PowerEvidence:
         if self._power is not None:

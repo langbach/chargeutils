@@ -1973,3 +1973,25 @@ def test_matter_missing_power_binding_survives_options(
         assert result["data"]["control_sources"]["power_limit"] == "missing"
 
     asyncio.run(run())
+
+
+def test_missed_guard_transition_and_closed_outlet(
+    built_component: tuple[Path, Any],
+) -> None:
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1])
+        previous = hass.states.require(GUARD).last_changed
+        hass.states.set(GUARD, "off", fire=False)
+        hass.states.set(
+            GUARD, "on", last_changed=previous + timedelta(seconds=5), fire=False
+        )
+        await outlet.async_request_power(6900)
+        assert not outlet.manual_armed
+        assert not hass.services.calls
+        outlet.close()
+        outlet.set_manual_armed(True)
+        assert not outlet.manual_armed
+        await outlet.async_request_power(6900)
+        assert not hass.services.calls
+
+    asyncio.run(run())
