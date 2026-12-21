@@ -384,7 +384,11 @@ class ObservationWindow:
         value = _target_value(req, sample)
         if value is None:
             return
-        stamp = sample.source_at
+        # A bound transaction can begin while Occupied remains unchanged.
+        transaction_start = (
+            isinstance(sample.snapshot, OcppSnapshot) and req.action is Action.START
+        )
+        stamp = sample.transaction_at if transaction_start else sample.source_at
         if stamp is None:
             # Only a state transition can use last_changed. Attribute updates
             # never date a confirmed limit or a meter reading.
@@ -394,8 +398,10 @@ class ObservationWindow:
             stamp = sample.changed_at
         if stamp is None or not self._limit_time < stamp <= observed:
             return
-        if sample.updated_at is not None and not (
-            req.sent_at < sample.updated_at <= observed
+        if (
+            not transaction_start
+            and sample.updated_at is not None
+            and not (req.sent_at < sample.updated_at <= observed)
         ):
             return
         self._limit_time = stamp

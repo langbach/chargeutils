@@ -190,6 +190,13 @@ reports. Closed IDs are also retained to reject stale profiles. A reused ID cann
 restarts and reloads. A sudden power loss can interrupt a pending save.
 Removing the entry deletes its history. Manual permission is never restored.
 
+Tracking also runs in read-only mode to prevent replay after enabling control.
+IDs are stored in clear text. Users with access to the last manual request
+can read its bound transaction ID. Restrict access to HA, its storage and
+backups. Exclude the sensor from Recorder if its history is unnecessary.
+Removing the entry does not erase Recorder history or backups. Apply your
+retention policy separately to both.
+
 The history holds up to 4,096 distinct IDs of at most 128 characters each.
 If a new ID exceeds either limit or the stored data has an invalid structure,
 manual starts and limit changes are blocked (`session_history_full`). Monitoring and stop

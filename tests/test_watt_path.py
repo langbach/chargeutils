@@ -486,7 +486,16 @@ def test_incompatible_large_watt_range() -> None:
     )
 
 
-def test_invalid_generation_cannot_preserve_a_queued_command() -> None:
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("charger_generation", 3.0),
+        ("charging_profile_purpose", "ChargePointMaxProfile"),
+    ],
+)
+def test_invalid_profile_cannot_preserve_a_queued_command(
+    field: str, bad: object
+) -> None:
     async def run() -> None:
         ha = FakeHA()
         adapter = watt_ocpp(ha, include_current=False)
@@ -497,9 +506,10 @@ def test_invalid_generation_cannot_preserve_a_queued_command() -> None:
         second = asyncio.create_task(adapter.request_power(context, 5520))
         await asyncio.sleep(0)
         attrs = ha.states["number.session_power"].attributes
-        attrs["charger_generation"] = 3.0
+        original = attrs[field]
+        attrs[field] = bad
         assert adapter.read().adjustable_power is None
-        attrs["charger_generation"] = 3
+        attrs[field] = original
         ha.services.gate.set()
         assert await first is Handoff.HA_COMPLETED
         assert await second is Handoff.NOT_SENT
@@ -539,11 +549,13 @@ def test_live_w_metadata_is_not_operator_permission() -> None:
     assert not ha.services.calls
 
 
-@pytest.mark.parametrize("transition", ["Available", "Finishing", "Preparing"])
+@pytest.mark.parametrize(
+    "transition", ["Available", "Finishing", "Preparing", "unavailable Preparing"]
+)
 def test_replug_cannot_reuse_previous_watt_profile(transition: str) -> None:
     ha = FakeHA()
     adapter = watt_ocpp(ha, include_current=False)
-    for status in ("Charging", transition, "Occupied"):
+    for status in ("Charging", *transition.split(), "Occupied"):
         ha.states["sensor.status"] = FakeState(status)
         reading = adapter.read()
     assert (

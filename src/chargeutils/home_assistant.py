@@ -1048,7 +1048,9 @@ class OcppAdapter(Adapter):
             )
         ):
             self._connection_epoch = uuid4().hex
-        self._last_phase = phase
+        # A telemetry gap breaks continuity but must not hide a later replug.
+        if phase in ("active", "preparing", "available", "finishing"):
+            self._last_phase = phase
         self._last_generation = generation
 
     def read(self) -> Reading:
@@ -1125,10 +1127,11 @@ class OcppAdapter(Adapter):
         )
         valid_gen = generation if type(generation) is int and generation >= 0 else None
         # Status may advance before the numbers clear their old TxProfile.
-        if state in ("available", "finishing") or (
-            state == "preparing" and self._last_phase == "active"
-        ):
-            self.record_disconnect(session if state != "preparing" else None)
+        if state in ("available", "finishing"):
+            for reported in (cur_session, pwr_session):
+                self.record_disconnect(reported)
+        elif state == "preparing" and self._last_phase == "active":
+            self.record_disconnect()
         elif connected and session is not None:
             self._last_session = session
         if session in self._closed or self._overflow:
@@ -1164,8 +1167,9 @@ class OcppAdapter(Adapter):
             meta_conflict
             or (connected and not bound)
             or (cur_meta and not current_bound and connected)
+            or (pwr_meta and not power_bound and connected)
         ):
-            connection = ("untrusted", connection)
+            connection = ("untrusted", connection, current_bound, power_bound)
         context = self._context(session, generation, connection)
         return self._reading(
             context,
