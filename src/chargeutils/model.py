@@ -69,6 +69,13 @@ class Capabilities:
             raise ValueError("Inverted power range")
 
 
+class CurrentLimitKind(StrEnum):
+    """What the reported value represents, independent of write access."""
+
+    USER_MAXIMUM = "user_maximum"
+    ACCEPTED_SESSION_LIMIT = "accepted_session_limit"
+
+
 @dataclass(frozen=True)
 class Snapshot:
     context: Context
@@ -79,11 +86,24 @@ class Snapshot:
     charging: bool | None = None
     power_w: int | None = None
     current_limit_ma: int | None = None
+    current_limit_kind: CurrentLimitKind | None = None
 
     def __post_init__(self) -> None:
         _aware(self.observed_at)
-        if self.current_limit_ma is not None and self.current_limit_ma < 0:
-            raise ValueError("A charging current limit cannot be negative")
+        if self.current_limit_kind is not None:
+            if not isinstance(self.current_limit_kind, CurrentLimitKind):
+                raise ValueError("Unknown current limit kind")
+            if self.current_limit_ma is None:
+                raise ValueError("A current limit kind needs a value")
+            if (
+                self.current_limit_kind is CurrentLimitKind.ACCEPTED_SESSION_LIMIT
+                and self.context.session_id is None
+            ):
+                raise ValueError("An accepted session limit needs a session")
+        if self.current_limit_ma is not None and (
+            type(self.current_limit_ma) is not int or self.current_limit_ma < 0
+        ):
+            raise ValueError("Expected non-negative whole milliamps")
 
 
 @dataclass(frozen=True)

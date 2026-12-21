@@ -10,6 +10,7 @@ from chargeutils.model import (
     Capabilities,
     Command,
     Context,
+    CurrentLimitKind,
     DeclinedBudget,
     Outcome,
     Reason,
@@ -151,3 +152,26 @@ def test_expired_budget_and_new_session() -> None:
     assert propose_limit(budget, new, now=NOW) == DeclinedBudget(
         budget, Reason.STALE_CONTEXT
     )
+
+
+def test_current_limit_kind_requires_evidence() -> None:
+    legacy = replace(STATE, current_limit_ma=16000)
+    assert legacy.current_limit_kind is None
+    with pytest.raises(ValueError, match="needs a value"):
+        replace(STATE, current_limit_kind=CurrentLimitKind.USER_MAXIMUM)
+    with pytest.raises(ValueError, match="needs a session"):
+        replace(
+            legacy,
+            context=replace(CTX, session_id=None),
+            current_limit_kind=CurrentLimitKind.ACCEPTED_SESSION_LIMIT,
+        )
+
+
+@pytest.mark.parametrize("value", [True, 1.5, float("nan"), -1])
+def test_invalid_current(value: int) -> None:
+    with pytest.raises(ValueError):
+        replace(
+            STATE,
+            current_limit_ma=value,
+            current_limit_kind=CurrentLimitKind.USER_MAXIMUM,
+        )

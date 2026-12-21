@@ -27,9 +27,11 @@ def cli(*args: str, data: str = "", status: int = 0) -> str:
 @pytest.mark.parametrize("profile", ["matter", "ocpp"])
 def test_pipeline(profile: str) -> None:
     initial = cli("snapshot", "--profile", profile)
+    assert "current_limit_kind" not in json.loads(initial)["snapshot"]
     plan = cli("limit", "6900", data=initial)
     assert json.loads(plan) == json.loads(cli("validate", data=plan))
     result = cli("apply", data=plan)
+    assert "current_limit_kind" not in json.loads(result)["snapshot"]
     report = json.loads(cli("verify", data=result))
     assert report["evidence"] == "within_limit"
     assert report["power_w"] == 6900
@@ -76,3 +78,27 @@ def test_validate_rejects_nonrepresentable_limit() -> None:
 def test_replay() -> None:
     assert json.loads(cli("replay", "--reconnect"))["reason"] == "stale_context"
     assert json.loads(cli("replay"))["sent_watts"] == [6900]
+
+
+@pytest.mark.parametrize(
+    ("kind", "session_id", "status"),
+    [
+        ("user_maximum", None, 0),
+        ("accepted_session_limit", "tx-42", 0),
+        ("accepted_session_limit", None, 2),
+        ("unknown_kind", "tx-42", 2),
+    ],
+)
+def test_current_limit_kind_input(
+    kind: str, session_id: str | None, status: int
+) -> None:
+    document = json.loads(cli("snapshot"))
+    snapshot = document["snapshot"]
+    snapshot["context"]["session_id"] = session_id
+    snapshot["current_limit_ma"] = 16000
+    snapshot["current_limit_kind"] = kind
+    output = cli("limit", "6900", data=json.dumps(document), status=status)
+    if status == 0:
+        assert json.loads(output)["command"]["context"]["session_id"] == session_id
+    else:
+        assert not output

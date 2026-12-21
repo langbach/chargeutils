@@ -10,7 +10,7 @@ from chargeutils.home_assistant import (
     OcppAdapter,
 )
 from chargeutils.interfaces import Charger
-from chargeutils.model import Action, Command, Outcome, Reason, Target
+from chargeutils.model import Action, Command, CurrentLimitKind, Outcome, Reason, Target
 
 
 @dataclass
@@ -270,4 +270,106 @@ def test_invalid_metadata_does_not_enable_writes() -> None:
     for invalid in ("nan", "1e999999999", None, 0, -1):
         attrs["step"] = invalid
         assert adapter.read().adjustable_current is None
+    assert not ha.services.calls
+
+
+def test_equal_limits_have_different_meanings() -> None:
+    ha = FakeHA()
+    session = ocpp(ha).read().snapshot
+    maximum = matter(ha).read().snapshot
+    assert session.current_limit_ma == maximum.current_limit_ma == 12000
+    assert session.current_limit_kind is CurrentLimitKind.ACCEPTED_SESSION_LIMIT
+    assert maximum.current_limit_kind is CurrentLimitKind.USER_MAXIMUM
+    assert not ha.services.calls
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"transaction_id": None},
+        {"charger_generation": None},
+        {"profile_purpose": "TxDefaultProfile"},
+        {"restored": True},
+        {"confirmed_current": None},
+    ],
+)
+def test_unproven_current_is_never_labelled_session_limit(
+    change: dict[str, object],
+) -> None:
+    ha = FakeHA()
+    ha.states["number.session"].attributes.update(change)
+    assert ocpp(ha).read().snapshot.current_limit_kind is None
+
+
+def test_missing_matter_value_has_no_kind() -> None:
+    ha = FakeHA()
+    ha.states["sensor.current"].state = "unknown"
+    assert matter(ha).read().snapshot.current_limit_kind is None
+
+
+@pytest.mark.parametrize(
+    ("source", "change"),
+    [
+        ("sensor.status", {"restored": True}),
+        ("number.session", {"restored": True}),
+        ("number.session", {"profile_purpose": "TxDefaultProfile"}),
+        ("number.session", {"charging_profile_purpose": "TxDefaultProfile"}),
+        (
+            "number.session",
+            {
+                "profile_purpose": "TxProfile",
+                "charging_profile_purpose": "TxDefaultProfile",
+            },
+        ),
+        ("number.session", {"profile_purpose": None}),
+    ],
+)
+def test_untrusted_session_cannot_set_current(
+    source: str, change: dict[str, object]
+) -> None:
+    ha = FakeHA()
+    adapter = ocpp(ha)
+    ctx = adapter.read().snapshot.context
+    original = ha.states[source].attributes.copy()
+    ha.states[source].attributes.update(change)
+    reading = adapter.read()
+    assert reading.snapshot.current_limit_kind is None
+    assert reading.snapshot.current_limit_ma is None
+    assert reading.adjustable_current is None
+    assert asyncio.run(adapter.request_current(ctx, 10000)) is Handoff.NOT_SENT
+    ha.states[source].attributes = original
+    fresh = adapter.read().snapshot.context
+    assert fresh.session_id == ctx.session_id
+    assert fresh.epoch != ctx.epoch
+    assert asyncio.run(adapter.request_current(ctx, 10000)) is Handoff.NOT_SENT
+    assert not ha.services.calls
+    assert asyncio.run(adapter.request_current(fresh, 10000)) is Handoff.HA_COMPLETED
+
+
+def test_explicit_session_profile_keeps_confirmed_current() -> None:
+    ha = FakeHA()
+    ha.states["number.session"].attributes["profile_purpose"] = "TxProfile"
+    reading = ocpp(ha).read()
+    assert (
+        reading.snapshot.current_limit_kind is CurrentLimitKind.ACCEPTED_SESSION_LIMIT
+    )
+    assert reading.snapshot.current_limit_ma == 12000
+    assert reading.adjustable_current is not None
+
+
+def test_restored_matter_limit_is_not_a_live_user_maximum() -> None:
+    ha = FakeHA()
+    state = ha.states["number.limit"] = FakeState(
+        "16000", {"min": 6000, "max": 16000, "step": 100, "unit_of_measurement": "mA"}
+    )
+    adapter = matter(ha, current="number.limit")
+    before = adapter.read().snapshot.context
+    state.attributes["restored"] = True
+    reading = adapter.read()
+    assert reading.snapshot.current_limit_ma is None
+    assert reading.snapshot.current_limit_kind is None
+    assert reading.adjustable_current is None
+    state.attributes.pop("restored")
+    assert adapter.read().snapshot.current_limit_kind is CurrentLimitKind.USER_MAXIMUM
+    assert asyncio.run(adapter.request_current(before, 10000)) is Handoff.NOT_SENT
     assert not ha.services.calls

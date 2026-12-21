@@ -17,6 +17,7 @@ from .model import (
     Capabilities,
     Command,
     Context,
+    CurrentLimitKind,
     Outcome,
     Reason,
     Result,
@@ -190,6 +191,7 @@ class Adapter:
         current: State | None,
         value: object,
         *,
+        limit_kind: CurrentLimitKind | None,
         adjustable: bool,
         can_start: bool,
         can_stop: bool,
@@ -240,6 +242,7 @@ class Adapter:
             charging,
             watts,
             ma if ma is not None and ma >= 0 else None,
+            limit_kind if ma is not None and ma >= 0 else None,
         )
         return Reading(snapshot, limits, reported)
 
@@ -359,13 +362,25 @@ class OcppAdapter(Adapter):
             else None
         )
         charging = state == "charging" if active or state == "available" else None
-        context = self._context(session, generation, connected)
         bound = (
             (active or state == "occupied")
             and session is not None
             and type(generation) is int
             and generation >= 0
+            and status is not None
+            and not status.attributes.get("restored")
+            and not attrs.get("restored")
+            # In 0.15 only default profiles declare a purpose. If a source
+            # declares either alias, all supplied values must agree.
+            and all(
+                attrs[key] == "TxProfile"
+                for key in ("profile_purpose", "charging_profile_purpose")
+                if key in attrs
+            )
         )
+        # A loss of trust invalidates pending requests even if the same
+        # transaction and generation reappear on the next observation.
+        context = self._context(session, generation, connected, bound)
         return self._reading(
             context,
             connected,
@@ -373,6 +388,7 @@ class OcppAdapter(Adapter):
             charging,
             number,
             attrs.get("confirmed_current") if bound else None,
+            limit_kind=CurrentLimitKind.ACCEPTED_SESSION_LIMIT if bound else None,
             adjustable=bound,
             can_start=state in ("preparing", "occupied") and session is None,
             can_stop=active or (state == "occupied" and session is not None),
@@ -415,7 +431,12 @@ class MatterAdapter(Adapter):
         enabled = _flag(self._get(self._supply))
         charging = _flag(self._get(self._charging))
         current = self._get(self._current)
-        context = self._context(None, connected, plug.last_changed if plug else None)
+        restored = current is not None and bool(current.attributes.get("restored"))
+        if restored:
+            current = None
+        context = self._context(
+            None, connected, plug.last_changed if plug else None, restored
+        )
         return self._reading(
             context,
             connected,
@@ -423,6 +444,7 @@ class MatterAdapter(Adapter):
             charging,
             current,
             _value(current),
+            limit_kind=CurrentLimitKind.USER_MAXIMUM,
             adjustable=connected is True and _value(current) is not None,
             can_start=self._start_supported
             and connected is True
