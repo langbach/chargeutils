@@ -51,8 +51,10 @@ def test_waiting_cannot_make_an_ineligible_request_valid(operation: Action) -> N
         if operation is Action.START:
             ha.states["sensor.status"] = FakeState("Preparing")
             ha.states["number.session"] = FakeState("unavailable")
-        ha.states["switch.control"] = FakeState("unavailable")
-        ha.states["number.session"].attributes["max"] = 8
+        if operation is Action.LIMIT:
+            ha.states["number.session"].attributes["max"] = 8
+        else:
+            ha.states["switch.control"] = FakeState("unavailable")
         adapter = guarded_ocpp(ha)
         ctx = adapter.read().snapshot.context
 
@@ -64,10 +66,12 @@ def test_waiting_cannot_make_an_ineligible_request_valid(operation: Action) -> N
         async with adapter._lock:
             task = asyncio.create_task(submit())
             await asyncio.sleep(0)
-            ha.states["switch.control"] = FakeState(
-                "off" if operation is Action.START else "on"
-            )
-            ha.states["number.session"].attributes["max"] = 16
+            if operation is Action.LIMIT:
+                ha.states["number.session"].attributes["max"] = 16
+            else:
+                ha.states["switch.control"] = FakeState(
+                    "off" if operation is Action.START else "on"
+                )
         assert await task is Handoff.NOT_SENT
         assert not ha.services.calls
         assert await submit() is Handoff.HA_COMPLETED
