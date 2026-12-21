@@ -4,6 +4,7 @@ from decimal import Decimal, DecimalException
 
 from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
 from homeassistant.const import UnitOfElectricCurrent, UnitOfPower
+from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 
 from . import OutletEntity
@@ -24,18 +25,34 @@ async def async_setup_entry(hass, entry, async_add_entities):
         role = power_role or ("status" if "status" in outlet.sources else "plug")
         entities.append(PowerLimitRequest(outlet, "power_limit_request", role))
 
-    # Never expose a current-limit write control on a W-only charger.
-    if outlet.data and outlet.data.profile_type is ProfileType.AMPS:
-        registry = er.async_get(hass)
-        for role in ("session_current", "current_limit"):
-            uid = outlet.sources.get(role)
-            item = registry.async_get(uid) if uid else None
-            if item is not None and item.domain == "number":
-                entities.append(
-                    CurrentLimitRequest(outlet, "current_limit_request", role)
-                )
-                break
     async_add_entities(entities)
+    role = next(
+        (key for key in ("session_current", "current_limit") if key in outlet.sources),
+        None,
+    )
+    if role is None:
+        return
+    registered = False
+
+    @callback
+    def add_current_when_ready():
+        nonlocal registered
+        if (
+            registered
+            or not outlet.data
+            or outlet.data.profile_type is not ProfileType.AMPS
+        ):
+            return
+        item = er.async_get(hass).async_get(outlet.sources[role])
+        if item and item.domain == "number" and outlet.ids.get(role) == item.entity_id:
+            registered = True
+            async_add_entities(
+                [CurrentLimitRequest(outlet, "current_limit_request", role)]
+            )
+
+    add_current_when_ready()
+    if not registered:
+        entry.async_on_unload(outlet.async_add_listener(add_current_when_ready))
 
 
 class PowerLimitRequest(OutletEntity, NumberEntity):

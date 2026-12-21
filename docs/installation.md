@@ -106,11 +106,12 @@ and load the archive with synthetic sources and require no physical charger.
 
 ```sh
 # HA 2026.10.4 with integration test fixtures
-python -m pip install pytest-homeassistant-custom-component==0.13.375
+python -m pip install . pytest-homeassistant-custom-component==0.13.375 habluetooth==7.1.2
 python -m pytest --asyncio-mode=auto integration_tests/component.py integration_tests/examples.py
 
 # HA 2026.12.2 with a temporary configuration directory
-python -m pip install homeassistant==2026.12.2
+python -m pip install . pytest homeassistant==2026.12.2
+python -m pytest integration_tests/ha_core.py
 python -m integration_tests.restart
 ```
 

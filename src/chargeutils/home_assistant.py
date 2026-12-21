@@ -714,6 +714,27 @@ class Adapter:
         limit_updated_at = _state_updated_at(limit_entity)
         status_source_at = self._source_stamp("status", status_state, now)
         status_updated_at = _state_updated_at(status_state)
+        if confirmed_w is not None and self._power_limit:
+            session_limit = context.session_id is not None
+            observed = power_stamp
+            if session_limit and observed is not None and observed < self._since:
+                observed = None
+            observations += (
+                ReportedLimit(
+                    target=context.target,
+                    value=confirmed_w,
+                    unit=LimitUnit.WATT,
+                    meaning=LimitMeaning.ACCEPTED_SETTING
+                    if session_limit
+                    else LimitMeaning.USER_MAXIMUM,
+                    source=self._power_limit,
+                    lifetime=LimitLifetime.SESSION
+                    if session_limit
+                    else LimitLifetime.UNTIL_CHANGED,
+                    session=context if session_limit else None,
+                    observed_at=observed,
+                ),
+            )
         snapshot = self.snapshot_type(
             context,
             Capabilities(frozenset(actions)),

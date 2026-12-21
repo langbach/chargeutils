@@ -316,6 +316,13 @@ def test_matter_watt_path_and_invalid_constructor_args() -> None:
     reading = adapter.read()
     assert reading.adjustable_current is None
     assert reading.adjustable_power == PowerRange(1380, 3680, 230)
+    from chargeutils.model import LimitMeaning, LimitUnit
+
+    (watts,) = (
+        limit for limit in reading.snapshot.limits if limit.unit is LimitUnit.WATT
+    )
+    assert watts.value == 3680 and watts.session is None
+    assert watts.meaning is LimitMeaning.USER_MAXIMUM
     assert (
         asyncio.run(adapter.request_current(reading.snapshot.context, 10000))
         is Handoff.NOT_SENT
@@ -572,3 +579,26 @@ def test_replay_after_two_disconnects_is_not_a_new_session() -> None:
         is Handoff.NOT_SENT
     )
     assert not ha.services.calls
+
+
+@pytest.mark.parametrize("current", [False, True])
+def test_reported_watt_limit(current: bool) -> None:
+    from chargeutils.model import LimitMeaning, LimitUnit
+
+    ha = FakeHA()
+    adapter = watt_ocpp(ha, include_current=current)
+    reading = adapter.read()
+    assert reading.confirmed_power_limit_w == 11040
+    limits = reading.snapshot.limits
+    assert len(limits) == 1 + int(current)
+    (watts,) = (limit for limit in limits if limit.unit is LimitUnit.WATT)
+    assert watts.value == 11040
+    assert watts.source == "number.session_power"
+    assert watts.session == reading.snapshot.context
+    assert watts.meaning is LimitMeaning.ACCEPTED_SETTING
+    ha.states["number.session_power"].attributes["charging_profile_purpose"] = (
+        "TxDefaultProfile"
+    )
+    assert not any(
+        limit.unit is LimitUnit.WATT for limit in adapter.read().snapshot.limits
+    )

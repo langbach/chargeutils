@@ -173,6 +173,7 @@ class Outlet(DataUpdateCoordinator):
         self._active_handoff: Handoff | None = None
         self._cancel_expiry = None
         self._window: ObservationWindow | None = None
+        self._expired = False
         self._seen_sessions: set[str] = set()
         self._closed_sessions: set[str] = set()
         self._history = (
@@ -340,7 +341,11 @@ class Outlet(DataUpdateCoordinator):
                     on_session_closed=self._mark_closed,
                     power_limit_required="session_power" in self.all_sources,
                     clock=lambda: self._clock(),
-                    **{k: v for k, v in ids.items() if k in self.all_sources},
+                    **{
+                        k: v
+                        for k, v in ids.items()
+                        if k in self.all_sources or k == "session_power"
+                    },
                 )
             elif {"supply", "charging"} <= ids.keys():
                 self.adapter = MatterAdapter(
@@ -414,10 +419,13 @@ class Outlet(DataUpdateCoordinator):
             self._cancel_expiry = None
         self._active_handoff = None
         self._window = None
+        self._expired = False
 
     def _evaluate(self, now):
         if self._window is None or self.last_record is None:
             return
+        if now >= self._window.request.deadline:
+            self._expired = True
         assessment = self._window.assess(
             now=now, ha_reply=self._active_handoff or Handoff.UNKNOWN
         )
@@ -435,8 +443,7 @@ class Outlet(DataUpdateCoordinator):
         # A late HA reply can still classify the frozen window. observe()
         # accepts no further evidence past the deadline or a context change.
         if self._active_handoff is not None and (
-            now >= self._window.request.deadline
-            or assessment.verdict is Verdict.CONTEXT_CHANGED
+            self._expired or assessment.verdict is Verdict.CONTEXT_CHANGED
         ):
             self._stop_observing()
 
@@ -513,15 +520,19 @@ class Outlet(DataUpdateCoordinator):
 
     @callback
     def refresh_states(self, event=None):
+        # A delayed timer must not extend the evidence collection period.
+        if self._window and self._clock() > self._window.request.deadline:
+            self._evaluate(self._clock())
         if self._lost_context(event):
-            self._invalidate_window()
+            if not self._expired:
+                self._invalidate_window()
             self.set_manual_armed(False)
         if self.manual_armed and not self._same_handover():
             self.set_manual_armed(False)
         reading = self.adapter.read() if self.adapter else None
         if reading is not None:
             self._remember_sources()
-            if self._window is not None:
+            if self._window is not None and not self._expired:
                 self._window.observe(
                     sample_from_reading(
                         reading, for_action=self._window.request.action is not None
