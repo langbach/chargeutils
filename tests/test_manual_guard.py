@@ -350,3 +350,42 @@ def test_bad_address_cannot_hide_guard_loss() -> None:
         is Handoff.NOT_SENT
     )
     assert not ha.services.calls
+
+
+def test_tagged_dispatch_rechecks_queued_address() -> None:
+    async def run() -> None:
+        ha, adapter = waiting_car()
+        ctx = adapter.read().snapshot.context
+        async with adapter._lock:
+            request = asyncio.create_task(
+                adapter.dispatch(ctx, action=Action.START, id_tag="001")
+            )
+            await asyncio.sleep(0)
+            ha.states["switch.control"].attributes["conn_id"] = 1
+        assert await request is Handoff.NOT_SENT
+        assert not ha.services.calls
+
+    asyncio.run(run())
+
+
+def test_valid_tagged_callback_and_wrong_action() -> None:
+    ha, adapter = waiting_car()
+    ctx = adapter.read().snapshot.context
+    assert (
+        asyncio.run(
+            adapter.dispatch(
+                ctx, action=Action.START, id_tag="001", on_send=lambda *_: None
+            )
+        )
+        is Handoff.HA_COMPLETED
+    )
+    assert len(ha.services.calls) == 1
+    ha.states["sensor.status"] = FakeState("Charging")
+    ha.states["switch.control"].state = "on"
+    assert adapter._start_address() is None
+    ctx = adapter.read().snapshot.context
+    assert (
+        asyncio.run(adapter.dispatch(ctx, action=Action.STOP, id_tag="001"))
+        is Handoff.NOT_SENT
+    )
+    assert len(ha.services.calls) == 1
