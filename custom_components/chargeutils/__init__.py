@@ -476,6 +476,10 @@ class Outlet(DataUpdateCoordinator):
                 or bool(reported.attributes.get("restored"))
             )
         current = self.hass.states.get(source)
+        if source == self.ids.get("charge_control"):
+            for key in ("old_state", "new_state"):
+                if state := event.data.get(key):
+                    self._remember(state.attributes.get("transaction_id"))
         if self._tagged_address and source == self.ids.get("charge_control"):
             return any(
                 not state

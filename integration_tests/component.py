@@ -428,7 +428,8 @@ async def test_tagged_start_requires_live_matching_target(hass, change):
 
 
 @pytest.mark.asyncio
-async def test_tagged_start_while_button_changes(hass):
+@pytest.mark.parametrize("change", ["button", "connector_round_trip"])
+async def test_tagged_start_while_button_changes(hass, change):
     """A queued request must stop when its button becomes unavailable."""
     import asyncio
 
@@ -452,7 +453,12 @@ async def test_tagged_start_while_button_changes(hass):
     async with outlet.adapter._lock:
         task = asyncio.create_task(start("001ABC"))
         await asyncio.sleep(0)
-        hass.states.async_set(button, "unavailable")
+        if change == "button":
+            hass.states.async_set(button, "unavailable")
+        else:
+            attrs = dict(hass.states.get("switch.control").attributes)
+            hass.states.async_set("switch.control", "off", {**attrs, "conn_id": 2})
+            hass.states.async_set("switch.control", "off", attrs)
     with pytest.raises(HomeAssistantError):
         await task
     assert not calls

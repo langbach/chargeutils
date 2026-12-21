@@ -73,11 +73,17 @@ def register(hass):
         target = _target(hass, outlet, button)
         if target is None:
             raise HomeAssistantError("No matching idle OCPP connector")
+        # Even a transient reassignment while queued invalidates this start.
+        switch_id = outlet.ids["charge_control"]
+        initial = hass.states.get(switch_id)
         record = await outlet._request(
             "start",
             action=Action.START,
             id_tag=tag,
-            valid_target=lambda: _target(hass, outlet, button) == target,
+            valid_target=lambda: (
+                hass.states.get(switch_id) is initial
+                and _target(hass, outlet, button) == target
+            ),
         )
         if record.ha_reply is not Handoff.HA_COMPLETED:
             raise HomeAssistantError(

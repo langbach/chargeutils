@@ -446,3 +446,24 @@ def test_missing_transaction_key_is_not_idle() -> None:
         is Handoff.NOT_SENT
     )
     assert not ha.services.calls
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_preparing_transaction_is_not_idle_or_reusable(partial: bool) -> None:
+    ha, adapter = waiting_car()
+    attrs = ha.states["switch.control"].attributes
+    attrs["transaction_id"] = "94"
+    if partial:
+        del attrs["charger_generation"]
+    observed = adapter.read()
+    assert Action.START not in observed.snapshot.capabilities.actions
+    attrs.clear()
+    ha.states["sensor.status"] = FakeState("Available")
+    adapter.read()
+    ha.states["sensor.status"] = FakeState("Charging")
+    ha.states["number.session"] = FakeState(
+        "16", {"charger_generation": 3, "transaction_id": "94"}
+    )
+    stale = adapter.read()
+    assert stale.transaction_conflict
+    assert stale.adjustable_current is None

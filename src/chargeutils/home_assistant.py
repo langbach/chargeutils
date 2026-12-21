@@ -987,8 +987,12 @@ class OcppAdapter(Adapter):
                 if type(switch_gen) is int:
                     fallback = True
                     session, generation = switch_tx, switch_gen
+                elif switch_tx is not None:
+                    meta_conflict = True
             elif "transaction_id" in attrs and session != switch_tx:
                 meta_conflict = True
+            elif session is not None and session == switch_tx and generation is None:
+                generation = switch_gen
         active = state in ("charging", "suspendedev", "suspendedevse")
         connected = (
             True
@@ -1019,8 +1023,8 @@ class OcppAdapter(Adapter):
             if "source_timestamp" in item.attributes
             else _state_updated_at(item)
             for channel, item, present in (
-                ("current", number, cur_meta),
-                ("power_limit", power_num, pwr_meta),
+                ("current", number, cur_session == session),
+                ("power_limit", power_num, pwr_session == session),
                 ("switch", control, fallback),
             )
             if session is not None and present and item is not None
@@ -1037,13 +1041,9 @@ class OcppAdapter(Adapter):
             state == "preparing" and self._last_phase == "active"
         ):
             self.record_disconnect(session if state != "preparing" else None)
-        elif connected:
-            for tx in (
-                cur_session,
-                pwr_session,
-                switch_tx if type(switch_gen) is int else None,
-            ):
-                if tx:
+        if connected or state == "preparing":
+            for tx in (cur_session, pwr_session, switch_tx):
+                if tx and tx not in self._observed_sessions:
                     if len(tx) > 128 or len(self._observed_sessions) >= 4096:
                         self._overflow = True
                     else:
