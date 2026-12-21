@@ -368,6 +368,16 @@ class OcppAdapter(Adapter):
             and session is not None
             and type(generation) is int
             and generation >= 0
+            and status is not None
+            and not status.attributes.get("restored")
+            and not attrs.get("restored")
+            # In 0.15 only default profiles declare a purpose. If a source
+            # declares either alias, all supplied values must agree.
+            and all(
+                attrs[key] == "TxProfile"
+                for key in ("profile_purpose", "charging_profile_purpose")
+                if key in attrs
+            )
         )
         return self._reading(
             context,
@@ -376,18 +386,7 @@ class OcppAdapter(Adapter):
             charging,
             number,
             attrs.get("confirmed_current") if bound else None,
-            # OCPP 0.15 supplies transaction and generation on the session
-            # slider. Only the default-profile variant declares a purpose.
-            limit_kind=(
-                CurrentLimitKind.ACCEPTED_SESSION_LIMIT
-                if bound
-                and (
-                    "profile_purpose" not in attrs
-                    or attrs["profile_purpose"] == "TxProfile"
-                )
-                and not attrs.get("restored")
-                else None
-            ),
+            limit_kind=CurrentLimitKind.ACCEPTED_SESSION_LIMIT if bound else None,
             adjustable=bound,
             can_start=state in ("preparing", "occupied") and session is None,
             can_stop=active or (state == "occupied" and session is not None),

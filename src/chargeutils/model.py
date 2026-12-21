@@ -100,8 +100,10 @@ class Snapshot:
                 and self.context.session_id is None
             ):
                 raise ValueError("An accepted session limit needs a session")
-        if self.current_limit_ma is not None and self.current_limit_ma < 0:
-            raise ValueError("A charging current limit cannot be negative")
+        if self.current_limit_ma is not None and (
+            type(self.current_limit_ma) is not int or self.current_limit_ma < 0
+        ):
+            raise ValueError("Expected non-negative whole milliamps")
 
 
 @dataclass(frozen=True)

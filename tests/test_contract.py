@@ -165,3 +165,13 @@ def test_current_limit_kind_requires_evidence() -> None:
             context=replace(CTX, session_id=None),
             current_limit_kind=CurrentLimitKind.ACCEPTED_SESSION_LIMIT,
         )
+
+
+@pytest.mark.parametrize("value", [True, 1.5, float("nan"), -1])
+def test_invalid_current(value: int) -> None:
+    with pytest.raises(ValueError):
+        replace(
+            STATE,
+            current_limit_ma=value,
+            current_limit_kind=CurrentLimitKind.USER_MAXIMUM,
+        )

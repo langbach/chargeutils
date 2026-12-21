@@ -305,3 +305,46 @@ def test_missing_matter_value_has_no_kind() -> None:
     ha = FakeHA()
     ha.states["sensor.current"].state = "unknown"
     assert matter(ha).read().snapshot.current_limit_kind is None
+
+
+@pytest.mark.parametrize(
+    ("source", "change"),
+    [
+        ("sensor.status", {"restored": True}),
+        ("number.session", {"restored": True}),
+        ("number.session", {"profile_purpose": "TxDefaultProfile"}),
+        ("number.session", {"charging_profile_purpose": "TxDefaultProfile"}),
+        (
+            "number.session",
+            {
+                "profile_purpose": "TxProfile",
+                "charging_profile_purpose": "TxDefaultProfile",
+            },
+        ),
+        ("number.session", {"profile_purpose": None}),
+    ],
+)
+def test_untrusted_session_cannot_set_current(
+    source: str, change: dict[str, object]
+) -> None:
+    ha = FakeHA()
+    adapter = ocpp(ha)
+    ctx = adapter.read().snapshot.context
+    ha.states[source].attributes.update(change)
+    reading = adapter.read()
+    assert reading.snapshot.current_limit_kind is None
+    assert reading.snapshot.current_limit_ma is None
+    assert reading.adjustable_current is None
+    assert asyncio.run(adapter.request_current(ctx, 10000)) is Handoff.NOT_SENT
+    assert not ha.services.calls
+
+
+def test_explicit_session_profile_keeps_confirmed_current() -> None:
+    ha = FakeHA()
+    ha.states["number.session"].attributes["profile_purpose"] = "TxProfile"
+    reading = ocpp(ha).read()
+    assert (
+        reading.snapshot.current_limit_kind is CurrentLimitKind.ACCEPTED_SESSION_LIMIT
+    )
+    assert reading.snapshot.current_limit_ma == 12000
+    assert reading.adjustable_current is not None
