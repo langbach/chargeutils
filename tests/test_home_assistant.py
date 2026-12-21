@@ -355,3 +355,21 @@ def test_explicit_session_profile_keeps_confirmed_current() -> None:
     )
     assert reading.snapshot.current_limit_ma == 12000
     assert reading.adjustable_current is not None
+
+
+def test_restored_matter_limit_is_not_a_live_user_maximum() -> None:
+    ha = FakeHA()
+    state = ha.states["number.limit"] = FakeState(
+        "16000", {"min": 6000, "max": 16000, "step": 100, "unit_of_measurement": "mA"}
+    )
+    adapter = matter(ha, current="number.limit")
+    before = adapter.read().snapshot.context
+    state.attributes["restored"] = True
+    reading = adapter.read()
+    assert reading.snapshot.current_limit_ma is None
+    assert reading.snapshot.current_limit_kind is None
+    assert reading.adjustable_current is None
+    state.attributes.pop("restored")
+    assert adapter.read().snapshot.current_limit_kind is CurrentLimitKind.USER_MAXIMUM
+    assert asyncio.run(adapter.request_current(before, 10000)) is Handoff.NOT_SENT
+    assert not ha.services.calls

@@ -431,7 +431,12 @@ class MatterAdapter(Adapter):
         enabled = _flag(self._get(self._supply))
         charging = _flag(self._get(self._charging))
         current = self._get(self._current)
-        context = self._context(None, connected, plug.last_changed if plug else None)
+        restored = current is not None and bool(current.attributes.get("restored"))
+        if restored:
+            current = None
+        context = self._context(
+            None, connected, plug.last_changed if plug else None, restored
+        )
         return self._reading(
             context,
             connected,
