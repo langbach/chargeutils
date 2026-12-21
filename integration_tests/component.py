@@ -213,6 +213,26 @@ async def test_no_writes_or_rebinding(hass):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("only_signal", ["supply", "charging"])
+async def test_matter_needs_both_signals(hass, only_signal):
+    add_sources(
+        hass,
+        "matter",
+        "Garage",
+        [
+            ("binary_sensor.plug", "on", {}),
+            (f"binary_sensor.{only_signal}", "on", {}),
+        ],
+    )
+    form = await begin(hass, "matter")
+    result = await hass.config_entries.flow.async_configure(
+        form["flow_id"], {"plug": "binary_sensor.plug"}
+    )
+    assert result["type"] == "abort"
+    assert result["reason"] == "missing_matter"
+
+
+@pytest.mark.asyncio
 async def test_manual_watt_handover(hass):
     """Use real HA settings, entities and services with a simulated OCPP outlet."""
     from homeassistant.core import callback

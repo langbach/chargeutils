@@ -30,6 +30,14 @@ zero and out-of-range values so the caller can decide how to proceed. No new pro
 | power_step_w | Positive integer step from zero in watts, when known. |
 | observed_at | Time of the observation at source, with UTC offset. |
 
+A reported current limit can have different meanings. The optional
+`current_limit_kind` distinguishes a user setting (`user_maximum`) from a
+charger-accepted setting for the current transaction (`accepted_session_limit`).
+Neither indicates measured current or the effective limit after other profiles
+are applied. A missing kind leaves the meaning unspecified. Older clients can
+continue to display `current_limit_ma`. When binding the Matter adapter directly,
+map its current input to the EVSE user maximum, as the HA configuration flow does.
+
 Missing facts are `None`. Preserve zero and false. Only combine readings
 that refer to the same context and observation time. Omit a power reading
 when its source time is uncertain. Station power must cover the whole station.
@@ -92,3 +100,52 @@ sustained enforcement, settling time and meter tolerance remains open.
 
 The draft models charging only. Export control, persistent scheduling, a production
 wire format and transport-specific guarantees require separate decisions.
+
+## Multiple reported limits
+
+`Snapshot.limits` is a tuple of independent observations. It defaults to empty.
+The existing current fields still describe the primary source. Additional
+observations never replace it, authorize a command or change the v1 simulator
+format. There is no implicit minimum across units, targets or times.
+
+Each `ReportedLimit` records a target, a non-negative integer value in mA or W,
+a meaning, a source and a lifetime. Zero is a value. A missing reading is
+omitted. A session setting carries the full context including its generation.
+A timed limit requires an exclusive expiry. A session limit can also expire
+before its session ends. Expiry describes the setting, independently of any
+command deadline. Check expiry and freshness before using a reading. The
+collection is descriptive and retains historical observations.
+
+The source timestamp is optional and independent of the snapshot timestamp.
+An undated value may be displayed but cannot confirm a recent command. The
+adapter never substitutes HA state-change time for source time. An accepted
+session setting does not establish the effective ceiling or measured power.
+
+### Read-only Python example
+
+```python
+from chargeutils.home_assistant import LimitSensor, OcppAdapter
+from chargeutils.model import Target
+
+adapter = OcppAdapter(
+    hass,
+    Target("garage", "1"),
+    status="sensor.garage_status_connector",
+    session_current="number.garage_session_current_limit",
+    limit_sensors=(LimitSensor("sensor.garage_station_limit", Target("garage", None)),),
+)
+limits = adapter.read().snapshot.limits
+```
+
+The example assumes the host has verified the station and explicitly mapped a
+separate sensor reporting its maximum. The caller must verify each source and
+its physical scope. An HA device ID alone cannot establish that relationship.
+Use only maximum-setting sensors. An ordinary meter can have identical units.
+The adapter accepts A, mA, kW and W when exactly representable in mA or W.
+The additional sensors have unknown lifetime and confer no write access.
+Use non-sensitive source identifiers. Keep credentials and RFID tags out of
+source names and snapshots.
+
+Bindings are optional in Python. The packaged HA configuration flow continues
+to select the original sources. It neither discovers nor subscribes to extra
+sensors automatically. Hosts using the Python API must refresh on changes.

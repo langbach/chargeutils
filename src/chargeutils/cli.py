@@ -15,6 +15,7 @@ from .model import (
     Capabilities,
     Command,
     Context,
+    CurrentLimitKind,
     DeclinedBudget,
     Outcome,
     Reason,
@@ -74,6 +75,14 @@ def _result(data: Document) -> Result:
     )
 
 
+def _snapshot_v1(state: Snapshot) -> Document:
+    """Preserve the snapshot fields accepted by existing v1 clients."""
+    data = asdict(state)
+    data.pop("current_limit_kind")
+    data.pop("limits")
+    return data
+
+
 def _snapshot(data: Document) -> Snapshot:
     caps = data["capabilities"]
     if data["power_w"] is not None and type(data["power_w"]) is not int:
@@ -83,6 +92,9 @@ def _snapshot(data: Document) -> Snapshot:
             **data,
             "context": _context(data["context"]),
             "observed_at": datetime.fromisoformat(data["observed_at"]),
+            "current_limit_kind": CurrentLimitKind(data["current_limit_kind"])
+            if data.get("current_limit_kind") is not None
+            else None,
             "capabilities": Capabilities(
                 **{**caps, "actions": frozenset(map(Action, caps["actions"]))}
             ),
@@ -247,7 +259,11 @@ async def _run(args: argparse.Namespace) -> int:
         )
     if args.op == "snapshot":
         sim = Simulator(args.profile)
-        _emit("snapshot", sim.profile, snapshot=asdict(await sim.snapshot(sim.target)))
+        _emit(
+            "snapshot",
+            sim.profile,
+            snapshot=_snapshot_v1(await sim.snapshot(sim.target)),
+        )
         return 0
     if args.op == "verify":
         document = _read("result")
@@ -289,7 +305,7 @@ async def _run(args: argparse.Namespace) -> int:
             "result",
             sim.profile,
             result=asdict(result),
-            snapshot=asdict(await sim.snapshot(sim.target)),
+            snapshot=_snapshot_v1(await sim.snapshot(sim.target)),
         )
         return 0 if result.outcome is Outcome.ACCEPTED else 1
 

@@ -108,6 +108,10 @@ def sample_from_reading(reading: Reading, *, for_action: bool = False) -> Sample
             observed_at=reading.read_at or reading.snapshot.observed_at,
             charging=reading.snapshot.charging if for_action else None,
             enabled=reading.snapshot.enabled if for_action else None,
+            current_limit_kind=reading.snapshot.current_limit_kind
+            if not for_action and reading.profile_type is ProfileType.AMPS
+            else None,
+            limits=(),
             current_limit_ma=(
                 reading.snapshot.current_limit_ma
                 if not for_action and reading.profile_type is ProfileType.AMPS

@@ -795,7 +795,7 @@ def test_zip_contents_and_danish_translations(
             "custom_components/chargeutils/manifest.json",
             "custom_components/chargeutils/number.py",
             "custom_components/chargeutils/sensor.py",
-            "custom_components/chargeutils/sources.py",
+            "custom_components/chargeutils/lib/sources.py",
             "custom_components/chargeutils/switch.py",
             "custom_components/chargeutils/translations/da.json",
             "custom_components/chargeutils/translations/en.json",

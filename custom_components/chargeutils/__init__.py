@@ -26,6 +26,7 @@ from .lib.home_assistant import (
     ProfileType,
 )
 from .lib.model import Action, Target
+from .lib.sources import SOURCES, matches
 from .lib.verify import (
     ObservationWindow,
     PowerEvidence,
@@ -34,7 +35,6 @@ from .lib.verify import (
     Verdict,
     sample_from_reading,
 )
-from .sources import matches
 
 DOMAIN = "chargeutils"
 PLATFORMS = [
@@ -132,6 +132,7 @@ class Outlet(DataUpdateCoordinator):
             hass, logging.getLogger(__name__), name=entry.title, config_entry=entry
         )
         self.entry = entry
+        self.spec = SOURCES[entry.data["backend"]]
         self.sources = dict(entry.data["sources"])
         opts = entry.options or {}
         guard = opts.get("manual_guard")
@@ -175,7 +176,7 @@ class Outlet(DataUpdateCoordinator):
         self._seen_sessions: set[str] = set()
         self._closed_sessions: set[str] = set()
         self._history = (
-            _history_store(hass, entry) if "status" in self.sources else None
+            _history_store(hass, entry) if entry.data["backend"] == "ocpp" else None
         )
         self._history_dirty = False
         self._history_full = False
@@ -303,7 +304,7 @@ class Outlet(DataUpdateCoordinator):
     @callback
     def bind(self, event=None):
         registry = er.async_get(self.hass)
-        primary = "status" if "status" in self.sources else "plug"
+        primary = self.spec.primary
         ids = self._resolve_sources(registry, primary)
         effective_guard = self._resolve_guard(registry)
         if (
@@ -326,7 +327,7 @@ class Outlet(DataUpdateCoordinator):
         allow = (
             self.manual_armed and self.manual_configured and effective_guard is not None
         )
-        if primary in ids:
+        if primary in ids and self.spec.required <= ids.keys():
             if primary == "status":
                 self.adapter = OcppAdapter(
                     self.hass,
@@ -378,7 +379,7 @@ class Outlet(DataUpdateCoordinator):
             self.adapter.set_manual(False)
         self.manual_armed = bool(armed) and guard is not None
         self._armed_since = guard.last_changed if self.manual_armed else None
-        if self.adapter is not None:
+        if isinstance(self.adapter, (OcppAdapter, MatterAdapter)):
             self.adapter.set_manual(self.manual_armed)
         self.async_set_updated_data(self.data)
 
@@ -387,9 +388,9 @@ class Outlet(DataUpdateCoordinator):
         self._invalidate_window()
         self.manual_armed = False
         self._armed_since = None
-        if self.adapter is not None:
+        if isinstance(self.adapter, (OcppAdapter, MatterAdapter)):
             self.adapter.set_manual(False)
-            self.adapter = None
+        self.adapter = None
         if self.unsubscribe:
             self.unsubscribe()
             self.unsubscribe = None
@@ -604,7 +605,7 @@ class Outlet(DataUpdateCoordinator):
             nonlocal window, dispatched
             # A registry mutation can precede its callback while the service waits.
             registry = er.async_get(self.hass)
-            primary = "status" if "status" in self.sources else "plug"
+            primary = self.spec.primary
             if (
                 adapter is not self.adapter
                 or (action is not Action.STOP and self._history_full)
@@ -740,7 +741,7 @@ class OutletEntity(CoordinatorEntity):
             return False
         for role in {
             self.role,
-            "status" if "status" in self.coordinator.sources else "plug",
+            self.coordinator.spec.primary,
         }:
             entity = self.coordinator.ids.get(role)
             state = self.hass.states.get(entity) if entity else None
