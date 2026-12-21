@@ -495,13 +495,29 @@ def test_disconnect_retires_switch_and_number_even_on_conflict(idle: str) -> Non
 
 
 def test_two_queued_tags_only_send_one_start() -> None:
+    from datetime import UTC, datetime, timedelta
+
     async def run() -> None:
         ha, adapter = waiting_car()
+        now = datetime.now(UTC)
+        adapter._clock = lambda: now
         ctx = adapter.read().snapshot.context
-        first, second = await asyncio.gather(
-            adapter.dispatch(ctx, action=Action.START, id_tag="001"),
-            adapter.dispatch(ctx, action=Action.START, id_tag="002"),
-        )
+        ha.services.gate.clear()
+        async with adapter._lock:
+            tasks = [
+                asyncio.create_task(
+                    adapter.dispatch(ctx, action=Action.START, id_tag=tag)
+                )
+                for tag in ("001", "002")
+            ]
+            await asyncio.sleep(0)
+            assert all(not task.done() for task in tasks)
+            assert not ha.services.calls
+        await asyncio.sleep(0)
+        assert len(ha.services.calls) == 1
+        now += timedelta(seconds=91)
+        ha.services.gate.set()
+        first, second = await asyncio.gather(*tasks)
         assert (first, second) == (Handoff.HA_COMPLETED, Handoff.NOT_SENT)
         assert [data["id_tag"] for _, _, data in ha.services.calls] == ["001"]
 
