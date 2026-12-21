@@ -636,3 +636,28 @@ def test_other_limit_cannot_hide_temporary_loss_of_power_source() -> None:
         assert len(ha.services.calls) == 1
 
     asyncio.run(run())
+
+
+def test_invalid_profile_at_enqueue_cannot_become_authorized() -> None:
+    async def run() -> None:
+        ha = FakeHA()
+        adapter = watt_ocpp(ha, include_current=False)
+        valid = adapter.read().snapshot.context
+        ha.services.gate.clear()
+        first = asyncio.create_task(adapter.request_power(valid, 6900))
+        await asyncio.sleep(0)
+        attrs = ha.states["number.session_power"].attributes
+        attrs["charging_profile_purpose"] = "ChargePointMaxProfile"
+        invalid = adapter.read()
+        assert invalid.adjustable_power is None
+        queued = asyncio.create_task(
+            adapter.request_power(invalid.snapshot.context, 5520)
+        )
+        await asyncio.sleep(0)
+        attrs["charging_profile_purpose"] = "TxProfile"
+        ha.services.gate.set()
+        assert await first is Handoff.HA_COMPLETED
+        assert await queued is Handoff.NOT_SENT
+        assert len(ha.services.calls) == 1
+
+    asyncio.run(run())

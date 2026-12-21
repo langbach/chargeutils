@@ -930,6 +930,25 @@ class Adapter:
             address = self._start_address()
             if address is None:
                 return Handoff.NOT_SENT
+        # A request without an eligible target must never wait for a profile
+        # to become writable. Recheck all mutable constraints after queueing.
+        initial = self.read()
+        if initial.snapshot.context != context:
+            return Handoff.NOT_SENT
+        if (
+            ceiling_w is not None
+            and self.resolve_power_limit(ceiling_w, initial) is None
+        ):
+            return Handoff.NOT_SENT
+        if ma is not None and (
+            not initial.adjustable_current or not initial.adjustable_current.permits(ma)
+        ):
+            return Handoff.NOT_SENT
+        if action is not None and (
+            not isinstance(action, Action)
+            or action not in initial.snapshot.capabilities.actions
+        ):
+            return Handoff.NOT_SENT
         async with self._lock:
             if permission != self._permission():
                 # Manual control was disabled or the outlet was not handed over.
