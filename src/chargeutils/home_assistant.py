@@ -887,7 +887,7 @@ class OcppAdapter(Adapter):
             clock=clock,
         )
         self._status = status
-        self._last_session: str | None = None
+        self._observed_sessions: set[str] = set()
         self._closed = set(closed_sessions)
         self._on_closed = on_session_closed
         self._overflow = False
@@ -897,7 +897,7 @@ class OcppAdapter(Adapter):
     def record_disconnect(self, reported: str | None = None) -> None:
         """Invalidate the last profile even when the status callback was delayed."""
         self._connection_epoch = None
-        for tx in (self._last_session, reported):
+        for tx in (*self._observed_sessions, reported):
             if not tx or tx in self._closed:
                 continue
             if len(self._closed) >= 4096 or len(tx) > 128:
@@ -906,7 +906,7 @@ class OcppAdapter(Adapter):
                 self._closed.add(tx)
             if self._on_closed:
                 self._on_closed(tx)
-        self._last_session = None
+        self._observed_sessions.clear()
 
     def _track_connection(
         self, state: str, generation: int | None, conflict: bool
@@ -966,16 +966,28 @@ class OcppAdapter(Adapter):
         # limit entities are unavailable. A conflicting source cannot grant control.
         control = self._get(self._switch)
         switch_tx, switch_gen, switch_meta, switch_bad = _ocpp_session_meta(control)
-        fallback = switch_meta and not (cur_meta or pwr_meta)
+        fallback = False
         if switch_meta and control is not None:
             attrs = control.attributes
-            if switch_bad:
-                meta_conflict = True
-            elif fallback:
-                session, generation = switch_tx, switch_gen
-            elif ("charger_generation" in attrs and generation != switch_gen) or (
-                "transaction_id" in attrs and session != switch_tx
+            if switch_bad or (
+                generation is not None
+                and "charger_generation" in attrs
+                and generation != switch_gen
             ):
+                meta_conflict = True
+            elif not (cur_meta or pwr_meta) or (
+                session is None
+                and generation == switch_gen
+                and not any(
+                    state is not None and "transaction_id" in state.attributes
+                    for state in (number, power_num)
+                    if _value(state) is not None
+                )
+            ):
+                if type(switch_gen) is int and "transaction_id" in attrs:
+                    fallback = True
+                    session, generation = switch_tx, switch_gen
+            elif "transaction_id" in attrs and session != switch_tx:
                 meta_conflict = True
         active = state in ("charging", "suspendedev", "suspendedevse")
         connected = (
@@ -1025,8 +1037,17 @@ class OcppAdapter(Adapter):
             state == "preparing" and self._last_phase == "active"
         ):
             self.record_disconnect(session if state != "preparing" else None)
-        elif connected and session is not None and not meta_conflict:
-            self._last_session = session
+        elif connected:
+            for tx in (
+                cur_session,
+                pwr_session,
+                switch_tx if type(switch_gen) is int else None,
+            ):
+                if tx:
+                    if len(tx) > 128 or len(self._observed_sessions) >= 4096:
+                        self._overflow = True
+                    else:
+                        self._observed_sessions.add(tx)
         if session in self._closed or self._overflow:
             meta_conflict = True
             transaction_at = None
@@ -1038,10 +1059,10 @@ class OcppAdapter(Adapter):
             and valid_gen is not None
         )
         # Shared context detects conflicts. Each target must prove membership itself.
-        current_bound = bound and cur_meta and type(cur_gen) is int
+        current_bound = bound and cur_session == session and type(cur_gen) is int
         power_bound = (
             bound
-            and pwr_meta
+            and pwr_session == session
             and type(pwr_gen) is int
             and not _invalid_purpose(power_num, required=True)
         )

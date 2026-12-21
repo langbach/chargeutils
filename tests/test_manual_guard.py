@@ -389,3 +389,43 @@ def test_valid_tagged_callback_and_wrong_action() -> None:
         is Handoff.NOT_SENT
     )
     assert len(ha.services.calls) == 1
+
+
+def test_conflicting_switch_cannot_revive_old_current_limit() -> None:
+    ha = FakeHA()
+    ha.states["input_boolean.manual"] = FakeState("on")
+    ha.states["switch.control"] = FakeState(
+        "on", {"charger_generation": 3, "transaction_id": 41}
+    )
+    previous = ha.states["number.session"]
+    adapter = guarded_ocpp(ha)
+    assert adapter.read().transaction_conflict
+    ha.states["number.session"] = FakeState("unavailable")
+    ha.states["switch.control"] = FakeState("off")
+    ha.states["sensor.status"] = FakeState("Available")
+    adapter.read()
+    ha.states["sensor.status"] = FakeState("Charging")
+    ha.states["number.session"] = previous
+    assert adapter.read().adjustable_current is None
+    assert adapter.read().transaction_conflict
+
+
+def test_switch_fills_only_missing_session_evidence() -> None:
+    ha, adapter = waiting_car()
+    ha.states["number.session"] = FakeState("16", {"charger_generation": 3})
+    epoch = adapter.read().connection_epoch
+    ha.states["sensor.status"] = FakeState("Charging")
+    ha.states["switch.control"] = FakeState(
+        "on", {"charger_generation": 3, "transaction_id": "93"}
+    )
+    live = adapter.read()
+    assert live.snapshot.context.session_id == "93"
+    assert live.connection_epoch == epoch
+    assert live.adjustable_current is None
+    ha.states["number.session"] = FakeState("unavailable")
+    ha.states["switch.control"] = FakeState("on", {"transaction_id": "17"})
+    assert adapter.read().snapshot.context.session_id is None
+    ha.states["switch.control"] = FakeState(
+        "on", {"charger_generation": 3, "transaction_id": "S" * 129}
+    )
+    assert adapter.read().transaction_conflict

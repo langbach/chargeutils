@@ -483,3 +483,23 @@ async def test_missing_transaction_key_preserves_observation(hass):
     await outlet.async_request_switch(Action.STOP)
     assert outlet._window is first
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_tagged_start_cannot_follow_another_connector(hass):
+    outlet, start = await tagged_outlet(hass)
+    outlet.set_manual_armed(True)
+
+    async def accept(call):
+        return None
+
+    hass.services.async_register("ocpp", "start_transaction", accept)
+    await start("001ABC")
+    attrs = dict(hass.states.get("switch.control").attributes)
+    hass.states.async_set(
+        "switch.control", "on", {**attrs, "conn_id": 2, "transaction_id": "93"}
+    )
+    await hass.async_block_till_done()
+    assert not outlet.manual_armed
+    assert outlet.last_record.bound_session_id is None
+    assert outlet.last_record.verdict.value == "context_changed"

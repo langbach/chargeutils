@@ -170,6 +170,7 @@ class Outlet(DataUpdateCoordinator):
         self._active_handoff: Handoff | None = None
         self._cancel_expiry = None
         self._window: ObservationWindow | None = None
+        self._tagged_address = None
         self._seen_sessions: set[str] = set()
         self._closed_sessions: set[str] = set()
         self._history = (
@@ -283,8 +284,9 @@ class Outlet(DataUpdateCoordinator):
             and not self.manual_configured
             and isinstance(saved, dict)
         ):
-            if isinstance(uid := saved.get("session_power"), str):
-                watched.setdefault("session_power", uid)
+            for role in ("session_power", "charge_control"):
+                if isinstance(uid := saved.get(role), str):
+                    watched.setdefault(role, uid)
         for role, uid in watched.items():
             item = registry.async_get(uid)
             if (
@@ -411,6 +413,7 @@ class Outlet(DataUpdateCoordinator):
             self._cancel_expiry = None
         self._active_handoff = None
         self._window = None
+        self._tagged_address = None
 
     def _evaluate(self, now):
         if self._window is None or self.last_record is None:
@@ -473,6 +476,20 @@ class Outlet(DataUpdateCoordinator):
                 or bool(reported.attributes.get("restored"))
             )
         current = self.hass.states.get(source)
+        if self._tagged_address and source == self.ids.get("charge_control"):
+            return any(
+                not state
+                or state.state in ("unknown", "unavailable")
+                or state.attributes.get("restored")
+                or tuple(
+                    state.attributes.get(k)
+                    for k in ("devid", "conn_id", "charger_generation")
+                )
+                != self._tagged_address
+                or type(state.attributes.get("conn_id")) is not int
+                or type(state.attributes.get("charger_generation")) is not int
+                for state in (reported, current)
+            )
         if source in (self.ids.get("status"), self.ids.get("plug")):
             if (
                 reported
@@ -630,6 +647,8 @@ class Outlet(DataUpdateCoordinator):
                 baseline=sample_from_reading(before, for_action=action is not None),
             )
             window = self._window = ObservationWindow(request)
+            if id_tag is not None:
+                self._tagged_address = adapter._start_address()
             dispatched = self._last_dispatch = self.last_record = RequestRecord(
                 kind=kind,
                 ha_reply=Handoff.UNKNOWN,
@@ -692,7 +711,10 @@ class Outlet(DataUpdateCoordinator):
                 ),
             )
             # A refusal cannot interrupt a service call still in progress.
-            if adapter is self.adapter and self._window is window:
+            if adapter is self.adapter and (
+                self._window is window
+                or (self._tagged_address is None and self._active_handoff is not None)
+            ):
                 self._stop_observing()
                 self._last_dispatch = None
                 self.last_record = record

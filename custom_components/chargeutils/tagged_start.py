@@ -65,6 +65,8 @@ def register(hass):
         ):
             raise HomeAssistantError("Select a loaded OCPP outlet")
         outlet = entry.runtime_data
+        if outlet.manual_armed and not outlet._same_handover():
+            outlet.set_manual_armed(False)
         target = _target(hass, outlet, button)
         if target is None:
             raise HomeAssistantError("No matching idle OCPP connector")
