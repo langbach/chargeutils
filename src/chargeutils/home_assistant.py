@@ -738,16 +738,23 @@ class Adapter:
         """Register the actual setpoint and baseline synchronously under the lock."""
         if sum(x is not None for x in (action, ma, ceiling_w)) != 1:
             return Handoff.NOT_SENT
+        permission = self._permission()
+        if permission is None:
+            return Handoff.NOT_SENT
         address = None
         if id_tag is not None:
-            if action is not Action.START or not isinstance(self, OcppAdapter):
+            if (
+                action is not Action.START
+                or not isinstance(self, OcppAdapter)
+                or not isinstance(id_tag, str)
+                or not 1 <= len(id_tag) <= 20
+                or not id_tag.isprintable()
+                or id_tag.strip() != id_tag
+            ):
                 return Handoff.NOT_SENT
             address = self._start_address()
             if address is None:
                 return Handoff.NOT_SENT
-        permission = self._permission()
-        if permission is None:
-            return Handoff.NOT_SENT
         async with self._lock:
             if permission != self._permission():
                 # Manual control was disabled or the outlet was not handed over.
@@ -960,13 +967,16 @@ class OcppAdapter(Adapter):
         control = self._get(self._switch)
         switch_tx, switch_gen, switch_meta, switch_bad = _ocpp_session_meta(control)
         fallback = switch_meta and not (cur_meta or pwr_meta)
-        if switch_meta:
-            if switch_bad or (
-                not fallback and (generation != switch_gen or session != switch_tx)
-            ):
+        if switch_meta and control is not None:
+            attrs = control.attributes
+            if switch_bad:
                 meta_conflict = True
             elif fallback:
                 session, generation = switch_tx, switch_gen
+            elif ("charger_generation" in attrs and generation != switch_gen) or (
+                "transaction_id" in attrs and session != switch_tx
+            ):
+                meta_conflict = True
         active = state in ("charging", "suspendedev", "suspendedevse")
         connected = (
             True
@@ -1015,7 +1025,7 @@ class OcppAdapter(Adapter):
             state == "preparing" and self._last_phase == "active"
         ):
             self.record_disconnect(session if state != "preparing" else None)
-        elif connected and session is not None:
+        elif connected and session is not None and not meta_conflict:
             self._last_session = session
         if session in self._closed or self._overflow:
             meta_conflict = True

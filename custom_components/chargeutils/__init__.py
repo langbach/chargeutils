@@ -244,7 +244,7 @@ class Outlet(DataUpdateCoordinator):
 
     def _remember_sources(self):
         # Even conflicting, partial and restored reports rule out a fresh ID.
-        for role in ("session_current", "session_power"):
+        for role in ("session_current", "session_power", "charge_control"):
             entity = self.ids.get(role)
             if entity and (state := self.hass.states.get(entity)):
                 self._remember(state.attributes.get("transaction_id"))
@@ -692,10 +692,7 @@ class Outlet(DataUpdateCoordinator):
                 ),
             )
             # A refusal cannot interrupt a service call still in progress.
-            if adapter is self.adapter and (
-                self._window is window
-                or (id_tag is None and self._active_handoff is not None)
-            ):
+            if adapter is self.adapter and self._window is window:
                 self._stop_observing()
                 self._last_dispatch = None
                 self.last_record = record

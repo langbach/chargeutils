@@ -478,5 +478,8 @@ async def test_missing_transaction_key_preserves_observation(hass):
     hass.states.async_set("switch.control", "off", attrs)
     with pytest.raises(HomeAssistantError):
         await start("002ABC")
+    from custom_components.chargeutils.lib.model import Action
+
+    await outlet.async_request_switch(Action.STOP)
     assert outlet._window is first
     assert len(calls) == 1

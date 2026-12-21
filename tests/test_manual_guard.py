@@ -300,3 +300,53 @@ def test_switch_generation_through_start() -> None:
     assert adapter.read().connection_epoch == before.connection_epoch
     ha.states["number.session"].attributes["transaction_id"] = "94"
     assert adapter.read().transaction_conflict
+    ha.states["sensor.status"] = FakeState("Available")
+    adapter.read()
+    ha.states["sensor.status"] = FakeState("Charging")
+    ha.states["number.session"].attributes["transaction_id"] = "93"
+    assert adapter.read().transaction_conflict
+
+
+@pytest.mark.parametrize("tag", ["", "X" * 21, " A", "A\n", 42])
+def test_bad_tag_refused(tag: str) -> None:
+    ha, adapter = waiting_car()
+    assert (
+        asyncio.run(
+            adapter.dispatch(
+                adapter.read().snapshot.context, action=Action.START, id_tag=tag
+            )
+        )
+        is Handoff.NOT_SENT
+    )
+    assert not ha.services.calls
+
+
+@pytest.mark.parametrize("partial", [{"charger_generation": 3}, {"transaction_id": 42}])
+def test_partial_switch_report(partial: dict[str, object]) -> None:
+    ha = FakeHA()
+    ha.states["input_boolean.manual"] = FakeState("on")
+    adapter = guarded_ocpp(ha)
+    initial = adapter.read()
+    ha.states["switch.control"] = FakeState("on", partial)
+    live = adapter.read()
+    assert not live.transaction_conflict
+    assert live.adjustable_current == initial.adjustable_current is not None
+    assert live.connection_epoch == initial.connection_epoch
+
+
+def test_bad_address_cannot_hide_guard_loss() -> None:
+    ha, adapter = waiting_car()
+    ctx = adapter.read().snapshot.context
+    ha.states["input_boolean.manual"].attributes["restored"] = True
+    ha.states["switch.control"].attributes.pop("transaction_id")
+    assert (
+        asyncio.run(adapter.dispatch(ctx, action=Action.START, id_tag="001"))
+        is Handoff.NOT_SENT
+    )
+    ha.states["input_boolean.manual"].attributes.clear()
+    ha.states["switch.control"].attributes["transaction_id"] = None
+    assert (
+        asyncio.run(adapter.dispatch(ctx, action=Action.START, id_tag="001"))
+        is Handoff.NOT_SENT
+    )
+    assert not ha.services.calls
