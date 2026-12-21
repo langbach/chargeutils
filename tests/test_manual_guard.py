@@ -238,7 +238,6 @@ def test_tagged_dispatch_guard() -> None:
 
     assert adapter.read().charger_generation == 3
     assert send(Action.STOP) is Handoff.NOT_SENT
-    assert send() is Handoff.HA_COMPLETED
     switch = ha.states["switch.control"]
     for change in (
         {"charger_generation": True},
@@ -260,17 +259,13 @@ def test_tagged_dispatch_guard() -> None:
     assert send() is Handoff.NOT_SENT
     ha.states["number.session"] = FakeState("16", {"charger_generation": 3})
     assert send() is Handoff.HA_COMPLETED
-    assert (
-        ha.services.calls
-        == [
-            (
-                "ocpp",
-                "start_transaction",
-                {"devid": "garage", "conn_id": 2, "id_tag": "000AB"},
-            )
-        ]
-        * 2
-    )
+    assert ha.services.calls == [
+        (
+            "ocpp",
+            "start_transaction",
+            {"devid": "garage", "conn_id": 2, "id_tag": "000AB"},
+        )
+    ]
 
 
 def test_tagged_target_changed_before_send() -> None:
@@ -467,3 +462,47 @@ def test_preparing_transaction_is_not_idle_or_reusable(partial: bool) -> None:
     stale = adapter.read()
     assert stale.transaction_conflict
     assert stale.adjustable_current is None
+
+
+@pytest.mark.parametrize("idle", ["Available", "Finishing"])
+def test_disconnect_retires_switch_and_number_even_on_conflict(idle: str) -> None:
+    ha, adapter = waiting_car()
+    ha.states["sensor.status"] = FakeState(idle)
+    ha.states["switch.control"].attributes["transaction_id"] = 41
+    ha.states["number.session"] = FakeState(
+        "12",
+        {
+            "transaction_id": 42,
+            "charger_generation": 3,
+            "unit_of_measurement": "A",
+            "min": 6,
+            "max": 16,
+            "step": 1,
+            "confirmed_current": 12,
+        },
+    )
+    adapter.read()
+    ha.states["sensor.status"] = FakeState("Charging")
+    for tx in (41, 42):
+        ha.states["switch.control"].attributes["transaction_id"] = tx
+        ha.states["number.session"].attributes["transaction_id"] = tx
+        reading = adapter.read()
+        assert (
+            asyncio.run(adapter.request_current(reading.snapshot.context, 10000))
+            is Handoff.NOT_SENT
+        )
+    assert not ha.services.calls
+
+
+def test_two_queued_tags_only_send_one_start() -> None:
+    async def run() -> None:
+        ha, adapter = waiting_car()
+        ctx = adapter.read().snapshot.context
+        first, second = await asyncio.gather(
+            adapter.dispatch(ctx, action=Action.START, id_tag="001"),
+            adapter.dispatch(ctx, action=Action.START, id_tag="002"),
+        )
+        assert (first, second) == (Handoff.HA_COMPLETED, Handoff.NOT_SENT)
+        assert [data["id_tag"] for _, _, data in ha.services.calls] == ["001"]
+
+    asyncio.run(run())

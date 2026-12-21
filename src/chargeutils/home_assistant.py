@@ -6,7 +6,7 @@ import asyncio
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, DecimalException
 from enum import StrEnum
 from typing import Protocol
@@ -502,6 +502,7 @@ class Adapter:
         self.set_manual(allow_manual)
         self._clock = clock
         self._lock = asyncio.Lock()
+        self._start_until: datetime | None = None
         self._future: dict[str, datetime] = {}
         self._connection_epoch: str | None = None
         self._identity: tuple[object, ...] | None = None
@@ -925,6 +926,13 @@ class Adapter:
                 # Manual control was disabled or the outlet was not handed over.
                 return Handoff.NOT_SENT
             reading = self.read()
+            if (
+                action is Action.START
+                and isinstance(self, OcppAdapter)
+                and self._start_until is not None
+                and self._clock() < self._start_until
+            ):
+                return Handoff.NOT_SENT
             if reading.snapshot.context != context:
                 return Handoff.NOT_SENT
             watts = None
@@ -976,6 +984,10 @@ class Adapter:
                     return Handoff.NOT_SENT
             if permission != self._permission():
                 return Handoff.NOT_SENT
+            if action is Action.START and isinstance(self, OcppAdapter):
+                # Reserve the attempt under the dispatch lock, including ambiguous
+                # service failures. Never retain the ID tag in the adapter.
+                self._start_until = self._clock() + timedelta(seconds=90)
             try:
                 await self._hass.services.async_call(
                     domain, service, data, blocking=True
@@ -1065,6 +1077,7 @@ class OcppAdapter(Adapter):
     def record_disconnect(self, reported: str | None = None) -> None:
         """Invalidate the last profile even when the status callback was delayed."""
         self._connection_epoch = None
+        self._start_until = None
         for tx in (*self._observed_sessions, reported):
             if not tx or tx in self._closed:
                 continue
@@ -1096,7 +1109,9 @@ class OcppAdapter(Adapter):
             )
         ):
             self._connection_epoch = uuid4().hex
-        self._last_phase = phase
+        # A telemetry gap breaks continuity but must not hide a later replug.
+        if phase in ("active", "preparing", "available", "finishing"):
+            self._last_phase = phase
         self._last_generation = generation
 
     def read(self) -> Reading:
@@ -1205,10 +1220,11 @@ class OcppAdapter(Adapter):
         )
         valid_gen = generation if type(generation) is int and generation >= 0 else None
         # Status may advance before the numbers clear their old TxProfile.
-        if state in ("available", "finishing") or (
-            state == "preparing" and self._last_phase == "active"
-        ):
-            self.record_disconnect(session if state != "preparing" else None)
+        if state in ("available", "finishing"):
+            for reported in (cur_session, pwr_session, switch_tx):
+                self.record_disconnect(reported)
+        elif state == "preparing" and self._last_phase == "active":
+            self.record_disconnect()
         if connected or state == "preparing":
             for tx in (cur_session, pwr_session, switch_tx):
                 if tx and tx not in self._observed_sessions:
@@ -1249,8 +1265,9 @@ class OcppAdapter(Adapter):
             meta_conflict
             or (connected and not bound)
             or (cur_meta and not current_bound and connected)
+            or (pwr_meta and not power_bound and connected)
         ):
-            connection = ("untrusted", connection)
+            connection = ("untrusted", connection, current_bound, power_bound)
         context = self._context(session, generation, connection)
         return self._reading(
             context,

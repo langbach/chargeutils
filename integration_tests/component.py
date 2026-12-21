@@ -238,7 +238,7 @@ async def test_matter_needs_both_signals(hass, only_signal):
 @pytest.mark.asyncio
 async def test_manual_watt_handover(hass):
     """Use real HA settings, entities and services with a simulated OCPP outlet."""
-    from homeassistant.core import callback
+    from unittest.mock import patch
 
     add_sources(
         hass,
@@ -292,16 +292,39 @@ async def test_manual_watt_handover(hass):
     assert view(hass, entry)["manual_control"] == "off"
     calls = []
 
-    @callback
-    def record(call):
-        calls.append(dict(call.data))
+    controls = {
+        item.translation_key: item.entity_id
+        for item in er.async_entries_for_config_entry(registry, entry.entry_id)
+    }
+    call_service = hass.services.async_call
 
-    hass.services.async_register("number", "set_value", record)
+    async def route(domain, service, service_data=None, *args, **kwargs):
+        if (domain, service) == ("number", "set_value") and service_data[
+            "entity_id"
+        ] == "number.watts":
+            calls.append(dict(service_data))
+            return None
+        return await call_service(domain, service, service_data, *args, **kwargs)
+
     outlet = entry.runtime_data
-    await outlet.async_request_power(7000)
-    assert not calls
-    outlet.set_manual_armed(True)
-    await outlet.async_request_power(7000)
+    with patch.object(
+        type(hass.services), "async_call", new=lambda self, *a, **kw: route(*a, **kw)
+    ):
+        await outlet.async_request_power(7000)
+        assert not calls
+        await call_service(
+            "switch",
+            "turn_on",
+            {"entity_id": controls["manual_control"]},
+            blocking=True,
+        )
+        await hass.async_block_till_done()
+        await call_service(
+            "number",
+            "set_value",
+            {"entity_id": controls["power_limit_request"], "value": 7000},
+            blocking=True,
+        )
     assert calls == [{"entity_id": "number.watts", "value": 6900}]
     hass.states.async_set(guard.entity_id, "off")
     await hass.async_block_till_done()
@@ -361,11 +384,12 @@ async def tagged_outlet(hass):
         if i.domain == "button"
     }
 
-    async def start(tag, button="start_charging"):
+    async def start(tag, button="start_charging", context=None):
         await hass.services.async_call(
             "chargeutils",
             "start_transaction",
             {"outlet": buttons[button], "id_tag": tag},
+            context=context,
             blocking=True,
         )
 
@@ -395,20 +419,71 @@ async def test_tagged_start(hass):
     with pytest.raises(HomeAssistantError):
         await start(" 001")
     assert not calls
-    for tag in ("001ABC", "002ABC", "003ABC"):
-        await start(tag)
-        assert tag not in str(outlet.last_record.as_attributes())
+    import asyncio
+
+    results = await asyncio.gather(
+        start("001ABC"), start("002ABC"), return_exceptions=True
+    )
+    assert results[0] is None
+    assert isinstance(results[1], HomeAssistantError)
+    first = outlet._window
+    assert first is not None
     with pytest.raises(HomeAssistantError):
-        await start("Rejected")
+        await start("003ABC")
+    assert outlet._window is first
+    assert "001ABC" not in str(outlet.last_record.as_attributes())
     assert calls == [
-        ("ocpp", "start_transaction", {"devid": "garage", "conn_id": 1, "id_tag": tag})
-        for tag in ("001ABC", "002ABC", "003ABC", "Rejected")
+        (
+            "ocpp",
+            "start_transaction",
+            {"devid": "garage", "conn_id": 1, "id_tag": "001ABC"},
+        )
     ]
     hass.states.async_set("input_boolean.handover", "off")
     await hass.async_block_till_done()
     with pytest.raises(HomeAssistantError):
         await start("001")
-    assert len(calls) == 4
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_tag_requires_admin(hass, hass_read_only_user):
+    from homeassistant.core import Context
+    from homeassistant.exceptions import Unauthorized
+
+    outlet, start = await tagged_outlet(hass)
+    outlet.set_manual_armed(True)
+    with pytest.raises(Unauthorized):
+        await start("123456", context=Context(user_id=hass_read_only_user.id))
+    assert outlet.last_record is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tag", ["123456", "001234", "Rejected"])
+async def test_tag_template_and_no_retry(hass, tag):
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.helpers.template import Template
+
+    outlet, start = await tagged_outlet(hass)
+    outlet.set_manual_armed(True)
+    calls = []
+
+    async def record(call):
+        calls.append(call.data["id_tag"])
+        if tag == "Rejected":
+            raise HomeAssistantError("Rejected")
+
+    hass.services.async_register("ocpp", "start_transaction", record)
+    data = Template(
+        """{{ {'outlet': 'button.garage_start_charging', 'id_tag': tags[car]} }}""",
+        hass,
+    ).async_render({"tags": {"Ford": tag}, "car": "Ford"})
+    if tag == "Rejected":
+        with pytest.raises(HomeAssistantError):
+            await start(data["id_tag"])
+    else:
+        await start(data["id_tag"])
+    assert calls == [tag]
 
 
 @pytest.mark.asyncio

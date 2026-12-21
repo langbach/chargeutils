@@ -1748,6 +1748,7 @@ def test_round2_future_before_dispatch(
     "order",
     [
         "no_tx",
+        "occupied_tx",
         "tx_first",
         "status_first",
         "suspended",
@@ -1767,7 +1768,12 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
         attrs = dict(hass.states.require(POWER).attributes, transaction_id=43)
         hass.states.set(outlet.ids["session_current"], "unavailable")
         hass.states.set(POWER, "unavailable")
-        hass.states.set(status, "Occupied" if order == "no_tx" else "Preparing")
+        hass.states.set(
+            status,
+            "Occupied" if order in ("no_tx", "occupied_tx") else "Preparing",
+            last_changed=now - timedelta(seconds=10),
+            last_updated=now - timedelta(seconds=10),
+        )
         outlet.set_manual_armed(True)
         hass.states.set(outlet.ids["charge_control"], "off")
         record = await outlet.async_request_switch(component.Action.START)
@@ -1779,6 +1785,7 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
             "missing_generation": ["status", "tx"],
             "replay": ["tx", "old_tx", "status"],
             "no_tx": ["status"],
+            "occupied_tx": ["tx"],
             "tx_first": ["tx", "status"],
             "stale_tx": ["status", "tx"],
             "partial": ["partial", "tx", "status"],
@@ -1811,7 +1818,7 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
                     {"source_timestamp": now.isoformat()},
                     last_changed=now,
                 )
-            if event == events[0]:
+            if event == events[0] and order != "occupied_tx":
                 assert outlet.last_record.state == "pending"
         now = record.deadline
         result = outlet.evaluate_last_request()

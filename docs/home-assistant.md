@@ -190,6 +190,13 @@ reports. Closed IDs are also retained to reject stale profiles. A reused ID cann
 restarts and reloads. A sudden power loss can interrupt a pending save.
 Removing the entry deletes its history. Manual permission is never restored.
 
+Tracking also runs in read-only mode to prevent replay after enabling control.
+IDs are stored in clear text. Users with access to the last manual request
+can read its bound transaction ID. Restrict access to HA, its storage and
+backups. Exclude the sensor from Recorder if its history is unnecessary.
+Removing the entry does not erase Recorder history or backups. Apply your
+retention policy separately to both.
+
 The history holds up to 4,096 distinct IDs of at most 128 characters each.
 If a new ID exceeds either limit or the stored data has an invalid structure,
 manual starts and limit changes are blocked (`session_history_full`). Monitoring and stop
@@ -230,10 +237,22 @@ of the start. Use **one** of these actions per session.
 - condition: template
   value_template: "{{ car in tags }}"
 - action: chargeutils.start_transaction
-  data:
-    outlet: button.garage_start_charging
-    id_tag: "{{ tags[car] }}"
+  data: "{{ {'outlet': 'button.garage_start_charging', 'id_tag': tags[car]} }}"
 ```
+
+Render the whole mapping to preserve numeric IDs such as "123456" and
+"001234" as strings. Chargeutils refuses another start while the first
+start is pending on the same adapter. Check the physical outlet before
+retrying after a timeout, reload or restart. This protection is local to
+the running adapter and cannot prevent commands from other controllers.
+
+Treat tags as sensitive credentials. Use encrypted OCPP transport (WSS)
+with certificate and hostname verification, authenticate the charger
+separately and limit which accounts can edit or trigger the automation or
+change its vehicle selector. An outlet ID cannot authenticate a charger.
+Chargeutils does not configure or enforce transport security, charger
+authentication or access to HA helpers. Protect HA backups, avoid real tags
+in shared YAML, restrict access to traces and keep logs only as long as needed.
 
 The action requires administrator privileges for direct user calls. It targets
 one Chargeutils start button. The normal button still uses the default ID.
