@@ -15,6 +15,7 @@ from .model import (
     Capabilities,
     Command,
     Context,
+    CurrentLimitKind,
     DeclinedBudget,
     Outcome,
     Reason,
@@ -83,6 +84,9 @@ def _snapshot(data: Document) -> Snapshot:
             **data,
             "context": _context(data["context"]),
             "observed_at": datetime.fromisoformat(data["observed_at"]),
+            "current_limit_kind": CurrentLimitKind(data["current_limit_kind"])
+            if data.get("current_limit_kind") is not None
+            else None,
             "capabilities": Capabilities(
                 **{**caps, "actions": frozenset(map(Action, caps["actions"]))}
             ),

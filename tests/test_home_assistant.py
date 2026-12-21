@@ -10,7 +10,7 @@ from chargeutils.home_assistant import (
     OcppAdapter,
 )
 from chargeutils.interfaces import Charger
-from chargeutils.model import Action, Command, Outcome, Reason, Target
+from chargeutils.model import Action, Command, CurrentLimitKind, Outcome, Reason, Target
 
 
 @dataclass
@@ -271,3 +271,37 @@ def test_invalid_metadata_does_not_enable_writes() -> None:
         attrs["step"] = invalid
         assert adapter.read().adjustable_current is None
     assert not ha.services.calls
+
+
+def test_equal_limits_have_different_meanings() -> None:
+    ha = FakeHA()
+    session = ocpp(ha).read().snapshot
+    maximum = matter(ha).read().snapshot
+    assert session.current_limit_ma == maximum.current_limit_ma == 12000
+    assert session.current_limit_kind is CurrentLimitKind.ACCEPTED_SESSION_LIMIT
+    assert maximum.current_limit_kind is CurrentLimitKind.USER_MAXIMUM
+    assert not ha.services.calls
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"transaction_id": None},
+        {"charger_generation": None},
+        {"profile_purpose": "TxDefaultProfile"},
+        {"restored": True},
+        {"confirmed_current": None},
+    ],
+)
+def test_unproven_current_is_never_labelled_session_limit(
+    change: dict[str, object],
+) -> None:
+    ha = FakeHA()
+    ha.states["number.session"].attributes.update(change)
+    assert ocpp(ha).read().snapshot.current_limit_kind is None
+
+
+def test_missing_matter_value_has_no_kind() -> None:
+    ha = FakeHA()
+    ha.states["sensor.current"].state = "unknown"
+    assert matter(ha).read().snapshot.current_limit_kind is None

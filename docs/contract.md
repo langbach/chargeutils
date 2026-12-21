@@ -30,6 +30,14 @@ zero and out-of-range values so the caller can decide how to proceed. No new pro
 | power_step_w | Positive integer step from zero in watts, when known. |
 | observed_at | Time of the observation at source, with UTC offset. |
 
+A reported current limit can have different meanings. The optional
+`current_limit_kind` distinguishes a user setting (`user_maximum`) from a
+charger-accepted setting for the current transaction (`accepted_session_limit`).
+Neither indicates measured current or the effective limit after other profiles
+are applied. A missing kind leaves the meaning unspecified. Older clients can
+continue to display `current_limit_ma`. When binding the Matter adapter directly,
+map its current input to the EVSE user maximum, as the HA configuration flow does.
+
 Missing facts are `None`. Preserve zero and false. Only combine readings
 that refer to the same context and observation time. Omit a power reading
 when its source time is uncertain. Station power must cover the whole station.

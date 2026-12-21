@@ -17,6 +17,7 @@ from .model import (
     Capabilities,
     Command,
     Context,
+    CurrentLimitKind,
     Outcome,
     Reason,
     Result,
@@ -190,6 +191,7 @@ class Adapter:
         current: State | None,
         value: object,
         *,
+        limit_kind: CurrentLimitKind | None,
         adjustable: bool,
         can_start: bool,
         can_stop: bool,
@@ -240,6 +242,7 @@ class Adapter:
             charging,
             watts,
             ma if ma is not None and ma >= 0 else None,
+            limit_kind if ma is not None and ma >= 0 else None,
         )
         return Reading(snapshot, limits, reported)
 
@@ -373,6 +376,18 @@ class OcppAdapter(Adapter):
             charging,
             number,
             attrs.get("confirmed_current") if bound else None,
+            # OCPP 0.15 supplies transaction and generation on the session
+            # slider. Only the default-profile variant declares a purpose.
+            limit_kind=(
+                CurrentLimitKind.ACCEPTED_SESSION_LIMIT
+                if bound
+                and (
+                    "profile_purpose" not in attrs
+                    or attrs["profile_purpose"] == "TxProfile"
+                )
+                and not attrs.get("restored")
+                else None
+            ),
             adjustable=bound,
             can_start=state in ("preparing", "occupied") and session is None,
             can_stop=active or (state == "occupied" and session is not None),
@@ -423,6 +438,7 @@ class MatterAdapter(Adapter):
             charging,
             current,
             _value(current),
+            limit_kind=CurrentLimitKind.USER_MAXIMUM,
             adjustable=connected is True and _value(current) is not None,
             can_start=self._start_supported
             and connected is True
