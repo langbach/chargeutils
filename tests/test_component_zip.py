@@ -472,9 +472,18 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
             self.name = name
             self.config_entry = config_entry
             self.data: Any = None
+            self.listeners: list[Callable[[], None]] = []
+
+        def async_add_listener(
+            self, listener: Callable[[], None]
+        ) -> Callable[[], None]:
+            self.listeners.append(listener)
+            return lambda: self.listeners.remove(listener)
 
         def async_set_updated_data(self, data: Any) -> None:
             self.data = data
+            for listener in list(self.listeners):
+                listener()
 
     class CoordinatorEntity:
         def __init__(self, coordinator: DataUpdateCoordinator) -> None:
@@ -795,7 +804,7 @@ def test_zip_contents_and_danish_translations(
             "custom_components/chargeutils/manifest.json",
             "custom_components/chargeutils/number.py",
             "custom_components/chargeutils/sensor.py",
-            "custom_components/chargeutils/sources.py",
+            "custom_components/chargeutils/lib/sources.py",
             "custom_components/chargeutils/switch.py",
             "custom_components/chargeutils/translations/da.json",
             "custom_components/chargeutils/translations/en.json",
@@ -1245,6 +1254,9 @@ def test_matter_adapter_in_built_zip_and_registry_change_disarms(
 
         # Request STOP on Matter switch.
         await e["stop_charging"].async_press()
+        assert (
+            e["last_request"].extra_state_attributes["operation"] == "disable_charging"
+        )
         assert hass.services.calls[-1] == (
             "switch",
             "turn_off",
@@ -1253,6 +1265,8 @@ def test_matter_adapter_in_built_zip_and_registry_change_disarms(
         now2 = now + timedelta(seconds=5)
         entry.runtime_data._clock = lambda: now2 + timedelta(seconds=1)
         hass.states.set(ents["charging"].entity_id, "off", last_changed=now2)
+        assert e["last_request"].native_value == "pending"
+        hass.states.set(ents["supply"].entity_id, "off", last_changed=now2)
         assert e["last_request"].native_value == "confirmed"
 
         # Registry update disabling charge_control disarms manual_control safely.
@@ -1736,6 +1750,7 @@ def test_round2_future_before_dispatch(
         "no_tx",
         "tx_first",
         "status_first",
+        "suspended",
         "stale_tx",
         "partial",
         "missing_generation",
@@ -1756,6 +1771,7 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
         outlet.set_manual_armed(True)
         hass.states.set(outlet.ids["charge_control"], "off")
         record = await outlet.async_request_switch(component.Action.START)
+        assert record.operation == "start_transaction"
         assert record.state == "pending"
         if order == "missing_generation":
             attrs.pop("charger_generation")
@@ -1767,6 +1783,7 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
             "stale_tx": ["status", "tx"],
             "partial": ["partial", "tx", "status"],
             "status_first": ["status", "tx"],
+            "suspended": ["status", "tx"],
         }[order]
         for event in events:
             now += timedelta(seconds=2)
@@ -1781,12 +1798,16 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
                     else now - timedelta(minutes=10)
                 )
                 hass.states.set(
-                    POWER, "6900", attrs, last_changed=source, last_updated=source
+                    POWER,
+                    "0" if order == "suspended" else "6900",
+                    attrs,
+                    last_changed=source,
+                    last_updated=source,
                 )
             else:
                 hass.states.set(
                     status,
-                    "Charging",
+                    "SuspendedEV" if order == "suspended" else "Charging",
                     {"source_timestamp": now.isoformat()},
                     last_changed=now,
                 )
@@ -2384,5 +2405,90 @@ def test_closed_profile_stays_blocked_after_reload(
             assert not h.services.calls
             await h.config_entries.async_reload(o.entry.entry_id)
             o = o.entry.runtime_data
+
+    asyncio.run(run())
+
+
+def test_disabled_power_only_disconnect(built_component: tuple[Path, Any]) -> None:
+    async def run() -> None:
+        h, outlet, _ = await armed_outlet(built_component[1])
+        entry = outlet.entry
+        del entry.data["sources"]["session_current"]
+        entry.options["manual_enabled"] = False
+        await h.config_entries.async_reload(entry.entry_id)
+        passive = entry.runtime_data
+        assert not passive.manual_configured
+        h.states.set(passive.ids["status"], "Available")
+        h.states.set(passive.ids["status"], "Occupied")
+        entry.options["manual_enabled"] = True
+        await h.config_entries.async_reload(entry.entry_id)
+        active = entry.runtime_data
+        active.set_manual_armed(True)
+        await active.async_request_power(6900)
+        assert not h.services.calls
+        assert "42" in active._closed_sessions
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("timer", [True, False])
+def test_expiry_during_slow_handoff(
+    built_component: tuple[Path, Any], timer: bool
+) -> None:
+    async def run() -> None:
+        h, outlet, _ = await armed_outlet(built_component[1])
+        now = datetime.now(UTC)
+        outlet._clock = lambda: now
+        h.services.gate.clear()
+        task = asyncio.create_task(outlet.async_request_power(7000))
+        await asyncio.sleep(0)
+        now += timedelta(seconds=1)
+        attrs = dict(
+            h.states.require(POWER).attributes,
+            confirmed_power=6900,
+            source_timestamp=now.isoformat(),
+        )
+        h.states.set(POWER, "6900", attrs, last_changed=now)
+        now += timedelta(seconds=100)
+        if timer:
+            assert h.timer
+            h.timer[1](now)
+        h.states.set(outlet.ids["status"], "unavailable", last_changed=now)
+        h.services.gate.set()
+        result = await task
+        assert result.state == "confirmed"
+        assert result.offered_limit_w == 6900
+        assert not outlet.manual_armed
+        assert outlet._window is None
+
+    asyncio.run(run())
+
+
+def test_late_amp_profile(built_component: tuple[Path, Any]) -> None:
+    async def run() -> None:
+        h, outlet, _ = await armed_outlet(built_component[1], profile=None)
+        entry = outlet.entry
+        del entry.options["control_sources"]["session_power"]
+        await h.config_entries.async_reload(entry.entry_id)
+        outlet = entry.runtime_data
+        key = "current_limit_request"
+        assert key not in _all_entities(h, entry)
+        current = outlet.ids["session_current"]
+        attrs = dict(h.states.require(current).attributes, charging_rate_unit="A")
+        h.states.set(current, "12", attrs)
+        assert outlet.data.adjustable_current is not None
+        assert key in _all_entities(h, entry)
+        h.states.set(current, "12", dict(attrs, charging_rate_unit="W"))
+        assert not _all_entities(h, entry)[key].available
+        h.states.set(current, "12", attrs)
+        assert (
+            sum(
+                e.translation_key == key
+                for items in h.config_entries.entities_by_entry[entry.entry_id].values()
+                for e in items
+            )
+            == 1
+        )
+        assert not h.services.calls
 
     asyncio.run(run())

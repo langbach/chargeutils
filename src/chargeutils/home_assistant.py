@@ -17,8 +17,14 @@ from .model import (
     Capabilities,
     Command,
     Context,
+    CurrentLimitKind,
+    LimitLifetime,
+    LimitMeaning,
+    LimitUnit,
+    Operation,
     Outcome,
     Reason,
+    ReportedLimit,
     Result,
     Snapshot,
     Target,
@@ -357,9 +363,76 @@ def _utcnow() -> datetime:
 class HASnapshot(Snapshot):
     """Composite read. Only Reading can date the individual fields."""
 
+    @classmethod
+    def operation_for(cls, action: Action) -> Operation:
+        raise ValueError("This adapter has no switch operations")
+
 
 class OcppSnapshot(HASnapshot):
-    """START requires a bound transaction, unlike Matter."""
+    """OCPP controls the lifetime of a transaction."""
+
+    @classmethod
+    def operation_for(cls, action: Action) -> Operation:
+        if action is Action.START:
+            return Operation.START_TRANSACTION
+        if action is Action.STOP:
+            return Operation.STOP_TRANSACTION
+        raise ValueError("Expected start or stop")
+
+
+class MatterSnapshot(HASnapshot):
+    """Matter controls permission to charge, independently of demand."""
+
+    @classmethod
+    def operation_for(cls, action: Action) -> Operation:
+        if action is Action.START:
+            return Operation.ENABLE_CHARGING
+        if action is Action.STOP:
+            return Operation.DISABLE_CHARGING
+        raise ValueError("Expected start or stop")
+
+
+@dataclass(frozen=True)
+class LimitSensor:
+    """Explicit read-only binding to a maximum, never to measured consumption."""
+
+    entity_id: str
+    target: Target
+
+    def __post_init__(self) -> None:
+        _entity(self.entity_id, "sensor")
+
+
+def _limit_time(state: State, now: datetime) -> datetime | None:
+    raw = state.attributes.get("source_timestamp")
+    if not isinstance(raw, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return stamp if stamp.utcoffset() is not None and stamp <= now else None
+
+
+def _sensor_limit(
+    binding: LimitSensor, state: State | None, now: datetime
+) -> ReportedLimit | None:
+    if state is None or state.attributes.get("restored"):
+        return None
+    unit = state.attributes.get("unit_of_measurement")
+    if unit not in ("A", "mA", "kW", "W"):
+        return None
+    value = _scaled(_value(state), 1000 if unit in ("A", "kW") else 1)
+    if value is None or value < 0:
+        return None
+    return ReportedLimit(
+        target=binding.target,
+        value=value,
+        unit=LimitUnit.WATT if unit in ("W", "kW") else LimitUnit.MILLIAMPERE,
+        meaning=LimitMeaning.REPORTED_MAXIMUM,
+        source=binding.entity_id,
+        observed_at=_limit_time(state, now),
+    )
 
 
 class Adapter:
@@ -376,6 +449,7 @@ class Adapter:
         switch: str | None,
         allow_manual: bool,
         power: str | None,
+        limit_sensors: tuple[LimitSensor, ...] = (),
         manual_guard: str | None = None,
         power_limit: str | None = None,
         phases: int | None = None,
@@ -393,6 +467,17 @@ class Adapter:
             _entity(switch, "switch")
         if power is not None:
             _entity(power, "sensor")
+        bound = {current, power, switch, power_limit, manual_guard}
+        self._limit_sensors = tuple(limit_sensors)
+        for binding in self._limit_sensors:
+            if binding.target not in (target, Target(target.station, None)):
+                raise ValueError(
+                    "Limit source is outside the configured outlet or station"
+                )
+            if binding.entity_id in bound:
+                raise ValueError("Limit sources must be distinct")
+            bound.add(binding.entity_id)
+
         if manual_guard is not None:
             _entity(manual_guard, "input_boolean", "binary_sensor", "switch")
             if manual_guard == switch:
@@ -453,6 +538,47 @@ class Adapter:
             self._since = self._clock()
         return Context(self.target, self._epoch, session)
 
+    def _reported_limits(
+        self,
+        context: Context,
+        current: State | None,
+        ma: int | None,
+        limit_kind: CurrentLimitKind | None,
+        now: datetime,
+    ) -> tuple[ReportedLimit, ...]:
+        observations = []
+        if (
+            ma is not None
+            and limit_kind is not None
+            and current is not None
+            and self._current
+        ):
+            accepted = limit_kind is CurrentLimitKind.ACCEPTED_SESSION_LIMIT
+            observed_at = _limit_time(current, now)
+            if accepted and observed_at is not None and observed_at < self._since:
+                observed_at = None
+            observations.append(
+                ReportedLimit(
+                    target=context.target,
+                    value=ma,
+                    unit=LimitUnit.MILLIAMPERE,
+                    meaning=LimitMeaning.ACCEPTED_SETTING
+                    if accepted
+                    else LimitMeaning.USER_MAXIMUM,
+                    source=self._current,
+                    lifetime=LimitLifetime.SESSION
+                    if accepted
+                    else LimitLifetime.UNTIL_CHANGED,
+                    session=context if accepted else None,
+                    observed_at=observed_at,
+                )
+            )
+        for binding in self._limit_sensors:
+            observation = _sensor_limit(binding, self._get(binding.entity_id), now)
+            if observation is not None:
+                observations.append(observation)
+        return tuple(observations)
+
     def _source_stamp(
         self, channel: str, state: State | None, now: datetime
     ) -> datetime | None:
@@ -480,6 +606,7 @@ class Adapter:
         current: State | None,
         value: object,
         *,
+        limit_kind: CurrentLimitKind | None,
         adjustable: bool,
         can_start: bool,
         can_stop: bool,
@@ -512,6 +639,11 @@ class Adapter:
             unit = current.attributes.get("unit_of_measurement")
             if unit in ("A", "mA"):
                 ma = _scaled(value, 1000 if unit == "A" else 1)
+        if ma is None or ma < 0:
+            ma = None
+            limit_kind = None
+        observations = self._reported_limits(context, current, ma, limit_kind, now)
+
         confirmed_w = None
         if (
             power_limit is not None
@@ -582,6 +714,27 @@ class Adapter:
         limit_updated_at = _state_updated_at(limit_entity)
         status_source_at = self._source_stamp("status", status_state, now)
         status_updated_at = _state_updated_at(status_state)
+        if confirmed_w is not None and self._power_limit:
+            session_limit = context.session_id is not None
+            observed = power_stamp
+            if session_limit and observed is not None and observed < self._since:
+                observed = None
+            observations += (
+                ReportedLimit(
+                    target=context.target,
+                    value=confirmed_w,
+                    unit=LimitUnit.WATT,
+                    meaning=LimitMeaning.ACCEPTED_SETTING
+                    if session_limit
+                    else LimitMeaning.USER_MAXIMUM,
+                    source=self._power_limit,
+                    lifetime=LimitLifetime.SESSION
+                    if session_limit
+                    else LimitLifetime.UNTIL_CHANGED,
+                    session=context if session_limit else None,
+                    observed_at=observed,
+                ),
+            )
         snapshot = self.snapshot_type(
             context,
             Capabilities(frozenset(actions)),
@@ -590,7 +743,9 @@ class Adapter:
             enabled,
             charging,
             watts,
-            ma if ma is not None and ma >= 0 else None,
+            current_limit_ma=ma,
+            current_limit_kind=limit_kind,
+            limits=observations,
         )
         return Reading(
             snapshot,
@@ -696,6 +851,16 @@ class Adapter:
             return Handoff.NOT_SENT
         return await self.request_power(context, watts)
 
+    async def request_operation(
+        self, context: Context, operation: Operation
+    ) -> Handoff:
+        """Reject a different backend's intent before entering guarded dispatch."""
+        if isinstance(operation, Operation):
+            for action in (Action.START, Action.STOP):
+                if self.snapshot_type.operation_for(action) is operation:
+                    return await self.request_switch(context, action)
+        return Handoff.NOT_SENT
+
     async def request_switch(self, context: Context, action: Action) -> Handoff:
         if action is not Action.START and action is not Action.STOP:
             raise ValueError("Expected start or stop")
@@ -781,9 +946,8 @@ class Adapter:
                 }
             else:
                 if (
-                    not isinstance(action, Action)
-                    or action not in reading.snapshot.capabilities.actions
-                ):
+                    action is not Action.START and action is not Action.STOP
+                ) or action not in reading.snapshot.capabilities.actions:
                     return Handoff.NOT_SENT
                 domain, service = (
                     "switch",
@@ -858,6 +1022,7 @@ class OcppAdapter(Adapter):
         session_power: str | None = None,
         charge_control: str | None = None,
         power: str | None = None,
+        limit_sensors: tuple[LimitSensor, ...] = (),
         allow_manual: bool = False,
         manual_guard: str | None = None,
         phases: int | None = None,
@@ -879,6 +1044,7 @@ class OcppAdapter(Adapter):
             power_limit=session_power,
             switch=charge_control,
             power=power,
+            limit_sensors=limit_sensors,
             allow_manual=allow_manual,
             manual_guard=manual_guard,
             phases=phases,
@@ -886,6 +1052,8 @@ class OcppAdapter(Adapter):
             power_limit_required=power_limit_required,
             clock=clock,
         )
+        if any(binding.entity_id == status for binding in self._limit_sensors):
+            raise ValueError("Connector status cannot be a limit source")
         self._status = status
         self._observed_sessions: set[str] = set()
         self._closed = set(closed_sessions)
@@ -1002,6 +1170,7 @@ class OcppAdapter(Adapter):
             else None
         )
         charging = state == "charging" if active or state == "available" else None
+
         # Preparing can advance before or after the transaction arrives.
         # Preserve the epoch only on this forward status transition.
         connection: object = "preparing" if state == "preparing" else connected
@@ -1017,7 +1186,6 @@ class OcppAdapter(Adapter):
                 pwr_gen,
                 connected,
             )
-        context = self._context(session, generation, connection)
         stamps = [
             self._source_stamp(channel, item, self._clock())
             if "source_timestamp" in item.attributes
@@ -1057,15 +1225,33 @@ class OcppAdapter(Adapter):
             and (active or state == "occupied")
             and session is not None
             and valid_gen is not None
+            and status is not None
+            and not status.attributes.get("restored")
         )
         # Shared context detects conflicts. Each target must prove membership itself.
-        current_bound = bound and cur_session == session and type(cur_gen) is int
+        current_bound = (
+            bound
+            and cur_session == session
+            and type(cur_gen) is int
+            and not cur_attrs.get("restored")
+            and not _invalid_purpose(number)
+        )
         power_bound = (
             bound
             and pwr_session == session
+            and not pwr_attrs.get("restored")
             and type(pwr_gen) is int
             and not _invalid_purpose(power_num, required=True)
         )
+        # A loss of trust invalidates pending requests even if the same
+        # transaction and generation reappear on the next observation.
+        if session is not None and (
+            meta_conflict
+            or (connected and not bound)
+            or (cur_meta and not current_bound and connected)
+        ):
+            connection = ("untrusted", connection)
+        context = self._context(session, generation, connection)
         return self._reading(
             context,
             connected,
@@ -1073,6 +1259,9 @@ class OcppAdapter(Adapter):
             charging,
             number,
             cur_attrs.get("confirmed_current") if current_bound else None,
+            limit_kind=CurrentLimitKind.ACCEPTED_SESSION_LIMIT
+            if current_bound
+            else None,
             adjustable=current_bound,
             can_start=(
                 not meta_conflict
@@ -1093,6 +1282,8 @@ class OcppAdapter(Adapter):
 class MatterAdapter(Adapter):
     """Matter EVSE. Bind the plug, supply and charge status independently."""
 
+    snapshot_type = MatterSnapshot
+
     def __init__(
         self,
         hass: HomeAssistant,
@@ -1105,6 +1296,7 @@ class MatterAdapter(Adapter):
         power_limit: str | None = None,
         charge_control: str | None = None,
         power: str | None = None,
+        limit_sensors: tuple[LimitSensor, ...] = (),
         allow_manual: bool = False,
         start_supported: bool = False,
         manual_guard: str | None = None,
@@ -1124,6 +1316,7 @@ class MatterAdapter(Adapter):
             power_limit=power_limit,
             switch=charge_control,
             power=power,
+            limit_sensors=limit_sensors,
             allow_manual=allow_manual,
             manual_guard=manual_guard,
             phases=phases,
@@ -1137,12 +1330,18 @@ class MatterAdapter(Adapter):
     def read(self) -> Reading:
         plug = self._get(self._plug)
         connected = _flag(plug)
-        enabled = _flag(self._get(self._supply))
+        supply = self._get(self._supply)
+        enabled = _flag(supply)
         charging_state = self._get(self._charging)
         charging = _flag(charging_state)
-        current = self._get(self._current)
+        current = self._hass.states.get(self._current) if self._current else None
         power_num = self._get(self._power_limit)
-        context = self._context(None, connected, plug.last_changed if plug else None)
+        restored = current is not None and bool(current.attributes.get("restored"))
+        if restored:
+            current = None
+        context = self._context(
+            None, connected, plug.last_changed if plug else None, restored
+        )
         return self._reading(
             context,
             connected,
@@ -1150,6 +1349,7 @@ class MatterAdapter(Adapter):
             charging,
             current,
             _value(current),
+            limit_kind=CurrentLimitKind.USER_MAXIMUM,
             adjustable=connected is True and _value(current) is not None,
             can_start=self._start_supported
             and connected is True
@@ -1159,6 +1359,6 @@ class MatterAdapter(Adapter):
             power_limit=power_num,
             power_limit_value=_value(power_num),
             power_adjustable=connected is True and _value(power_num) is not None,
-            status_state=charging_state,
+            status_state=supply,
             state_limits=True,
         )

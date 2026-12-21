@@ -20,3 +20,26 @@ jobs:
       - run: mypy src tests examples
       - run: ruff check .
       - run: ruff format --check .
+
+  ha-component:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: python -m pip install . pytest-homeassistant-custom-component==0.13.375 habluetooth==7.1.2
+      - run: python -m pytest --asyncio-mode=auto integration_tests/component.py integration_tests/examples.py
+
+  ha-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: python -m pip install . pytest homeassistant==2026.12.2
+      - run: python -m pytest integration_tests/ha_core.py
+      - run: python -m integration_tests.restart

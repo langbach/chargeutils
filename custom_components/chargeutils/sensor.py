@@ -11,9 +11,9 @@ async def async_setup_entry(hass, entry, async_add_entities):
     entities = []
     if "power" in outlet.sources:
         entities.append(ReportedPower(outlet, "power", "power"))
-    for role in ("session_current", "current_limit"):
+    for role, key in outlet.spec.currents.items():
         if role in outlet.sources:
-            entities.append(CurrentLimit(outlet, "current_limit", role))
+            entities.append(CurrentLimit(outlet, key, role))
     for role in ("session_power", "power_limit"):
         if role in outlet.all_sources:
             entities.append(PowerLimit(outlet, "power_limit", role))

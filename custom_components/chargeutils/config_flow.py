@@ -8,22 +8,9 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.selector import EntitySelector, EntitySelectorConfig
 
 from . import DOMAIN, valid_guard_entity
-from .sources import matches
+from .lib.sources import CONTROL_DOMAINS as CONTROL_FIELDS
+from .lib.sources import SOURCES, matches
 
-PRIMARY = {"ocpp": ("status", "sensor"), "matter": ("plug", "binary_sensor")}
-FIELDS = {
-    "ocpp": {"session_current": ["number"], "power": ["sensor"]},
-    "matter": {
-        "supply": ["binary_sensor"],
-        "charging": ["binary_sensor"],
-        "current_limit": ["number", "sensor"],
-        "power": ["sensor"],
-    },
-}
-CONTROL_FIELDS = {
-    "ocpp": {"charge_control": ["switch"], "session_power": ["number"]},
-    "matter": {"charge_control": ["switch"], "power_limit": ["number"]},
-}
 GUARD_DOMAINS = ["input_boolean", "binary_sensor", "switch"]
 PROFILE_OPTIONS = ["unknown", "W", "A"]
 PHASE_OPTIONS = ["unknown", "1", "3"]
@@ -52,7 +39,7 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return ChargeutilsOptionsFlow()
 
     async def async_step_user(self, user_input=None):
-        return self.async_show_menu(step_id="user", menu_options=list(PRIMARY))
+        return self.async_show_menu(step_id="user", menu_options=list(SOURCES))
 
     async def async_step_ocpp(self, user_input=None):
         return await self._outlet("ocpp", user_input)
@@ -61,7 +48,9 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return await self._outlet("matter", user_input)
 
     async def _outlet(self, backend, user_input):
-        role, domain = PRIMARY[backend]
+        spec = SOURCES[backend]
+        role = spec.primary
+        domain = spec.domains[role][0]
         sources = {
             entry.entity_id: entry
             for entry in er.async_get(self.hass).entities.values()
@@ -109,26 +98,29 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
             and not item.disabled
             and item.id != self.primary.id
         }
-        selected = [(user_input or {}).get(key) for key in FIELDS[self.backend]]
+        spec = SOURCES[self.backend]
+        role = spec.primary
+        selected = [(user_input or {}).get(key) for key in spec.domains]
         if _selection_changed(self, candidates.values(), selected):
             return self.async_abort(reason="device_changed")
-        role = PRIMARY[self.backend][0]
         sources = {role: self.primary.id}
         schema = {}
         errors = {}
-        for key, domains in FIELDS[self.backend].items():
+        for key, domains in spec.domains.items():
+            if key == role:
+                continue
             allowed = sorted(
                 k
                 for k, v in candidates.items()
                 if v.domain in domains and matches(v, key, self.primary)
             )
-            mandatory = key in ("supply", "charging")
+            mandatory = key in spec.required
             if mandatory and not allowed:
                 return self.async_abort(reason="missing_matter")
             if allowed:
                 field = vol.Required if mandatory else vol.Optional
                 schema[field(key)] = EntitySelector(
-                    EntitySelectorConfig(include_entities=allowed, domain=domains)
+                    EntitySelectorConfig(include_entities=allowed, domain=list(domains))
                 )
             if user_input is not None:
                 entity = user_input.get(key)
@@ -166,7 +158,7 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
         backend = entry.data["backend"]
         device_id = entry.data["device"]
         sources = entry.data["sources"]
-        primary_role = PRIMARY[backend][0]
+        primary_role = SOURCES[backend].primary
         registry = er.async_get(self.hass)
         primary = registry.async_get(sources[primary_role])
         if primary is None:
@@ -295,7 +287,7 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                     else vol.Optional(key)
                 )
                 schema[field_key] = EntitySelector(
-                    EntitySelectorConfig(include_entities=allowed, domain=domains)
+                    EntitySelectorConfig(include_entities=allowed, domain=list(domains))
                 )
         schema[
             vol.Optional(

@@ -26,6 +26,7 @@ from .lib.home_assistant import (
     ProfileType,
 )
 from .lib.model import Action, Target
+from .lib.sources import SOURCES, matches
 from .lib.verify import (
     ObservationWindow,
     PowerEvidence,
@@ -34,7 +35,6 @@ from .lib.verify import (
     Verdict,
     sample_from_reading,
 )
-from .sources import matches
 
 DOMAIN = "chargeutils"
 PLATFORMS = [
@@ -64,6 +64,7 @@ class RequestRecord:
     ha_reply: Handoff
     protocol_acceptance: ProtocolStatus
     verdict: Verdict | None
+    operation: str | None = None
     reason: str | None = None
     requested_watts: int | None = None
     sent_watts: int | None = None
@@ -85,6 +86,7 @@ class RequestRecord:
     def as_attributes(self) -> dict[str, object]:
         return {
             "request_kind": self.kind,
+            "operation": self.operation,
             "ha_reply": self.ha_reply.value,
             "protocol_acceptance": self.protocol_acceptance.value,
             "verdict": self.verdict.value if self.verdict is not None else None,
@@ -130,6 +132,7 @@ class Outlet(DataUpdateCoordinator):
             hass, logging.getLogger(__name__), name=entry.title, config_entry=entry
         )
         self.entry = entry
+        self.spec = SOURCES[entry.data["backend"]]
         self.sources = dict(entry.data["sources"])
         opts = entry.options or {}
         guard = opts.get("manual_guard")
@@ -171,10 +174,11 @@ class Outlet(DataUpdateCoordinator):
         self._cancel_expiry = None
         self._window: ObservationWindow | None = None
         self._tagged_address = None
+        self._expired = False
         self._seen_sessions: set[str] = set()
         self._closed_sessions: set[str] = set()
         self._history = (
-            _history_store(hass, entry) if "status" in self.sources else None
+            _history_store(hass, entry) if entry.data["backend"] == "ocpp" else None
         )
         self._history_dirty = False
         self._history_full = False
@@ -303,7 +307,7 @@ class Outlet(DataUpdateCoordinator):
     @callback
     def bind(self, event=None):
         registry = er.async_get(self.hass)
-        primary = "status" if "status" in self.sources else "plug"
+        primary = self.spec.primary
         ids = self._resolve_sources(registry, primary)
         effective_guard = self._resolve_guard(registry)
         if (
@@ -326,7 +330,7 @@ class Outlet(DataUpdateCoordinator):
         allow = (
             self.manual_armed and self.manual_configured and effective_guard is not None
         )
-        if primary in ids:
+        if primary in ids and self.spec.required <= ids.keys():
             if primary == "status":
                 self.adapter = OcppAdapter(
                     self.hass,
@@ -339,7 +343,11 @@ class Outlet(DataUpdateCoordinator):
                     on_session_closed=self._mark_closed,
                     power_limit_required="session_power" in self.all_sources,
                     clock=lambda: self._clock(),
-                    **{k: v for k, v in ids.items() if k in self.all_sources},
+                    **{
+                        k: v
+                        for k, v in ids.items()
+                        if k in self.all_sources or k == "session_power"
+                    },
                 )
             elif {"supply", "charging"} <= ids.keys():
                 self.adapter = MatterAdapter(
@@ -378,7 +386,7 @@ class Outlet(DataUpdateCoordinator):
             self.adapter.set_manual(False)
         self.manual_armed = bool(armed) and guard is not None
         self._armed_since = guard.last_changed if self.manual_armed else None
-        if self.adapter is not None:
+        if isinstance(self.adapter, (OcppAdapter, MatterAdapter)):
             self.adapter.set_manual(self.manual_armed)
         self.async_set_updated_data(self.data)
 
@@ -387,9 +395,9 @@ class Outlet(DataUpdateCoordinator):
         self._invalidate_window()
         self.manual_armed = False
         self._armed_since = None
-        if self.adapter is not None:
+        if isinstance(self.adapter, (OcppAdapter, MatterAdapter)):
             self.adapter.set_manual(False)
-            self.adapter = None
+        self.adapter = None
         if self.unsubscribe:
             self.unsubscribe()
             self.unsubscribe = None
@@ -414,10 +422,13 @@ class Outlet(DataUpdateCoordinator):
         self._active_handoff = None
         self._window = None
         self._tagged_address = None
+        self._expired = False
 
     def _evaluate(self, now):
         if self._window is None or self.last_record is None:
             return
+        if now >= self._window.request.deadline:
+            self._expired = True
         assessment = self._window.assess(
             now=now, ha_reply=self._active_handoff or Handoff.UNKNOWN
         )
@@ -435,8 +446,7 @@ class Outlet(DataUpdateCoordinator):
         # A late HA reply can still classify the frozen window. observe()
         # accepts no further evidence past the deadline or a context change.
         if self._active_handoff is not None and (
-            now >= self._window.request.deadline
-            or assessment.verdict is Verdict.CONTEXT_CHANGED
+            self._expired or assessment.verdict is Verdict.CONTEXT_CHANGED
         ):
             self._stop_observing()
 
@@ -531,15 +541,19 @@ class Outlet(DataUpdateCoordinator):
 
     @callback
     def refresh_states(self, event=None):
+        # A delayed timer must not extend the evidence collection period.
+        if self._window and self._clock() > self._window.request.deadline:
+            self._evaluate(self._clock())
         if self._lost_context(event):
-            self._invalidate_window()
+            if not self._expired:
+                self._invalidate_window()
             self.set_manual_armed(False)
         if self.manual_armed and not self._same_handover():
             self.set_manual_armed(False)
         reading = self.adapter.read() if self.adapter else None
         if reading is not None:
             self._remember_sources()
-            if self._window is not None:
+            if self._window is not None and not self._expired:
                 self._window.observe(
                     sample_from_reading(
                         reading, for_action=self._window.request.action is not None
@@ -625,7 +639,7 @@ class Outlet(DataUpdateCoordinator):
             nonlocal window, dispatched
             # A registry mutation can precede its callback while the service waits.
             registry = er.async_get(self.hass)
-            primary = "status" if "status" in self.sources else "plug"
+            primary = self.spec.primary
             if (
                 adapter is not self.adapter
                 or (valid_target is not None and not valid_target())
@@ -655,6 +669,9 @@ class Outlet(DataUpdateCoordinator):
                 self._tagged_address = adapter._start_address()
             dispatched = self._last_dispatch = self.last_record = RequestRecord(
                 kind=kind,
+                operation=adapter.snapshot_type.operation_for(action).value
+                if action is not None
+                else None,
                 ha_reply=Handoff.UNKNOWN,
                 protocol_acceptance=ProtocolStatus.NOT_OBSERVED,
                 verdict=Verdict.UNKNOWN,
@@ -763,7 +780,7 @@ class OutletEntity(CoordinatorEntity):
             return False
         for role in {
             self.role,
-            "status" if "status" in self.coordinator.sources else "plug",
+            self.coordinator.spec.primary,
         }:
             entity = self.coordinator.ids.get(role)
             state = self.hass.states.get(entity) if entity else None
