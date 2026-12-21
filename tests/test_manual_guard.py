@@ -206,36 +206,56 @@ def test_guard_recovery_requires_new_manual_permission(observed: bool) -> None:
     assert len(ha.services.calls) == 2
 
 
-def test_tagged_dispatch_guard() -> None:
-    """A tagged start must not become a switch call or target an active session."""
+def waiting_car() -> tuple[FakeHA, OcppAdapter]:
     ha = FakeHA()
     ha.states["input_boolean.manual"] = FakeState("on")
     ha.states["sensor.status"] = FakeState("Preparing")
     ha.states["number.session"] = FakeState("unavailable")
-    ha.states["switch.control"] = FakeState("off", {"charger_generation": 3})
-    adapter = guarded_ocpp(ha)
+    ha.states["switch.control"] = FakeState(
+        "off",
+        {
+            "charger_generation": 3,
+            "transaction_id": None,
+            "devid": "garage",
+            "conn_id": 2,
+        },
+    )
+    return ha, guarded_ocpp(ha)
 
-    def send(action: Action = Action.START, missing: bool = False) -> Handoff:
+
+def test_tagged_dispatch_guard() -> None:
+    """Only the live switch can supply an address. Never fall back to turn_on."""
+    ha, adapter = waiting_car()
+
+    def send(action: Action = Action.START) -> Handoff:
         return asyncio.run(
             adapter.dispatch(
                 adapter.read().snapshot.context,
                 action=action,
-                tagged_start=lambda: None if missing else ("garage", 2, "000AB"),
+                id_tag="000AB",
             )
         )
 
     assert adapter.read().charger_generation == 3
     assert send(Action.STOP) is Handoff.NOT_SENT
-    assert send(missing=True) is Handoff.NOT_SENT
     assert send() is Handoff.HA_COMPLETED
-    for attrs in (
+    switch = ha.states["switch.control"]
+    for change in (
         {"charger_generation": True},
-        {"transaction_id": "51", "charger_generation": 3},
-        {},
+        {"charger_generation": -1},
+        {"transaction_id": "51"},
+        {"conn_id": False},
+        {"conn_id": 0},
+        {"devid": " "},
+        {"devid": ""},
+        {"devid": 1},
     ):
-        ha.states["switch.control"] = FakeState("off", attrs)
+        ha.states["switch.control"] = FakeState("off", {**switch.attributes, **change})
         assert send() is Handoff.NOT_SENT
-    ha.states["switch.control"] = FakeState("off", {"charger_generation": 3})
+    for state in ("on", "unavailable"):
+        ha.states["switch.control"] = FakeState(state, switch.attributes)
+        assert send() is Handoff.NOT_SENT
+    ha.states["switch.control"] = switch
     ha.states["number.session"] = FakeState("16", {"charger_generation": 4})
     assert send() is Handoff.NOT_SENT
     ha.states["number.session"] = FakeState("16", {"charger_generation": 3})
@@ -251,3 +271,32 @@ def test_tagged_dispatch_guard() -> None:
         ]
         * 2
     )
+
+
+def test_tagged_target_changed_before_send() -> None:
+    ha, adapter = waiting_car()
+
+    def change(*args: object) -> None:
+        ha.states["switch.control"].attributes.pop("transaction_id")
+
+    ctx = adapter.read().snapshot.context
+    result = asyncio.run(
+        adapter.dispatch(ctx, action=Action.START, id_tag="001", on_send=change)
+    )
+    assert result is Handoff.NOT_SENT
+    assert not ha.services.calls
+
+
+def test_switch_generation_through_start() -> None:
+    ha, adapter = waiting_car()
+    before = adapter.read()
+    ha.states["sensor.status"] = FakeState("Charging")
+    assert adapter.read().connection_epoch == before.connection_epoch
+    ha.states["switch.control"].attributes["transaction_id"] = "93"
+    assert adapter.read().snapshot.context.session_id == "93"
+    ha.states["number.session"] = FakeState(
+        "16", {"charger_generation": 3, "transaction_id": "93"}
+    )
+    assert adapter.read().connection_epoch == before.connection_epoch
+    ha.states["number.session"].attributes["transaction_id"] = "94"
+    assert adapter.read().transaction_conflict

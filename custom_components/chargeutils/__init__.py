@@ -584,7 +584,8 @@ class Outlet(DataUpdateCoordinator):
         self,
         kind: str,
         *,
-        tagged_start=None,
+        id_tag=None,
+        valid_target=None,
         action: Action | None = None,
         ceiling_w: int | None = None,
         milliamps: int | None = None,
@@ -606,6 +607,7 @@ class Outlet(DataUpdateCoordinator):
             primary = "status" if "status" in self.sources else "plug"
             if (
                 adapter is not self.adapter
+                or (valid_target is not None and not valid_target())
                 or (action is not Action.STOP and self._history_full)
                 or not self._same_handover()
                 or self._resolve_guard(registry) != self._effective_guard
@@ -666,7 +668,7 @@ class Outlet(DataUpdateCoordinator):
                     action=action,
                     ma=milliamps,
                     ceiling_w=ceiling_w,
-                    tagged_start=tagged_start,
+                    id_tag=id_tag,
                     on_send=on_send,
                 )
             except asyncio.CancelledError:
@@ -691,7 +693,8 @@ class Outlet(DataUpdateCoordinator):
             )
             # A refusal cannot interrupt a service call still in progress.
             if adapter is self.adapter and (
-                self._window is window or self._active_handoff is not None
+                self._window is window
+                or (id_tag is None and self._active_handoff is not None)
             ):
                 self._stop_observing()
                 self._last_dispatch = None

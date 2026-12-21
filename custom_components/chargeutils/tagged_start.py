@@ -4,6 +4,7 @@ import probatio as vol
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.service import async_register_admin_service
 
@@ -11,39 +12,33 @@ from . import DOMAIN, Handoff
 from .lib.model import Action
 
 
-def _target(hass, outlet, button, tag):
-    """Resolve the bound switch again under the dispatch lock, never by its name."""
+def _target(hass, outlet, button):
+    """Match both registry identities to disambiguate dotted charger names."""
     registry = er.async_get(hass)
-    if registry.async_get(button.entity_id) != button:
+    if (
+        registry.async_get(button.entity_id) != button
+        or not hass.states.get(button.entity_id)
+        or hass.states.is_state(button.entity_id, "unavailable")
+    ):
         return None
     switch_id = outlet.ids.get("charge_control")
-    if not switch_id:
+    if not switch_id or not outlet.adapter:
         return None
     control = registry.async_get(switch_id)
-    state = hass.states.get(switch_id)
-    if not control or not state or state.state != "off":
+    address = outlet.adapter._start_address()
+    if not control or not address:
         return None
-    attrs = state.attributes
-    cpid, port = attrs.get("devid"), attrs.get("conn_id")
-    if (
-        attrs.get("restored")
-        or attrs.get("transaction_id") is not None
-        or "transaction_id" not in attrs
-        or not isinstance(cpid, str)
-        or not cpid
-        or cpid.strip() != cpid
-        or type(port) is not int
-        or port < 1
-        or type(attrs.get("charger_generation")) is not int
-        or attrs["charger_generation"] < 0
-    ):
+    cpid, port, _ = address
+    device = dr.async_get(hass).async_get(control.device_id)
+    if not device:
         return None
-    expected = f"switch.ocpp.{cpid}.conn{port}.charge_control"
-    if control.unique_id != expected and not (
-        port == 1 and control.unique_id == f"switch.ocpp.{cpid}.charge_control"
-    ):
+    if control.unique_id == f"switch.ocpp.{cpid}.conn{port}.charge_control":
+        expected = f"{cpid}-conn{port}"
+    elif port == 1 and control.unique_id == f"switch.ocpp.{cpid}.charge_control":
+        expected = cpid
+    else:
         return None
-    return cpid, port, tag
+    return address if ("ocpp", expected) in device.identifiers else None
 
 
 def register(hass):
@@ -70,10 +65,14 @@ def register(hass):
         ):
             raise HomeAssistantError("Select a loaded OCPP outlet")
         outlet = entry.runtime_data
+        target = _target(hass, outlet, button)
+        if target is None:
+            raise HomeAssistantError("No matching idle OCPP connector")
         record = await outlet._request(
             "start",
             action=Action.START,
-            tagged_start=lambda: _target(hass, outlet, button, tag),
+            id_tag=tag,
+            valid_target=lambda: _target(hass, outlet, button) == target,
         )
         if record.ha_reply is not Handoff.HA_COMPLETED:
             raise HomeAssistantError(

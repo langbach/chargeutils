@@ -37,7 +37,9 @@ def add_sources(hass, backend, device, items):
     cfg = MockConfigEntry(domain=backend)
     cfg.add_to_hass(hass)
     dev = dr.async_get(hass).async_get_or_create(
-        config_entry_id=cfg.entry_id, identifiers={(backend, device)}, name=device
+        config_entry_id=cfg.entry_id,
+        identifiers={(backend, device + "-conn1" if backend == "ocpp" else device)},
+        name=device,
     )
     for name, value, attrs in items:
         domain, key = name.split(".")
@@ -396,6 +398,7 @@ async def test_tagged_start(hass):
         {"transaction_id": "42"},
         {"charger_generation": False},
         {"devid": "neighbour"},
+        {"devid": "garage.conn1"},
         {"conn_id": 2},
         {"restored": True},
         {},
@@ -422,3 +425,58 @@ async def test_tagged_start_requires_live_matching_target(hass, change):
     with pytest.raises(HomeAssistantError):
         await start("001ABC")
     assert not calls
+
+
+@pytest.mark.asyncio
+async def test_tagged_start_while_button_changes(hass):
+    """A queued request must stop when its button becomes unavailable."""
+    import asyncio
+
+    from homeassistant.exceptions import HomeAssistantError
+
+    outlet, start = await tagged_outlet(hass)
+    outlet.set_manual_armed(True)
+    calls = []
+
+    async def record(call):
+        calls.append(call)
+
+    hass.services.async_register("ocpp", "start_transaction", record)
+    button = next(
+        i.entity_id
+        for i in er.async_entries_for_config_entry(
+            er.async_get(hass), outlet.entry.entry_id
+        )
+        if i.translation_key == "start_charging"
+    )
+    async with outlet.adapter._lock:
+        task = asyncio.create_task(start("001ABC"))
+        await asyncio.sleep(0)
+        hass.states.async_set(button, "unavailable")
+    with pytest.raises(HomeAssistantError):
+        await task
+    assert not calls
+
+
+@pytest.mark.asyncio
+async def test_missing_transaction_key_preserves_observation(hass):
+    from homeassistant.exceptions import HomeAssistantError
+
+    outlet, start = await tagged_outlet(hass)
+    outlet.set_manual_armed(True)
+    calls = []
+
+    async def record(call):
+        calls.append(call)
+
+    hass.services.async_register("ocpp", "start_transaction", record)
+    await start("001ABC")
+    first = outlet._window
+    assert first is not None
+    attrs = dict(hass.states.get("switch.control").attributes)
+    del attrs["transaction_id"]
+    hass.states.async_set("switch.control", "off", attrs)
+    with pytest.raises(HomeAssistantError):
+        await start("002ABC")
+    assert outlet._window is first
+    assert len(calls) == 1
