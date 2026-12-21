@@ -7,25 +7,14 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.selector import EntitySelector, EntitySelectorConfig
 
 from . import DOMAIN
-from .sources import matches
-
-PRIMARY = {"ocpp": ("status", "sensor"), "matter": ("plug", "binary_sensor")}
-FIELDS = {
-    "ocpp": {"session_current": ["number"], "power": ["sensor"]},
-    "matter": {
-        "supply": ["binary_sensor"],
-        "charging": ["binary_sensor"],
-        "current_limit": ["number", "sensor"],
-        "power": ["sensor"],
-    },
-}
+from .lib.sources import SOURCES, matches
 
 
 class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Select the backend, then the outlet and its measurements."""
 
     async def async_step_user(self, user_input=None):
-        return self.async_show_menu(step_id="user", menu_options=list(PRIMARY))
+        return self.async_show_menu(step_id="user", menu_options=list(SOURCES))
 
     async def async_step_ocpp(self, user_input=None):
         return await self._outlet("ocpp", user_input)
@@ -34,7 +23,9 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return await self._outlet("matter", user_input)
 
     async def _outlet(self, backend, user_input):
-        role, domain = PRIMARY[backend]
+        spec = SOURCES[backend]
+        role = spec.primary
+        domain = spec.domains[role][0]
         sources = {
             entry.entity_id: entry
             for entry in er.async_get(self.hass).entities.values()
@@ -80,23 +71,26 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
             and not item.disabled
             and item.id != self.primary.id
         }
-        role = PRIMARY[self.backend][0]
+        spec = SOURCES[self.backend]
+        role = spec.primary
         sources = {role: self.primary.id}
         schema = {}
         errors = {}
-        for key, domains in FIELDS[self.backend].items():
+        for key, domains in spec.domains.items():
+            if key == role:
+                continue
             allowed = sorted(
                 k
                 for k, v in candidates.items()
                 if v.domain in domains and matches(v, key, self.primary)
             )
-            mandatory = key in ("supply", "charging")
+            mandatory = key in spec.required
             if mandatory and not allowed:
                 return self.async_abort(reason="missing_matter")
             if allowed:
                 field = vol.Required if mandatory else vol.Optional
                 schema[field(key)] = EntitySelector(
-                    EntitySelectorConfig(include_entities=allowed, domain=domains)
+                    EntitySelectorConfig(include_entities=allowed, domain=list(domains))
                 )
             if user_input is not None:
                 entity = user_input.get(key)

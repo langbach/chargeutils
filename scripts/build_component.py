@@ -1,4 +1,4 @@
-"""Bundle the two library modules used by HA without installing a package in HA."""
+"""Bundle the library modules used by HA without installing a package in HA."""
 
 from argparse import ArgumentParser
 from io import BytesIO
@@ -21,7 +21,7 @@ def _bundle(destination: Path | BytesIO) -> None:
                 and "lib" not in path.relative_to(ROOT / COMPONENT).parts
             ):
                 archive.write(path, path.relative_to(ROOT))
-        for name in ("__init__.py", "home_assistant.py", "model.py"):
+        for name in ("__init__.py", "home_assistant.py", "model.py", "sources.py"):
             archive.write(ROOT / "src/chargeutils" / name, COMPONENT / "lib" / name)
         archive.write(ROOT / "LICENSE", COMPONENT / "LICENSE")
 
