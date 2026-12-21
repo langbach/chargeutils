@@ -177,3 +177,47 @@ For direct Python use, pass the pre-dispatch reading as
 A new OCPP transaction alone cannot prove continuity. After observing a
 disconnect, the adapter rejects the previous session's profile even if the
 number entity still reports it when the next vehicle connects.
+
+## One RFID tag per start
+
+This experiment builds on manual control in Chargeutils PR #2. It requires the
+OCPP change for [#2317](https://github.com/lbbrhzn/ocpp/issues/2317).
+The published read-only Chargeutils release cannot start a session.
+
+Use the OCPP action directly if you only need a tag. Use the Chargeutils
+action if you also want its outlet binding, handover checks and observation
+of the start. Use **one** of these actions per session.
+
+1. Read each card's exact ID from a known transaction. Ensure the OCPP
+   authorization policy and the charger accept it.
+2. Select the matching OCPP connector status and Charge Control switch in
+   Chargeutils. Ensure the previous controller has yielded, the independent
+   handover signal is on and manual control is armed.
+3. In a trusted automation, select the vehicle before starting. Replace the
+   example helper, start button and fictitious tags with your own values.
+   An unknown vehicle stops the sequence.
+
+```yaml
+- variables:
+    tags:
+      Ford: "001ABC"
+      Volvo: "002ABC"
+      Third: "003ABC"
+    car: "{{ states('input_select.vehicle_at_garage') }}"
+- condition: template
+  value_template: "{{ car in tags }}"
+- action: chargeutils.start_transaction
+  data:
+    outlet: button.garage_start_charging
+    id_tag: "{{ tags[car] }}"
+```
+
+The action requires administrator privileges for direct user calls. It targets
+one Chargeutils start button. The normal button still uses the default ID.
+The tag is not stored in Chargeutils request attributes. HA traces, the OCPP
+integration and charger logs may contain it. Do not publish real IDs.
+
+If the action fails, check the charger before retrying. There is no automatic
+fallback. Wait for the charger's StartTransaction and check its ID and the
+wallbox app's attribution. Acceptance of a remote start does not prove that
+the charger uses the supplied tag for accounting.

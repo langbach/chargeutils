@@ -24,6 +24,8 @@ of permission. The CLI uses simulated chargers exclusively.
 
 See [what each backend exposes](docs/examples.md#compatibility) before you choose a source.
 
+For shared OCPP 1.6 chargers, see the [experimental RFID start example](docs/home-assistant.md#one-rfid-tag-per-start).
+
 ## Try the simulator locally
 
 Use Python 3.11 or newer. The library has no runtime dependencies.

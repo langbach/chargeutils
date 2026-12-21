@@ -1,0 +1,19 @@
+start_transaction:
+  name: Start with RFID
+  description: Request an OCPP 1.6 start with a one-time ID tag on one armed outlet.
+  fields:
+    outlet:
+      name: Start charging button
+      description: Choose the Chargeutils start button for one OCPP outlet.
+      required: true
+      selector:
+        entity:
+          filter:
+            - integration: chargeutils
+              domain: button
+    id_tag:
+      name: ID tag
+      description: Exact RFID identifier including any leading zeroes.
+      required: true
+      selector:
+        text:

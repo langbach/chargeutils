@@ -27,6 +27,7 @@ def test_installation_layouts(tmp_path: Path) -> None:
         }
         assert {
             "manifest.json",
+            "services.yaml",
             "translations/da.json",
             "translations/en.json",
             "brand/icon.png",

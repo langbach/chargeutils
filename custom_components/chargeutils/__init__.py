@@ -584,6 +584,7 @@ class Outlet(DataUpdateCoordinator):
         self,
         kind: str,
         *,
+        tagged_start=None,
         action: Action | None = None,
         ceiling_w: int | None = None,
         milliamps: int | None = None,
@@ -665,6 +666,7 @@ class Outlet(DataUpdateCoordinator):
                     action=action,
                     ma=milliamps,
                     ceiling_w=ceiling_w,
+                    tagged_start=tagged_start,
                     on_send=on_send,
                 )
             except asyncio.CancelledError:
@@ -750,6 +752,13 @@ class OutletEntity(CoordinatorEntity):
 
 async def _async_reload_entry(hass, entry):
     await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_setup(hass, config):
+    from .tagged_start import register
+
+    register(hass)
+    return True
 
 
 async def async_setup_entry(hass, entry):

@@ -16,6 +16,7 @@ def _bundle(destination: Path | BytesIO) -> None:
                 path.is_file()
                 and (
                     path.suffix in {".json", ".py"}
+                    or path == ROOT / COMPONENT / "services.yaml"
                     or path == ROOT / COMPONENT / "brand/icon.png"
                 )
                 and "lib" not in path.relative_to(ROOT / COMPONENT).parts

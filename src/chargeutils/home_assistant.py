@@ -708,10 +708,15 @@ class Adapter:
         action: Action | None = None,
         ma: int | None = None,
         ceiling_w: int | None = None,
+        tagged_start: Callable[[], tuple[str, int, str] | None] | None = None,
         on_send: Callable[[Reading, int | None, datetime], None] | None = None,
     ) -> Handoff:
         """Register the actual setpoint and baseline synchronously under the lock."""
         if sum(x is not None for x in (action, ma, ceiling_w)) != 1:
+            return Handoff.NOT_SENT
+        if tagged_start is not None and (
+            action is not Action.START or not isinstance(self, OcppAdapter)
+        ):
             return Handoff.NOT_SENT
         permission = self._permission()
         if permission is None:
@@ -751,6 +756,13 @@ class Adapter:
                     "turn_on" if action is Action.START else "turn_off",
                 )
                 data = {"entity_id": self._switch}
+            if tagged_start is not None:
+                target = tagged_start()
+                if target is None or reading.charger_generation is None:
+                    return Handoff.NOT_SENT
+                devid, connector, tag = target
+                domain, service = "ocpp", "start_transaction"
+                data = {"devid": devid, "conn_id": connector, "id_tag": tag}
             if on_send is not None:
                 on_send(reading, watts, self._clock())
                 # A public callback can synchronously change HA state.
@@ -914,6 +926,20 @@ class OcppAdapter(Adapter):
             session, generation = pwr_session, pwr_gen
         else:
             session, generation = cur_session, cur_gen
+        # Session limit entities can be unavailable until charging starts.
+        if state == "preparing" and session is None:
+            switch_tx, switch_gen, present, bad = _ocpp_session_meta(
+                self._get(self._switch)
+            )
+            if present:
+                if (
+                    bad
+                    or switch_tx is not None
+                    or (generation is not None and generation != switch_gen)
+                ):
+                    meta_conflict = True
+                elif not meta_conflict:
+                    generation = switch_gen
         active = state in ("charging", "suspendedev", "suspendedevse")
         connected = (
             True
