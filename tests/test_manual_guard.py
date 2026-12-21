@@ -43,6 +43,39 @@ def test_on_allows_the_request() -> None:
     assert len(ha.services.calls) == 1
 
 
+@pytest.mark.parametrize("operation", [Action.START, Action.STOP, Action.LIMIT])
+def test_waiting_cannot_make_an_ineligible_request_valid(operation: Action) -> None:
+    async def run() -> None:
+        ha = FakeHA()
+        ha.states["input_boolean.manual"] = FakeState("on")
+        if operation is Action.START:
+            ha.states["sensor.status"] = FakeState("Preparing")
+            ha.states["number.session"] = FakeState("unavailable")
+        ha.states["switch.control"] = FakeState("unavailable")
+        ha.states["number.session"].attributes["max"] = 8
+        adapter = guarded_ocpp(ha)
+        ctx = adapter.read().snapshot.context
+
+        async def submit() -> Handoff:
+            if operation is Action.LIMIT:
+                return await adapter.request_current(ctx, 10000)
+            return await adapter.request_switch(ctx, operation)
+
+        async with adapter._lock:
+            task = asyncio.create_task(submit())
+            await asyncio.sleep(0)
+            ha.states["switch.control"] = FakeState(
+                "off" if operation is Action.START else "on"
+            )
+            ha.states["number.session"].attributes["max"] = 16
+        assert await task is Handoff.NOT_SENT
+        assert not ha.services.calls
+        assert await submit() is Handoff.HA_COMPLETED
+        assert len(ha.services.calls) == 1
+
+    asyncio.run(run())
+
+
 def test_hand_over_withdrawn_while_a_request_waits() -> None:
     async def run() -> None:
         ha = FakeHA()
