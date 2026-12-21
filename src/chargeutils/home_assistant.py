@@ -1011,6 +1011,7 @@ class OcppAdapter(Adapter):
         self._closed = set(closed_sessions)
         self._on_closed = on_session_closed
         self._overflow = False
+        self._bound_targets: set[str] = set()
         self._last_phase: str | None = None
         self._last_generation: int | None = None
 
@@ -1163,13 +1164,16 @@ class OcppAdapter(Adapter):
         )
         # A loss of trust invalidates pending requests even if the same
         # transaction and generation reappear on the next observation.
-        if session is not None and (
-            meta_conflict
-            or (connected and not bound)
-            or (cur_meta and not current_bound and connected)
-            or (pwr_meta and not power_bound and connected)
-        ):
-            connection = ("untrusted", connection, current_bound, power_bound)
+        targets = {
+            key
+            for key, trusted in (("current", current_bound), ("power", power_bound))
+            if trusted
+        }
+        if self._bound_targets - targets:
+            self._identity = None
+        self._bound_targets = targets
+        if session is not None and (meta_conflict or (connected and not bound)):
+            connection = ("untrusted", connection)
         context = self._context(session, generation, connection)
         return self._reading(
             context,

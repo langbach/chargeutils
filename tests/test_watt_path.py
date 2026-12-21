@@ -614,3 +614,25 @@ def test_reported_watt_limit(current: bool) -> None:
     assert not any(
         limit.unit is LimitUnit.WATT for limit in adapter.read().snapshot.limits
     )
+
+
+def test_other_limit_cannot_hide_temporary_loss_of_power_source() -> None:
+    async def run() -> None:
+        ha = FakeHA()
+        adapter = watt_ocpp(ha, include_current=True)
+        ctx = adapter.read().snapshot.context
+        ha.services.gate.clear()
+        first = asyncio.create_task(adapter.request_power(ctx, 6900))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(adapter.request_power(ctx, 5520))
+        await asyncio.sleep(0)
+        original = ha.states["number.session_power"]
+        ha.states["number.session_power"] = FakeState("unavailable")
+        assert adapter.read().adjustable_power is None
+        ha.states["number.session_power"] = original
+        ha.services.gate.set()
+        assert await first is Handoff.HA_COMPLETED
+        assert await second is Handoff.NOT_SENT
+        assert len(ha.services.calls) == 1
+
+    asyncio.run(run())
