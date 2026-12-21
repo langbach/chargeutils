@@ -39,3 +39,18 @@ def test_matter_requires_independent_signals() -> None:
     assert not matches(replace(supply, platform="other"), "supply", plug)
     assert not matches(supply, "supply", replace(plug, translation_key=None))
     assert not SOURCES["matter"].required <= {"plug", "supply"}
+    assert not SOURCES["matter"].required <= {"plug", "charging"}
+    assert SOURCES["matter"].required <= {"plug", "supply", "charging"}
+
+
+def test_ocpp_anchor_must_be_a_connector_status() -> None:
+    power = Entry("ocpp", "sensor", "ocpp.garage.power_active_import.sensor")
+    assert not matches(power, "status", power)
+
+
+def test_matter_power_needs_a_power_device_class() -> None:
+    plug = Entry("matter", "binary_sensor", "p", "evse_plug_state")
+    sensor = Entry("matter", "sensor", "s")
+    assert not matches(sensor, "power", plug)
+    assert matches(replace(sensor, device_class="power"), "power", plug)
+    assert matches(replace(sensor, original_device_class="power"), "power", plug)
