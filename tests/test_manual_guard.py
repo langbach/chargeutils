@@ -429,3 +429,20 @@ def test_switch_fills_only_missing_session_evidence() -> None:
         "on", {"charger_generation": 3, "transaction_id": "S" * 129}
     )
     assert adapter.read().transaction_conflict
+
+
+def test_missing_transaction_key_is_not_idle() -> None:
+    """Preserve connection identity for observation without allowing another start."""
+    ha, adapter = waiting_car()
+    first = adapter.read()
+    del ha.states["switch.control"].attributes["transaction_id"]
+    second = adapter.read()
+    assert second.charger_generation == 3
+    assert second.connection_epoch == first.connection_epoch
+    assert (
+        asyncio.run(
+            adapter.dispatch(second.snapshot.context, action=Action.START, id_tag="001")
+        )
+        is Handoff.NOT_SENT
+    )
+    assert not ha.services.calls

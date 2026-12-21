@@ -984,7 +984,7 @@ class OcppAdapter(Adapter):
                     if _value(state) is not None
                 )
             ):
-                if type(switch_gen) is int and "transaction_id" in attrs:
+                if type(switch_gen) is int:
                     fallback = True
                     session, generation = switch_tx, switch_gen
             elif "transaction_id" in attrs and session != switch_tx:

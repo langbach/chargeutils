@@ -38,7 +38,10 @@ def _target(hass, outlet, button):
         expected = cpid
     else:
         return None
-    return address if ("ocpp", expected) in device.identifiers else None
+    registered = {
+        identity for domain, identity in device.identifiers if domain == "ocpp"
+    }
+    return address if registered == {expected} else None
 
 
 def register(hass):
