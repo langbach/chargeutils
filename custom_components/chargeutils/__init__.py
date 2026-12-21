@@ -14,7 +14,7 @@ from homeassistant.helpers.update_coordinator import (
 
 from .lib.home_assistant import MatterAdapter, OcppAdapter
 from .lib.model import Target
-from .sources import matches
+from .lib.sources import SOURCES, matches
 
 DOMAIN = "chargeutils"
 PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR]
@@ -28,6 +28,7 @@ class Outlet(DataUpdateCoordinator):
             hass, logging.getLogger(__name__), name=entry.title, config_entry=entry
         )
         self.entry = entry
+        self.spec = SOURCES[entry.data["backend"]]
         self.sources = entry.data["sources"]
         self.ids = {}
         self.unsubscribe = None
@@ -35,7 +36,7 @@ class Outlet(DataUpdateCoordinator):
     @callback
     def bind(self, event=None):
         registry = er.async_get(self.hass)
-        primary = "status" if "status" in self.sources else "plug"
+        primary = self.spec.primary
         anchor = registry.async_get(self.sources[primary])
         ids = {}
         for role, uid in self.sources.items():
@@ -55,10 +56,10 @@ class Outlet(DataUpdateCoordinator):
         self.ids = ids
         target = Target(self.entry.data["device"], self.sources[primary])
         self.adapter = None
-        if primary in ids:
+        if primary in ids and self.spec.required <= ids.keys():
             if primary == "status":
                 self.adapter = OcppAdapter(self.hass, target, **ids)
-            elif {"supply", "charging"} <= ids.keys():
+            else:
                 self.adapter = MatterAdapter(self.hass, target, **ids)
         if ids:
             self.unsubscribe = async_track_state_change_event(
@@ -99,7 +100,7 @@ class OutletEntity(CoordinatorEntity):
             return False
         for role in {
             self.role,
-            "status" if "status" in self.coordinator.sources else "plug",
+            self.coordinator.spec.primary,
         }:
             entity = self.coordinator.ids.get(role)
             state = self.hass.states.get(entity) if entity else None

@@ -31,6 +31,7 @@ def test_installation_layouts(tmp_path: Path) -> None:
             "translations/en.json",
             "brand/icon.png",
             "lib/model.py",
+            "lib/sources.py",
             "lib/home_assistant.py",
             "lib/__init__.py",
             "LICENSE",
@@ -39,7 +40,7 @@ def test_installation_layouts(tmp_path: Path) -> None:
         for name in names:
             assert not Path(name).is_absolute() and ".." not in Path(name).parts
             assert package.read(name) == original.read(f"{COMPONENT.as_posix()}/{name}")
-        for name in ("model.py", "home_assistant.py", "__init__.py"):
+        for name in ("model.py", "sources.py", "home_assistant.py", "__init__.py"):
             assert (
                 package.read(f"lib/{name}")
                 == (ROOT / "src/chargeutils" / name).read_bytes()
