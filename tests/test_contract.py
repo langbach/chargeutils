@@ -12,8 +12,12 @@ from chargeutils.model import (
     Context,
     CurrentLimitKind,
     DeclinedBudget,
+    LimitLifetime,
+    LimitMeaning,
+    LimitUnit,
     Outcome,
     Reason,
+    ReportedLimit,
     Result,
     Snapshot,
     Target,
@@ -174,4 +178,82 @@ def test_invalid_current(value: int) -> None:
             STATE,
             current_limit_ma=value,
             current_limit_kind=CurrentLimitKind.USER_MAXIMUM,
+        )
+
+
+def test_timed_station_and_session_limits_are_independent() -> None:
+    station = ReportedLimit(
+        target=Target("garage", None),
+        value=11040,
+        unit=LimitUnit.WATT,
+        meaning=LimitMeaning.REPORTED_MAXIMUM,
+        source="site",
+        lifetime=LimitLifetime.TIMED,
+        observed_at=NOW,
+        expires_at=NOW + SECOND,
+    )
+    session = ReportedLimit(
+        target=CTX.target,
+        value=16000,
+        unit=LimitUnit.MILLIAMPERE,
+        meaning=LimitMeaning.ACCEPTED_SETTING,
+        source="profile",
+        lifetime=LimitLifetime.SESSION,
+        session=CTX,
+    )
+    snapshot = replace(STATE, limits=(station, session))
+    assert snapshot.current_limit_ma is None
+    assert snapshot.limits == (station, session)
+    assert snapshot.capabilities == STATE.capabilities
+    with pytest.raises(ValueError, match="different session"):
+        replace(snapshot, context=replace(CTX, epoch="reconnected"))
+    with pytest.raises(ValueError, match="different target"):
+        replace(snapshot, limits=(replace(station, target=Target("garage", "2")),))
+    with pytest.raises(ValueError, match="Duplicate"):
+        replace(snapshot, limits=(station, replace(station, value=0)))
+    with pytest.raises(ValueError, match="matching transaction"):
+        replace(session, session=None)
+    with pytest.raises(ValueError, match="matching transaction"):
+        replace(session, session=replace(CTX, target=Target("garage", "2")))
+    with pytest.raises(ValueError, match="Only a session"):
+        replace(session, lifetime=LimitLifetime.UNKNOWN)
+    with pytest.raises(ValueError, match="expiry"):
+        replace(station, expires_at=None)
+    with pytest.raises(ValueError, match="expired"):
+        replace(station, expires_at=NOW)
+    with pytest.raises(ValueError, match="may expire"):
+        replace(station, lifetime=LimitLifetime.UNTIL_CHANGED)
+    with pytest.raises(ValueError, match="UTC offset"):
+        replace(station, observed_at=NOW.replace(tzinfo=None))
+    with pytest.raises(ValueError, match="source"):
+        replace(station, source=" ")
+
+
+@pytest.mark.parametrize("invalid", [[], ("limit",)])
+def test_bad_limit_collection(invalid: tuple[ReportedLimit, ...]) -> None:
+    with pytest.raises(ValueError):
+        replace(STATE, limits=invalid)
+
+
+@pytest.mark.parametrize("unit", ["A", "kW", None])
+def test_bad_limit_unit(unit: LimitUnit) -> None:
+    with pytest.raises(ValueError, match="unit"):
+        ReportedLimit(
+            target=CTX.target,
+            value=16000,
+            unit=unit,
+            meaning=LimitMeaning.USER_MAXIMUM,
+            source="site",
+        )
+
+
+@pytest.mark.parametrize("invalid", [False, 1.5, -1, float("nan")])
+def test_bad_limit_value(invalid: int) -> None:
+    with pytest.raises(ValueError, match="non-negative"):
+        ReportedLimit(
+            target=CTX.target,
+            value=invalid,
+            unit=LimitUnit.WATT,
+            meaning=LimitMeaning.USER_MAXIMUM,
+            source="site",
         )

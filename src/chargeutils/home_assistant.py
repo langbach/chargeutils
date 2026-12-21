@@ -18,8 +18,12 @@ from .model import (
     Command,
     Context,
     CurrentLimitKind,
+    LimitLifetime,
+    LimitMeaning,
+    LimitUnit,
     Outcome,
     Reason,
+    ReportedLimit,
     Result,
     Snapshot,
     Target,
@@ -140,6 +144,49 @@ class Reading:
     reported_power_w: int | None
 
 
+@dataclass(frozen=True)
+class LimitSensor:
+    """Explicit read-only binding to a maximum, never to measured consumption."""
+
+    entity_id: str
+    target: Target
+
+    def __post_init__(self) -> None:
+        _entity(self.entity_id, "sensor")
+
+
+def _limit_time(state: State, now: datetime) -> datetime | None:
+    raw = state.attributes.get("source_timestamp")
+    if not isinstance(raw, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return stamp if stamp.utcoffset() is not None and stamp <= now else None
+
+
+def _sensor_limit(
+    binding: LimitSensor, state: State | None, now: datetime
+) -> ReportedLimit | None:
+    if state is None or state.attributes.get("restored"):
+        return None
+    unit = state.attributes.get("unit_of_measurement")
+    if unit not in ("A", "mA", "kW", "W"):
+        return None
+    value = _scaled(_value(state), 1000 if unit in ("A", "kW") else 1)
+    if value is None or value < 0:
+        return None
+    return ReportedLimit(
+        target=binding.target,
+        value=value,
+        unit=LimitUnit.WATT if unit in ("W", "kW") else LimitUnit.MILLIAMPERE,
+        meaning=LimitMeaning.REPORTED_MAXIMUM,
+        source=binding.entity_id,
+        observed_at=_limit_time(state, now),
+    )
+
+
 class Adapter:
     """Bind one outlet. Only explicitly enabled, human-initiated requests can write."""
 
@@ -152,6 +199,7 @@ class Adapter:
         switch: str | None,
         allow_manual: bool,
         power: str | None,
+        limit_sensors: tuple[LimitSensor, ...] = (),
     ) -> None:
         if target.outlet is None:
             raise ValueError("An explicit outlet is required")
@@ -161,6 +209,16 @@ class Adapter:
             _entity(switch, "switch")
         if power is not None:
             _entity(power, "sensor")
+        bound = {current, power, switch}
+        self._limit_sensors = tuple(limit_sensors)
+        for binding in self._limit_sensors:
+            if binding.target not in (target, Target(target.station, None)):
+                raise ValueError(
+                    "Limit source is outside the configured outlet or station"
+                )
+            if binding.entity_id in bound:
+                raise ValueError("Limit sources must be distinct")
+            bound.add(binding.entity_id)
         self.target = target
         self._hass = hass
         self._current = current
@@ -182,6 +240,47 @@ class Adapter:
             self._since = datetime.now(UTC)
         return Context(self.target, self._epoch, session)
 
+    def _reported_limits(
+        self,
+        context: Context,
+        current: State | None,
+        ma: int | None,
+        limit_kind: CurrentLimitKind | None,
+        now: datetime,
+    ) -> tuple[ReportedLimit, ...]:
+        observations = []
+        if (
+            ma is not None
+            and limit_kind is not None
+            and current is not None
+            and self._current
+        ):
+            accepted = limit_kind is CurrentLimitKind.ACCEPTED_SESSION_LIMIT
+            observed_at = _limit_time(current, now)
+            if accepted and observed_at is not None and observed_at < self._since:
+                observed_at = None
+            observations.append(
+                ReportedLimit(
+                    target=context.target,
+                    value=ma,
+                    unit=LimitUnit.MILLIAMPERE,
+                    meaning=LimitMeaning.ACCEPTED_SETTING
+                    if accepted
+                    else LimitMeaning.USER_MAXIMUM,
+                    source=self._current,
+                    lifetime=LimitLifetime.SESSION
+                    if accepted
+                    else LimitLifetime.UNTIL_CHANGED,
+                    session=context if accepted else None,
+                    observed_at=observed_at,
+                )
+            )
+        for binding in self._limit_sensors:
+            observation = _sensor_limit(binding, self._get(binding.entity_id), now)
+            if observation is not None:
+                observations.append(observation)
+        return tuple(observations)
+
     def _reading(
         self,
         context: Context,
@@ -202,6 +301,10 @@ class Adapter:
             unit = current.attributes.get("unit_of_measurement")
             if unit in ("A", "mA"):
                 ma = _scaled(value, 1000 if unit == "A" else 1)
+        if ma is None or ma < 0:
+            ma = None
+            limit_kind = None
+        observations = self._reported_limits(context, current, ma, limit_kind, now)
         actions = set[Action]()
         switch = _flag(self._get(self._switch))
         if switch is False and can_start:
@@ -241,8 +344,9 @@ class Adapter:
             enabled,
             charging,
             watts,
-            ma if ma is not None and ma >= 0 else None,
-            limit_kind if ma is not None and ma >= 0 else None,
+            current_limit_ma=ma,
+            current_limit_kind=limit_kind,
+            limits=observations,
         )
         return Reading(snapshot, limits, reported)
 
@@ -324,6 +428,7 @@ class OcppAdapter(Adapter):
         session_current: str | None = None,
         charge_control: str | None = None,
         power: str | None = None,
+        limit_sensors: tuple[LimitSensor, ...] = (),
         allow_manual: bool = False,
     ) -> None:
         _entity(status, "sensor")
@@ -335,8 +440,11 @@ class OcppAdapter(Adapter):
             current=session_current,
             switch=charge_control,
             power=power,
+            limit_sensors=limit_sensors,
             allow_manual=allow_manual,
         )
+        if any(binding.entity_id == status for binding in self._limit_sensors):
+            raise ValueError("Connector status cannot be a limit source")
         self._status = status
 
     def read(self) -> Reading:
@@ -409,6 +517,7 @@ class MatterAdapter(Adapter):
         current_limit: str | None = None,
         charge_control: str | None = None,
         power: str | None = None,
+        limit_sensors: tuple[LimitSensor, ...] = (),
         allow_manual: bool = False,
         start_supported: bool = False,
     ) -> None:
@@ -420,6 +529,7 @@ class MatterAdapter(Adapter):
             current=current_limit,
             switch=charge_control,
             power=power,
+            limit_sensors=limit_sensors,
             allow_manual=allow_manual,
         )
         self._plug, self._charging, self._supply = plug, charging, supply

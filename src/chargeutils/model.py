@@ -76,6 +76,74 @@ class CurrentLimitKind(StrEnum):
     ACCEPTED_SESSION_LIMIT = "accepted_session_limit"
 
 
+class LimitUnit(StrEnum):
+    MILLIAMPERE = "mA"
+    WATT = "W"
+
+
+class LimitMeaning(StrEnum):
+    USER_MAXIMUM = "user_maximum"
+    ACCEPTED_SETTING = "accepted_setting"
+    REPORTED_MAXIMUM = "reported_maximum"
+
+
+class LimitLifetime(StrEnum):
+    UNKNOWN = "unknown"
+    SESSION = "session"
+    UNTIL_CHANGED = "until_changed"
+    TIMED = "timed"
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReportedLimit:
+    """One source observation. It neither authorizes a write nor proves delivery."""
+
+    target: Target
+    value: int
+    unit: LimitUnit
+    meaning: LimitMeaning
+    source: str
+    lifetime: LimitLifetime = LimitLifetime.UNKNOWN
+    observed_at: datetime | None = None
+    expires_at: datetime | None = None
+    session: Context | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.target, Target)
+            or not isinstance(self.source, str)
+            or not self.source.strip()
+        ):
+            raise ValueError("A limit requires a target and a source")
+        if type(self.value) is not int or self.value < 0:
+            raise ValueError("Expected non-negative whole mA or W")
+        if (
+            not isinstance(self.unit, LimitUnit)
+            or not isinstance(self.meaning, LimitMeaning)
+            or not isinstance(self.lifetime, LimitLifetime)
+        ):
+            raise ValueError("Invalid limit unit, meaning or lifetime")
+        if self.lifetime is LimitLifetime.SESSION:
+            if (
+                not isinstance(self.session, Context)
+                or self.session.target != self.target
+                or self.session.session_id is None
+            ):
+                raise ValueError("Session limits require a matching transaction")
+        elif self.session is not None:
+            raise ValueError("Only a session limit may carry a session")
+        if self.observed_at is not None:
+            _aware(self.observed_at)
+        if self.expires_at is not None:
+            _aware(self.expires_at)
+            if self.lifetime not in (LimitLifetime.TIMED, LimitLifetime.SESSION):
+                raise ValueError("Only a timed or session limit may expire")
+            if self.observed_at is not None and self.expires_at <= self.observed_at:
+                raise ValueError("Limit already expired at observation")
+        elif self.lifetime is LimitLifetime.TIMED:
+            raise ValueError("Timed limits require an expiry")
+
+
 @dataclass(frozen=True)
 class Snapshot:
     context: Context
@@ -87,9 +155,27 @@ class Snapshot:
     power_w: int | None = None
     current_limit_ma: int | None = None
     current_limit_kind: CurrentLimitKind | None = None
+    limits: tuple[ReportedLimit, ...] = ()
 
     def __post_init__(self) -> None:
         _aware(self.observed_at)
+        if not isinstance(self.limits, tuple):
+            raise ValueError("Limits must be an immutable tuple")
+        seen: set[tuple[Target, str, LimitUnit]] = set()
+        for limit in self.limits:
+            if not isinstance(limit, ReportedLimit):
+                raise ValueError("Expected a reported limit")
+            if limit.target not in (
+                self.context.target,
+                Target(self.context.target.station, None),
+            ):
+                raise ValueError("Limit belongs to a different target")
+            if limit.session is not None and limit.session != self.context:
+                raise ValueError("Limit belongs to a different session")
+            key = (limit.target, limit.source, limit.unit)
+            if key in seen:
+                raise ValueError("Duplicate limit for one target, source and unit")
+            seen.add(key)
         if self.current_limit_kind is not None:
             if not isinstance(self.current_limit_kind, CurrentLimitKind):
                 raise ValueError("Unknown current limit kind")
