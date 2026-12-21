@@ -330,13 +330,20 @@ def test_untrusted_session_cannot_set_current(
     ha = FakeHA()
     adapter = ocpp(ha)
     ctx = adapter.read().snapshot.context
+    original = ha.states[source].attributes.copy()
     ha.states[source].attributes.update(change)
     reading = adapter.read()
     assert reading.snapshot.current_limit_kind is None
     assert reading.snapshot.current_limit_ma is None
     assert reading.adjustable_current is None
     assert asyncio.run(adapter.request_current(ctx, 10000)) is Handoff.NOT_SENT
+    ha.states[source].attributes = original
+    fresh = adapter.read().snapshot.context
+    assert fresh.session_id == ctx.session_id
+    assert fresh.epoch != ctx.epoch
+    assert asyncio.run(adapter.request_current(ctx, 10000)) is Handoff.NOT_SENT
     assert not ha.services.calls
+    assert asyncio.run(adapter.request_current(fresh, 10000)) is Handoff.HA_COMPLETED
 
 
 def test_explicit_session_profile_keeps_confirmed_current() -> None:

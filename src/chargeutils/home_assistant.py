@@ -362,7 +362,6 @@ class OcppAdapter(Adapter):
             else None
         )
         charging = state == "charging" if active or state == "available" else None
-        context = self._context(session, generation, connected)
         bound = (
             (active or state == "occupied")
             and session is not None
@@ -379,6 +378,9 @@ class OcppAdapter(Adapter):
                 if key in attrs
             )
         )
+        # A loss of trust invalidates pending requests even if the same
+        # transaction and generation reappear on the next observation.
+        context = self._context(session, generation, connected, bound)
         return self._reading(
             context,
             connected,
