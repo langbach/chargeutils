@@ -1749,6 +1749,7 @@ def test_round2_future_before_dispatch(
     [
         "no_tx",
         "occupied_tx",
+        "old_status",
         "tx_first",
         "status_first",
         "suspended",
@@ -1786,6 +1787,7 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
             "replay": ["tx", "old_tx", "status"],
             "no_tx": ["status"],
             "occupied_tx": ["tx"],
+            "old_status": ["status", "tx"],
             "tx_first": ["tx", "status"],
             "stale_tx": ["status", "tx"],
             "partial": ["partial", "tx", "status"],
@@ -1815,7 +1817,11 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
                 hass.states.set(
                     status,
                     "SuspendedEV" if order == "suspended" else "Charging",
-                    {"source_timestamp": now.isoformat()},
+                    {
+                        "source_timestamp": (
+                            now - timedelta(minutes=5) if order == "old_status" else now
+                        ).isoformat()
+                    },
                     last_changed=now,
                 )
             if event == events[0] and order != "occupied_tx":
@@ -1826,7 +1832,9 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
             assert result.state == "context_changed"
             assert result.bound_session_id is None
             return
-        assert result.state == ("unknown" if order == "no_tx" else "confirmed")
+        assert result.state == (
+            "unknown" if order in ("no_tx", "old_status") else "confirmed"
+        )
         assert result.bound_session_id == (None if order == "no_tx" else "43")
 
     asyncio.run(run())

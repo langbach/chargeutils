@@ -386,7 +386,12 @@ class ObservationWindow:
             return
         # A bound transaction can begin while Occupied remains unchanged.
         transaction_start = (
-            isinstance(sample.snapshot, OcppSnapshot) and req.action is Action.START
+            isinstance(sample.snapshot, OcppSnapshot)
+            and req.action is Action.START
+            and self._baseline is not None
+            and self._baseline.snapshot.connected is True
+            and self._baseline.snapshot.context == req.context
+            and sample.snapshot.charging == self._baseline.snapshot.charging
         )
         stamp = sample.transaction_at if transaction_start else sample.source_at
         if stamp is None:

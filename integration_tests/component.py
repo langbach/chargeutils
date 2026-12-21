@@ -325,14 +325,14 @@ async def test_manual_watt_handover(hass):
             {"entity_id": controls["power_limit_request"], "value": 7000},
             blocking=True,
         )
-    assert calls == [{"entity_id": "number.watts", "value": 6900}]
-    hass.states.async_set(guard.entity_id, "off")
-    await hass.async_block_till_done()
-    assert view(hass, entry)["manual_control"] == "off"
-    hass.states.async_set(guard.entity_id, "on")
-    await hass.async_block_till_done()
-    await outlet.async_request_power(7000)
-    assert len(calls) == 1
+        assert calls == [{"entity_id": "number.watts", "value": 6900}]
+        hass.states.async_set(guard.entity_id, "off")
+        await hass.async_block_till_done()
+        assert view(hass, entry)["manual_control"] == "off"
+        hass.states.async_set(guard.entity_id, "on")
+        await hass.async_block_till_done()
+        await outlet.async_request_power(7000)
+        assert len(calls) == 1
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
