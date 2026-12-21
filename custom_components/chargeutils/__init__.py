@@ -64,6 +64,7 @@ class RequestRecord:
     ha_reply: Handoff
     protocol_acceptance: ProtocolStatus
     verdict: Verdict | None
+    operation: str | None = None
     reason: str | None = None
     requested_watts: int | None = None
     sent_watts: int | None = None
@@ -85,6 +86,7 @@ class RequestRecord:
     def as_attributes(self) -> dict[str, object]:
         return {
             "request_kind": self.kind,
+            "operation": self.operation,
             "ha_reply": self.ha_reply.value,
             "protocol_acceptance": self.protocol_acceptance.value,
             "verdict": self.verdict.value if self.verdict is not None else None,
@@ -629,6 +631,9 @@ class Outlet(DataUpdateCoordinator):
             window = self._window = ObservationWindow(request)
             dispatched = self._last_dispatch = self.last_record = RequestRecord(
                 kind=kind,
+                operation=adapter.snapshot_type.operation_for(action).value
+                if action is not None
+                else None,
                 ha_reply=Handoff.UNKNOWN,
                 protocol_acceptance=ProtocolStatus.NOT_OBSERVED,
                 verdict=Verdict.UNKNOWN,

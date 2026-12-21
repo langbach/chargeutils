@@ -17,6 +17,7 @@ from .model import (
     Capabilities,
     Command,
     Context,
+    Operation,
     Outcome,
     Reason,
     Result,
@@ -357,9 +358,33 @@ def _utcnow() -> datetime:
 class HASnapshot(Snapshot):
     """Composite read. Only Reading can date the individual fields."""
 
+    @classmethod
+    def operation_for(cls, action: Action) -> Operation:
+        raise ValueError("This adapter has no switch operations")
+
 
 class OcppSnapshot(HASnapshot):
-    """START requires a bound transaction, unlike Matter."""
+    """OCPP controls the lifetime of a transaction."""
+
+    @classmethod
+    def operation_for(cls, action: Action) -> Operation:
+        if action is Action.START:
+            return Operation.START_TRANSACTION
+        if action is Action.STOP:
+            return Operation.STOP_TRANSACTION
+        raise ValueError("Expected start or stop")
+
+
+class MatterSnapshot(HASnapshot):
+    """Matter controls permission to charge, independently of demand."""
+
+    @classmethod
+    def operation_for(cls, action: Action) -> Operation:
+        if action is Action.START:
+            return Operation.ENABLE_CHARGING
+        if action is Action.STOP:
+            return Operation.DISABLE_CHARGING
+        raise ValueError("Expected start or stop")
 
 
 class Adapter:
@@ -696,6 +721,16 @@ class Adapter:
             return Handoff.NOT_SENT
         return await self.request_power(context, watts)
 
+    async def request_operation(
+        self, context: Context, operation: Operation
+    ) -> Handoff:
+        """Reject a different backend's intent before entering guarded dispatch."""
+        if isinstance(operation, Operation):
+            for action in (Action.START, Action.STOP):
+                if self.snapshot_type.operation_for(action) is operation:
+                    return await self.request_switch(context, action)
+        return Handoff.NOT_SENT
+
     async def request_switch(self, context: Context, action: Action) -> Handoff:
         if action is not Action.START and action is not Action.STOP:
             raise ValueError("Expected start or stop")
@@ -742,9 +777,8 @@ class Adapter:
                 }
             else:
                 if (
-                    not isinstance(action, Action)
-                    or action not in reading.snapshot.capabilities.actions
-                ):
+                    action is not Action.START and action is not Action.STOP
+                ) or action not in reading.snapshot.capabilities.actions:
                     return Handoff.NOT_SENT
                 domain, service = (
                     "switch",
@@ -1008,6 +1042,8 @@ class OcppAdapter(Adapter):
 class MatterAdapter(Adapter):
     """Matter EVSE. Bind the plug, supply and charge status independently."""
 
+    snapshot_type = MatterSnapshot
+
     def __init__(
         self,
         hass: HomeAssistant,
@@ -1052,7 +1088,8 @@ class MatterAdapter(Adapter):
     def read(self) -> Reading:
         plug = self._get(self._plug)
         connected = _flag(plug)
-        enabled = _flag(self._get(self._supply))
+        supply = self._get(self._supply)
+        enabled = _flag(supply)
         charging_state = self._get(self._charging)
         charging = _flag(charging_state)
         current = self._get(self._current)
@@ -1074,6 +1111,6 @@ class MatterAdapter(Adapter):
             power_limit=power_num,
             power_limit_value=_value(power_num),
             power_adjustable=connected is True and _value(power_num) is not None,
-            status_state=charging_state,
+            status_state=supply,
             state_limits=True,
         )

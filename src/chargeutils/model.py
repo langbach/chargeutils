@@ -42,6 +42,15 @@ class Context:
             raise ValueError("Sessions belong to a specific outlet")
 
 
+class Operation(StrEnum):
+    """Intent behind a backend's existing start and stop controls."""
+
+    ENABLE_CHARGING = "enable_charging"
+    DISABLE_CHARGING = "disable_charging"
+    START_TRANSACTION = "start_transaction"
+    STOP_TRANSACTION = "stop_transaction"
+
+
 class Action(StrEnum):
     START = "start"
     STOP = "stop"

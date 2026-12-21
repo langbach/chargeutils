@@ -140,6 +140,29 @@ requests a zero maximum. Set `start_supported=True` only after verifying the
 [fix](https://github.com/home-assistant/core/pull/198668) on the installed host.
 No discharge control is provided.
 
+## Switch operations and evidence
+
+Use `adapter.request_operation(context, operation)` for explicit intent.
+`request_switch`, existing button IDs and the simulator keep their original
+start/stop names. The last manual request exposes `operation` on dispatch.
+
+| Adapter | Start | Stop | Evidence |
+| --- | --- | --- | --- |
+| Matter | `ENABLE_CHARGING` | `DISABLE_CHARGING` | Fresh supply permission from the bound outlet |
+| OCPP | `START_TRANSACTION` | `STOP_TRANSACTION` | A fresh new transaction on the same connection, or explicit evidence that the original transaction ended |
+
+An operation for the wrong adapter returns `NOT_SENT`. The usual handover
+and manual control checks still apply. A car can draw zero watts after a
+successful start. A pause can leave the transaction open.
+
+The current HA adapter cannot infer a confirmed OCPP stop from status alone.
+Expect `unknown` at timeout or `context_changed` when identity is lost.
+A backend with a trusted end event can call
+`ObservationWindow.observe_transaction_end` with the original context,
+event timestamp and receipt timestamp. Never derive such an event from a
+missing entity, zero power, a switch change or a transaction ID alone.
+Check the charger before retrying an inconclusive command.
+
 ## Reproduce the HA Core checks
 
 Use a separate Python 3.14.2+ environment for this optional suite.

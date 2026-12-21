@@ -1245,6 +1245,9 @@ def test_matter_adapter_in_built_zip_and_registry_change_disarms(
 
         # Request STOP on Matter switch.
         await e["stop_charging"].async_press()
+        assert (
+            e["last_request"].extra_state_attributes["operation"] == "disable_charging"
+        )
         assert hass.services.calls[-1] == (
             "switch",
             "turn_off",
@@ -1253,6 +1256,8 @@ def test_matter_adapter_in_built_zip_and_registry_change_disarms(
         now2 = now + timedelta(seconds=5)
         entry.runtime_data._clock = lambda: now2 + timedelta(seconds=1)
         hass.states.set(ents["charging"].entity_id, "off", last_changed=now2)
+        assert e["last_request"].native_value == "pending"
+        hass.states.set(ents["supply"].entity_id, "off", last_changed=now2)
         assert e["last_request"].native_value == "confirmed"
 
         # Registry update disabling charge_control disarms manual_control safely.
@@ -1736,6 +1741,7 @@ def test_round2_future_before_dispatch(
         "no_tx",
         "tx_first",
         "status_first",
+        "suspended",
         "stale_tx",
         "partial",
         "missing_generation",
@@ -1756,6 +1762,7 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
         outlet.set_manual_armed(True)
         hass.states.set(outlet.ids["charge_control"], "off")
         record = await outlet.async_request_switch(component.Action.START)
+        assert record.operation == "start_transaction"
         assert record.state == "pending"
         if order == "missing_generation":
             attrs.pop("charger_generation")
@@ -1767,6 +1774,7 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
             "stale_tx": ["status", "tx"],
             "partial": ["partial", "tx", "status"],
             "status_first": ["status", "tx"],
+            "suspended": ["status", "tx"],
         }[order]
         for event in events:
             now += timedelta(seconds=2)
@@ -1781,12 +1789,16 @@ def test_round2_start_events(built_component: tuple[Path, Any], order: str) -> N
                     else now - timedelta(minutes=10)
                 )
                 hass.states.set(
-                    POWER, "6900", attrs, last_changed=source, last_updated=source
+                    POWER,
+                    "0" if order == "suspended" else "6900",
+                    attrs,
+                    last_changed=source,
+                    last_updated=source,
                 )
             else:
                 hass.states.set(
                     status,
-                    "Charging",
+                    "SuspendedEV" if order == "suspended" else "Charging",
                     {"source_timestamp": now.isoformat()},
                     last_changed=now,
                 )

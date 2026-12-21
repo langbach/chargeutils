@@ -13,7 +13,14 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 
-from .home_assistant import Handoff, HASnapshot, OcppSnapshot, ProfileType, Reading
+from .home_assistant import (
+    Handoff,
+    HASnapshot,
+    MatterSnapshot,
+    OcppSnapshot,
+    ProfileType,
+    Reading,
+)
 from .model import Action, Context, Outcome, Snapshot, _aware
 
 
@@ -100,6 +107,7 @@ def sample_from_reading(reading: Reading, *, for_action: bool = False) -> Sample
             reading.snapshot,
             observed_at=reading.read_at or reading.snapshot.observed_at,
             charging=reading.snapshot.charging if for_action else None,
+            enabled=reading.snapshot.enabled if for_action else None,
             current_limit_ma=(
                 reading.snapshot.current_limit_ma
                 if not for_action and reading.profile_type is ProfileType.AMPS
@@ -118,7 +126,7 @@ def sample_from_reading(reading: Reading, *, for_action: bool = False) -> Sample
         if watts and not for_action
         else None,
         charger_generation=reading.charger_generation,
-        transaction_at=reading.transaction_at,
+        transaction_at=reading.transaction_at if for_action else None,
         transaction_conflict=reading.transaction_conflict,
         connection_epoch=reading.connection_epoch,
     )
@@ -196,6 +204,19 @@ def _target_value(request: Request, sample: Sample) -> int | bool | None:
         return sample.snapshot.current_limit_ma
     if request.watts is not None:
         return sample.offered_power_w
+    if isinstance(sample.snapshot, MatterSnapshot):
+        return sample.snapshot.enabled
+    if isinstance(sample.snapshot, OcppSnapshot):
+        # _bind_start already checked session identity, generation and timing.
+        # An idle or suspended connector cannot prove that a transaction ended.
+        if (
+            request.action is Action.START
+            and request.context.session_id is None
+            and sample.snapshot.context.session_id is not None
+            and sample.snapshot.connected is True
+        ):
+            return True
+        return None
     return sample.snapshot.charging
 
 
@@ -229,6 +250,9 @@ class ObservationWindow:
         self._ocpp = bool(
             self._baseline and isinstance(self._baseline.snapshot, OcppSnapshot)
         )
+        self._matter = bool(
+            self._baseline and isinstance(self._baseline.snapshot, MatterSnapshot)
+        )
         self._reset_evidence()
 
     def _reset_evidence(self) -> None:
@@ -245,6 +269,12 @@ class ObservationWindow:
             and sample.connection_epoch != self._connection_epoch
         ):
             return None
+        if self._matter and not isinstance(sample.snapshot, MatterSnapshot):
+            return None
+        if isinstance(sample.snapshot, MatterSnapshot):
+            self._matter = True
+        if isinstance(sample.snapshot, OcppSnapshot):
+            self._ocpp = True
         if self._ocpp and not isinstance(sample.snapshot, OcppSnapshot):
             return None
         if req.expected_session_id is not None and ctx.session_id not in (
@@ -259,7 +289,11 @@ class ObservationWindow:
             return None
         if self._generation is None:
             self._generation = sample.charger_generation
-        if req.action is not Action.START or req.context.session_id is not None:
+        if (
+            self._matter
+            or req.action is not Action.START
+            or req.context.session_id is not None
+        ):
             return ctx if ctx == req.context else None
         if ctx.target != req.context.target or sample.snapshot.connected is False:
             return None
@@ -297,6 +331,24 @@ class ObservationWindow:
         if ctx.session_id in self._prior:
             return None
         return ctx
+
+    def observe_transaction_end(
+        self, context: Context, *, ended_at: datetime, observed_at: datetime
+    ) -> None:
+        """Accept only a positively identified end event from a trusted backend."""
+        _aware(ended_at)
+        _aware(observed_at)
+        req = self.request
+        if (
+            self._ocpp
+            and req.action is Action.STOP
+            and context.session_id is not None
+            and context == self.context == req.context
+            and req.expected_session_id in (None, context.session_id)
+            and req.sent_at < ended_at <= observed_at <= req.deadline
+        ):
+            self._matched = True
+            self._limit_time = observed_at
 
     def observe(self, sample: Sample) -> None:
         req = self.request
@@ -379,7 +431,7 @@ class ObservationWindow:
             verdict = Verdict.UNKNOWN
         elif protocol_acceptance is ProtocolStatus.REJECTED:
             verdict = Verdict.NOT_CONFIRMED
-        elif self._matched:
+        elif self._matched and self._limit_time <= now:
             verdict = Verdict.CONFIRMED
         elif now < req.deadline:
             verdict = Verdict.PENDING
