@@ -503,6 +503,8 @@ class Adapter:
         self._clock = clock
         self._lock = asyncio.Lock()
         self._start_until: datetime | None = None
+        self._start_in_flight = False
+        self._start_sequence = 0
         self._future: dict[str, datetime] = {}
         self._connection_epoch: str | None = None
         self._identity: tuple[object, ...] | None = None
@@ -907,6 +909,13 @@ class Adapter:
         permission = self._permission()
         if permission is None:
             return Handoff.NOT_SENT
+        starting = action is Action.START and isinstance(self, OcppAdapter)
+        sequence = self._start_sequence
+        if starting and (
+            self._start_in_flight
+            or (self._start_until is not None and self._clock() < self._start_until)
+        ):
+            return Handoff.NOT_SENT
         address = None
         if id_tag is not None:
             if (
@@ -926,12 +935,8 @@ class Adapter:
                 # Manual control was disabled or the outlet was not handed over.
                 return Handoff.NOT_SENT
             reading = self.read()
-            if (
-                action is Action.START
-                and isinstance(self, OcppAdapter)
-                and self._start_until is not None
-                and self._clock() < self._start_until
-            ):
+            # A request queued before another start cannot outlive its reservation.
+            if starting and self._start_sequence != sequence:
                 return Handoff.NOT_SENT
             if reading.snapshot.context != context:
                 return Handoff.NOT_SENT
@@ -984,7 +989,9 @@ class Adapter:
                     return Handoff.NOT_SENT
             if permission != self._permission():
                 return Handoff.NOT_SENT
-            if action is Action.START and isinstance(self, OcppAdapter):
+            if starting:
+                self._start_in_flight = True
+                self._start_sequence += 1
                 # Reserve the attempt under the dispatch lock, including ambiguous
                 # service failures. Never retain the ID tag in the adapter.
                 self._start_until = self._clock() + timedelta(seconds=90)
@@ -995,6 +1002,9 @@ class Adapter:
             except Exception:
                 # A service error can occur after transmission. Never retry implicitly.
                 return Handoff.UNKNOWN
+            finally:
+                if starting:
+                    self._start_in_flight = False
             return Handoff.HA_COMPLETED
 
 

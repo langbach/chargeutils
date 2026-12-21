@@ -461,8 +461,11 @@ async def test_tag_requires_admin(hass, hass_read_only_user):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tag", ["123456", "001234", "Rejected"])
 async def test_tag_template_and_no_retry(hass, tag):
+    from pathlib import Path
+
+    import yaml
     from homeassistant.exceptions import HomeAssistantError
-    from homeassistant.helpers.template import Template
+    from homeassistant.setup import async_setup_component
 
     outlet, start = await tagged_outlet(hass)
     outlet.set_manual_armed(True)
@@ -474,15 +477,40 @@ async def test_tag_template_and_no_retry(hass, tag):
             raise HomeAssistantError("Rejected")
 
     hass.services.async_register("ocpp", "start_transaction", record)
-    data = Template(
-        """{{ {'outlet': 'button.garage_start_charging', 'id_tag': tags[car]} }}""",
-        hass,
-    ).async_render({"tags": {"Ford": tag}, "car": "Ford"})
     if tag == "Rejected":
         with pytest.raises(HomeAssistantError):
-            await start(data["id_tag"])
+            await start(tag)
     else:
-        await start(data["id_tag"])
+        guide = (
+            Path(__file__).resolve().parents[1] / "docs/home-assistant.md"
+        ).read_text()
+        example = (
+            guide.split("## One RFID tag per start")[-1]
+            .split("```yaml")[-1]
+            .split("```")[0]
+        )
+        actions = yaml.safe_load(example)
+        actions[0]["variables"]["tags"]["Ford"] = tag
+        button = next(
+            i.entity_id
+            for i in er.async_entries_for_config_entry(
+                er.async_get(hass), outlet.entry.entry_id
+            )
+            if i.translation_key == "start_charging"
+        )
+        actions[-1]["data"] = actions[-1]["data"].replace(
+            "button.garage_start_charging", button
+        )
+        hass.states.async_set("input_select.vehicle_at_garage", "Ford")
+        config = {
+            "alias": "Test RFID",
+            "triggers": [{"trigger": "event", "event_type": "start_test"}],
+            "actions": actions,
+        }
+        assert await async_setup_component(hass, "automation", {"automation": [config]})
+        await hass.async_block_till_done()
+        hass.bus.async_fire("start_test")
+        await hass.async_block_till_done()
     assert calls == [tag]
 
 

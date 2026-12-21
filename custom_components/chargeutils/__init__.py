@@ -734,7 +734,15 @@ class Outlet(DataUpdateCoordinator):
             # A refusal cannot interrupt a service call still in progress.
             if adapter is self.adapter and (
                 self._window is window
-                or (self._tagged_address is None and self._active_handoff is not None)
+                or (
+                    self._tagged_address is None
+                    and self._active_handoff is not None
+                    and not (
+                        self._window
+                        and self._window.request.action is Action.START
+                        and action is Action.START
+                    )
+                )
             ):
                 self._stop_observing()
                 self._last_dispatch = None

@@ -506,3 +506,34 @@ def test_two_queued_tags_only_send_one_start() -> None:
         assert [data["id_tag"] for _, _, data in ha.services.calls] == ["001"]
 
     asyncio.run(run())
+
+
+def test_slow_start_rejects_duplicate_even_after_deadline() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    async def run() -> None:
+        ha, adapter = waiting_car()
+        now = datetime.now(UTC)
+        adapter._clock = lambda: now
+        ctx = adapter.read().snapshot.context
+        ha.services.gate.clear()
+        first = asyncio.create_task(
+            adapter.dispatch(ctx, action=Action.START, id_tag="001")
+        )
+        await asyncio.sleep(0)
+        second = asyncio.create_task(
+            adapter.dispatch(ctx, action=Action.START, id_tag="002")
+        )
+        await asyncio.sleep(0)
+        now += timedelta(seconds=91)
+        third = asyncio.create_task(
+            adapter.dispatch(ctx, action=Action.START, id_tag="003")
+        )
+        await asyncio.sleep(0)
+        ha.services.gate.set()
+        assert await first is Handoff.HA_COMPLETED
+        assert await second is Handoff.NOT_SENT
+        assert await third is Handoff.NOT_SENT
+        assert len(ha.services.calls) == 1
+
+    asyncio.run(run())
