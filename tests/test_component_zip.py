@@ -2562,12 +2562,17 @@ def test_history_bound_checked_before_state_callbacks(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "prior",
+    ["Charging", "Faulted", "Reserved", "Unavailable", "SuspendedEV", "SuspendedEVSE"],
+)
 def test_delayed_preparing_retires_previous_session(
-    built_component: tuple[Path, Any],
+    built_component: tuple[Path, Any], prior: str
 ) -> None:
     async def run() -> None:
         h, o, _ = await armed_outlet(built_component[1])
         status = o.ids["status"]
+        h.states.set(status, prior)
         previous = h.states.require(status)
         h.states.set(status, "Occupied", fire=False)
         h.bus.fire(
@@ -2629,8 +2634,10 @@ def test_disconnect_retires_id_seen_only_in_queue(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("prior", ["Available", "Finishing"])
 def test_delayed_plug_event_preserves_active_session(
     built_component: tuple[Path, Any],
+    prior: str,
 ) -> None:
     async def run() -> None:
         h, o, _ = await armed_outlet(built_component[1])
@@ -2640,7 +2647,7 @@ def test_delayed_plug_event_preserves_active_session(
             "state_changed",
             {
                 "entity_id": status,
-                "old_state": FakeState(state="Available"),
+                "old_state": FakeState(state=prior),
                 "new_state": FakeState(state="Preparing"),
             },
         )
