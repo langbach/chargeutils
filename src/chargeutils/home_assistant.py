@@ -1001,6 +1001,7 @@ class OcppAdapter(Adapter):
         power_limit_required: bool = False,
         closed_sessions: frozenset[str] = frozenset(),
         on_session_closed: Callable[[str], None] | None = None,
+        on_disconnect: Callable[[], frozenset[str]] | None = None,
         clock: Callable[[], datetime] = _utcnow,
     ) -> None:
         _entity(status, "sensor")
@@ -1029,14 +1030,30 @@ class OcppAdapter(Adapter):
         self._last_session: str | None = None
         self._closed = set(closed_sessions)
         self._on_closed = on_session_closed
+        self._on_disconnect = on_disconnect
         self._overflow = False
         self._bound_targets: set[str] = set()
         self._last_phase: str | None = None
         self._last_generation: int | None = None
 
+    def observe_status(self, state: str, previous: str | None = None) -> None:
+        """Observe queued transitions even if the latest live state is newer."""
+        state = state.lower()
+        was_active = self._last_phase == "active" or (previous or "").lower() in (
+            "charging",
+            "occupied",
+            "suspendedev",
+            "suspendedevse",
+        )
+        if state in ("available", "finishing") or (state == "preparing" and was_active):
+            self.record_disconnect()
+            self._last_phase = state
+
     def record_disconnect(self, reported: str | None = None) -> None:
         """Invalidate the last profile even when the status callback was delayed."""
         self._connection_epoch = None
+        if self._on_disconnect is not None:
+            self._closed.update(self._on_disconnect())
         for tx in (self._last_session, reported):
             if not tx or tx in self._closed:
                 continue
