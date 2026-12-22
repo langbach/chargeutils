@@ -543,3 +543,24 @@ def test_round2_undated_snapshot() -> None:
     now += timedelta(seconds=4)
     snapshot = asyncio.run(adapter.snapshot(TARGET))
     assert judge(req, [snapshot], now=req.deadline) is Verdict.UNKNOWN
+
+
+def test_future_current_limit_requires_a_new_timestamp() -> None:
+    ha = FakeHA()
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    attrs = ha.states["sensor.current"].attributes
+    attrs["source_timestamp"] = (now + timedelta(seconds=1)).isoformat()
+    adapter = MatterAdapter(
+        ha,
+        TARGET,
+        plug="binary_sensor.plug",
+        supply="binary_sensor.enabled",
+        charging="binary_sensor.charging",
+        current_limit="sensor.current",
+        clock=lambda: now,
+    )
+    assert adapter.read().snapshot.limits[0].observed_at is None
+    now += timedelta(seconds=2)
+    assert adapter.read().snapshot.limits[0].observed_at is None
+    attrs["source_timestamp"] = now.isoformat()
+    assert adapter.read().snapshot.limits[0].observed_at == now
