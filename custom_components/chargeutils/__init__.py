@@ -501,7 +501,7 @@ class Outlet(DataUpdateCoordinator):
                 if state := event.data.get(key):
                     self._remember(state.attributes.get("transaction_id"))
         if self._tagged_address and source == self.ids.get("charge_control"):
-            return any(
+            if any(
                 not state
                 or state.state in ("unknown", "unavailable")
                 or state.attributes.get("restored")
@@ -513,7 +513,8 @@ class Outlet(DataUpdateCoordinator):
                 or type(state.attributes.get("conn_id")) is not int
                 or type(state.attributes.get("charger_generation")) is not int
                 for state in (reported, current)
-            )
+            ):
+                return True
         if source in (self.ids.get("status"), self.ids.get("plug")):
             if reported and isinstance(self.adapter, OcppAdapter):
                 previous = event.data.get("old_state")
