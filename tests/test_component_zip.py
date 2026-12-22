@@ -2117,6 +2117,8 @@ def test_watt_metadata_cannot_replace_operator_confirmation(
 @pytest.mark.parametrize(
     "change",
     [
+        "switch_transaction",
+        "switch_generation",
         "disconnect",
         "transaction",
         "generation",
@@ -2133,12 +2135,19 @@ def test_delayed_change_invalidates_queued_request(
 ) -> None:
     async def run() -> None:
         hass, outlet, _ = await armed_outlet(built_component[1])
+        switch = outlet.ids["charge_control"]
+        if change.startswith("switch_"):
+            hass.states.require(switch).attributes.update(
+                transaction_id=42, charger_generation=3
+            )
         hass.services.gate.clear()
         first = asyncio.create_task(outlet.async_request_power(6900))
         await asyncio.sleep(0)
         second = asyncio.create_task(outlet.async_request_power(5520))
         await asyncio.sleep(0)
         source = {
+            "switch_transaction": switch,
+            "switch_generation": switch,
             "disconnect": outlet.ids["status"],
             "restored_status": outlet.ids["status"],
             "restored": GUARD,
@@ -2146,11 +2155,11 @@ def test_delayed_change_invalidates_queued_request(
         }.get(change, POWER)
         current = hass.states.require(source)
         attrs = dict(current.attributes)
-        if change == "transaction":
+        if change in ("transaction", "switch_transaction"):
             attrs["transaction_id"] = 43
         elif change == "float_generation":
             attrs["charger_generation"] = 3.0
-        elif change == "generation":
+        elif change in ("generation", "switch_generation"):
             attrs["charger_generation"] = 4
         elif change in ("restored", "restored_status"):
             attrs["restored"] = True
@@ -2185,7 +2194,7 @@ def test_delayed_change_invalidates_queued_request(
         assert result.verdict.value == "context_changed"
         assert result.sent_watts == 6900 and result.sent_at is not None
         assert not outlet.manual_armed
-        if change == "transaction":
+        if change in ("transaction", "switch_transaction"):
             assert "43" in outlet._seen_sessions
 
     asyncio.run(run())

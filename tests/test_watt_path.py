@@ -395,7 +395,11 @@ def test_every_whole_watt_ceiling(phases: int, step: int) -> None:
     for ceiling in range(11042):
         if ceiling > limits.maximum_w:
             best = None
-        elif ceiling % (230 * phases) == 0 and limits.permits(ceiling):
+        elif (
+            ceiling >= 1380
+            and ceiling % (230 * phases) == 0
+            and (ceiling - 1380) % step == 0
+        ):
             best = ceiling
         assert (
             watt_limit_for_ceiling(ceiling, phases=phases, power_range=limits) == best

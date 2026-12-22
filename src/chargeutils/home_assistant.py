@@ -554,7 +554,7 @@ class Adapter:
             and self._current
         ):
             accepted = limit_kind is CurrentLimitKind.ACCEPTED_SESSION_LIMIT
-            observed_at = _limit_time(current, now)
+            observed_at = self._source_stamp("current", current, now)
             if accepted and observed_at is not None and observed_at < self._since:
                 observed_at = None
             observations.append(

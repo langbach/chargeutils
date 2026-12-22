@@ -507,6 +507,9 @@ class Outlet(DataUpdateCoordinator):
                 or reported.state != current.state
             )
         if source not in (
+            self.ids.get("charge_control")
+            if isinstance(self.adapter, OcppAdapter)
+            else None,
             self.ids.get("session_power"),
             self.ids.get("session_current"),
         ):
