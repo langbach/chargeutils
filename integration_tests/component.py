@@ -646,9 +646,27 @@ async def test_tagged_start_cannot_follow_two_delayed_sessions(hass):
     hass.services.async_register("ocpp", "start_transaction", accept)
     await start("001ABC")
     attrs = dict(hass.states.get("switch.control").attributes)
+    from homeassistant.core import Event
+
+    outlet.unsubscribe()
+    outlet.unsubscribe = None
+    pending = []
     for tx in ("43", "44"):
+        previous = hass.states.get("switch.control")
         hass.states.async_set("switch.control", "on", {**attrs, "transaction_id": tx})
+        pending.append(
+            Event(
+                "state_changed",
+                {
+                    "entity_id": "switch.control",
+                    "old_state": previous,
+                    "new_state": hass.states.get("switch.control"),
+                },
+            )
+        )
     hass.states.async_set("sensor.status", "Charging")
+    for event in pending:
+        outlet.refresh_states(event)
     await hass.async_block_till_done()
     assert outlet.last_record.verdict.value == "context_changed"
     assert outlet.last_record.bound_session_id is None
