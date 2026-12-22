@@ -2518,6 +2518,38 @@ def test_late_amp_profile(built_component: tuple[Path, Any]) -> None:
     asyncio.run(run())
 
 
+def test_duplicate_ordinary_start_keeps_first_transaction(
+    built_component: tuple[Path, Any],
+) -> None:
+    async def run() -> None:
+        c = built_component[1]
+        h, o, _ = await armed_outlet(c)
+        now = datetime.now(UTC)
+        o._clock = lambda: now
+        attrs = dict(h.states.require(POWER).attributes, transaction_id=43)
+        h.states.set(o.ids["session_current"], "unavailable")
+        h.states.set(POWER, "unavailable")
+        h.states.set(o.ids["status"], "Preparing")
+        h.states.set(o.ids["charge_control"], "off")
+        o.set_manual_armed(True)
+        first = await o.async_request_switch(c.Action.START)
+        assert first.state == "pending"
+        assert (await o.async_request_switch(c.Action.START)).state == "not_sent"
+        assert o.last_record is first
+        now += timedelta(seconds=1)
+        h.states.set(
+            o.ids["status"],
+            "Charging",
+            {"source_timestamp": now.isoformat()},
+            last_changed=now,
+        )
+        h.states.set(POWER, "6900", attrs, last_changed=now, last_updated=now)
+        assert o.last_record.state == "confirmed"
+        assert len(h.services.calls) == 1
+
+    asyncio.run(run())
+
+
 def test_history_bound_checked_before_state_callbacks(
     built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:

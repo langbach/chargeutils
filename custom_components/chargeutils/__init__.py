@@ -173,6 +173,7 @@ class Outlet(DataUpdateCoordinator):
         self._active_handoff: Handoff | None = None
         self._cancel_expiry = None
         self._window: ObservationWindow | None = None
+        self._tagged_address = None
         self._expired = False
         self._seen_sessions: set[str] = set()
         self._closed_sessions: set[str] = set()
@@ -257,7 +258,7 @@ class Outlet(DataUpdateCoordinator):
 
     def _remember_sources(self):
         # Even conflicting, partial and restored reports rule out a fresh ID.
-        for role in ("session_current", "session_power"):
+        for role in ("session_current", "session_power", "charge_control"):
             entity = self.ids.get(role)
             if entity and (state := self.hass.states.get(entity)):
                 self._remember(state.attributes.get("transaction_id"))
@@ -296,8 +297,9 @@ class Outlet(DataUpdateCoordinator):
             and not self.manual_configured
             and isinstance(saved, dict)
         ):
-            if isinstance(uid := saved.get("session_power"), str):
-                watched.setdefault("session_power", uid)
+            for role in ("session_power", "charge_control"):
+                if isinstance(uid := saved.get(role), str):
+                    watched.setdefault(role, uid)
         for role, uid in watched.items():
             item = registry.async_get(uid)
             if (
@@ -429,6 +431,7 @@ class Outlet(DataUpdateCoordinator):
             self._cancel_expiry = None
         self._active_handoff = None
         self._window = None
+        self._tagged_address = None
         self._expired = False
 
     def _evaluate(self, now):
@@ -493,6 +496,25 @@ class Outlet(DataUpdateCoordinator):
                 or bool(reported.attributes.get("restored"))
             )
         current = self.hass.states.get(source)
+        if source == self.ids.get("charge_control"):
+            for key in ("old_state", "new_state"):
+                if state := event.data.get(key):
+                    self._remember(state.attributes.get("transaction_id"))
+        if self._tagged_address and source == self.ids.get("charge_control"):
+            if any(
+                not state
+                or state.state in ("unknown", "unavailable")
+                or state.attributes.get("restored")
+                or tuple(
+                    state.attributes.get(k)
+                    for k in ("devid", "conn_id", "charger_generation")
+                )
+                != self._tagged_address
+                or type(state.attributes.get("conn_id")) is not int
+                or type(state.attributes.get("charger_generation")) is not int
+                for state in (reported, current)
+            ):
+                return True
         if source in (self.ids.get("status"), self.ids.get("plug")):
             if reported and isinstance(self.adapter, OcppAdapter):
                 previous = event.data.get("old_state")
@@ -610,6 +632,8 @@ class Outlet(DataUpdateCoordinator):
         self,
         kind: str,
         *,
+        id_tag=None,
+        valid_target=None,
         action: Action | None = None,
         ceiling_w: int | None = None,
         milliamps: int | None = None,
@@ -634,6 +658,7 @@ class Outlet(DataUpdateCoordinator):
             primary = self.spec.primary
             if (
                 adapter is not self.adapter
+                or (valid_target is not None and not valid_target())
                 or (action is not Action.STOP and self._history_full)
                 or not self._same_handover()
                 or self._resolve_guard(registry) != self._effective_guard
@@ -656,6 +681,8 @@ class Outlet(DataUpdateCoordinator):
                 baseline=sample_from_reading(before, for_action=action is not None),
             )
             window = self._window = ObservationWindow(request)
+            if id_tag is not None:
+                self._tagged_address = adapter._start_address()
             dispatched = self._last_dispatch = self.last_record = RequestRecord(
                 kind=kind,
                 operation=adapter.snapshot_type.operation_for(action).value
@@ -697,6 +724,7 @@ class Outlet(DataUpdateCoordinator):
                     action=action,
                     ma=milliamps,
                     ceiling_w=ceiling_w,
+                    id_tag=id_tag,
                     on_send=on_send,
                 )
             except asyncio.CancelledError:
@@ -721,7 +749,16 @@ class Outlet(DataUpdateCoordinator):
             )
             # A refusal cannot interrupt a service call still in progress.
             if adapter is self.adapter and (
-                self._window is window or self._active_handoff is not None
+                self._window is window
+                or (
+                    self._tagged_address is None
+                    and self._active_handoff is not None
+                    and not (
+                        self._window
+                        and self._window.request.action is Action.START
+                        and action is Action.START
+                    )
+                )
             ):
                 self._stop_observing()
                 self._last_dispatch = None
@@ -782,6 +819,13 @@ class OutletEntity(CoordinatorEntity):
 
 async def _async_reload_entry(hass, entry):
     await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_setup(hass, config):
+    from .tagged_start import register
+
+    register(hass)
+    return True
 
 
 async def async_setup_entry(hass, entry):

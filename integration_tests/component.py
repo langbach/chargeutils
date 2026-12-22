@@ -37,11 +37,14 @@ def add_sources(hass, backend, device, items):
     cfg = MockConfigEntry(domain=backend)
     cfg.add_to_hass(hass)
     dev = dr.async_get(hass).async_get_or_create(
-        config_entry_id=cfg.entry_id, identifiers={(backend, device)}, name=device
+        config_entry_id=cfg.entry_id,
+        identifiers={(backend, device + "-conn1" if backend == "ocpp" else device)},
+        name=device,
     )
     for name, value, attrs in items:
         domain, key = name.split(".")
         uid = {
+            "control": f"switch.ocpp.{device}.conn1.charge_control",
             "status": f"ocpp.{device}.conn1.status_connector.sensor",
             "watts": f"number.ocpp.{device}.conn1.session_power_limit",
             "limit": f"number.ocpp.{device}.conn1.session_current_limit",
@@ -331,3 +334,340 @@ async def test_manual_watt_handover(hass):
         await outlet.async_request_power(7000)
         assert len(calls) == 1
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def tagged_outlet(hass):
+    """Configure an idle OCPP outlet with a live generation and a handover."""
+    add_sources(
+        hass,
+        "ocpp",
+        "garage",
+        [
+            ("sensor.status", "Preparing", {}),
+            (
+                "switch.control",
+                "off",
+                {
+                    "devid": "garage",
+                    "conn_id": 1,
+                    "charger_generation": 1,
+                    "transaction_id": None,
+                },
+            ),
+        ],
+    )
+    registry = er.async_get(hass)
+    guard = registry.async_get_or_create(
+        "input_boolean", "input_boolean", "handover", suggested_object_id="handover"
+    )
+    hass.states.async_set(guard.entity_id, "on")
+    form = await begin(hass, "ocpp")
+    submit = hass.config_entries.flow.async_configure
+    result = await submit(form["flow_id"], {"status": "sensor.status"})
+    await hass.async_block_till_done()
+    entry = result["result"]
+    options = hass.config_entries.options
+    form = await options.async_init(entry.entry_id)
+    result = await options.async_configure(
+        form["flow_id"],
+        {
+            "manual_enabled": True,
+            "manual_guard": guard.entity_id,
+            "charge_control": "switch.control",
+        },
+    )
+    assert result["type"] == "create_entry", result
+    await hass.async_block_till_done()
+    buttons = {
+        i.translation_key: i.entity_id
+        for i in er.async_entries_for_config_entry(registry, entry.entry_id)
+        if i.domain == "button"
+    }
+
+    async def start(tag, button="start_charging", context=None):
+        await hass.services.async_call(
+            "chargeutils",
+            "start_transaction",
+            {"outlet": buttons[button], "id_tag": tag},
+            context=context,
+            blocking=True,
+        )
+
+    return entry.runtime_data, start
+
+
+@pytest.mark.asyncio
+async def test_tagged_start(hass):
+    """Keep tag selection per call and preserve the ordinary button path."""
+    from homeassistant.exceptions import HomeAssistantError
+
+    outlet, start = await tagged_outlet(hass)
+    calls = []
+
+    async def record(call):
+        calls.append((call.domain, call.service, dict(call.data)))
+        if call.data.get("id_tag") == "Rejected":
+            raise HomeAssistantError("Rejected")
+
+    hass.services.async_register("ocpp", "start_transaction", record)
+    hass.services.async_register("switch", "turn_on", record)
+    with pytest.raises(HomeAssistantError):
+        await start("001")
+    outlet.set_manual_armed(True)
+    with pytest.raises(HomeAssistantError):
+        await start("001", "stop_charging")
+    with pytest.raises(HomeAssistantError):
+        await start(" 001")
+    assert not calls
+    import asyncio
+
+    results = await asyncio.gather(
+        start("001ABC"), start("002ABC"), return_exceptions=True
+    )
+    assert results[0] is None
+    assert isinstance(results[1], HomeAssistantError)
+    first = outlet._window
+    assert first is not None
+    with pytest.raises(HomeAssistantError):
+        await start("003ABC")
+    assert outlet._window is first
+    assert "001ABC" not in str(outlet.last_record.as_attributes())
+    assert calls == [
+        (
+            "ocpp",
+            "start_transaction",
+            {"devid": "garage", "conn_id": 1, "id_tag": "001ABC"},
+        )
+    ]
+    hass.states.async_set("input_boolean.handover", "off")
+    await hass.async_block_till_done()
+    with pytest.raises(HomeAssistantError):
+        await start("001")
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_tag_requires_admin(hass, hass_read_only_user):
+    from homeassistant.core import Context
+    from homeassistant.exceptions import Unauthorized
+
+    outlet, start = await tagged_outlet(hass)
+    outlet.set_manual_armed(True)
+    with pytest.raises(Unauthorized):
+        await start("123456", context=Context(user_id=hass_read_only_user.id))
+    assert outlet.last_record is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tag", ["123456", "001234", "Rejected"])
+async def test_tag_template_and_no_retry(hass, tag):
+    from pathlib import Path
+
+    import yaml
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.setup import async_setup_component
+
+    outlet, start = await tagged_outlet(hass)
+    outlet.set_manual_armed(True)
+    calls = []
+
+    async def record(call):
+        calls.append(call.data["id_tag"])
+        if tag == "Rejected":
+            raise HomeAssistantError("Rejected")
+
+    hass.services.async_register("ocpp", "start_transaction", record)
+    if tag == "Rejected":
+        with pytest.raises(HomeAssistantError):
+            await start(tag)
+    else:
+        guide = (
+            Path(__file__).resolve().parents[1] / "docs/home-assistant.md"
+        ).read_text()
+        example = (
+            guide.split("## One RFID tag per start")[-1]
+            .split("```yaml")[-1]
+            .split("```")[0]
+        )
+        actions = yaml.safe_load(example)
+        actions[0]["variables"]["tags"]["Ford"] = tag
+        button = next(
+            i.entity_id
+            for i in er.async_entries_for_config_entry(
+                er.async_get(hass), outlet.entry.entry_id
+            )
+            if i.translation_key == "start_charging"
+        )
+        actions[-1]["data"] = actions[-1]["data"].replace(
+            "button.garage_start_charging", button
+        )
+        hass.states.async_set("input_select.vehicle_at_garage", "Ford")
+        config = {
+            "alias": "Test RFID",
+            "triggers": [{"trigger": "event", "event_type": "start_test"}],
+            "actions": actions,
+        }
+        assert await async_setup_component(hass, "automation", {"automation": [config]})
+        await hass.async_block_till_done()
+        hass.bus.async_fire("start_test")
+        await hass.async_block_till_done()
+    assert calls == [tag]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"transaction_id": "42"},
+        {"charger_generation": False},
+        {"devid": "neighbour"},
+        {"devid": "garage.conn1"},
+        {"conn_id": 2},
+        {"restored": True},
+        {},
+    ],
+)
+async def test_tagged_start_requires_live_matching_target(hass, change):
+    """Refuse an old OCPP version, a different port or an already active session."""
+    from homeassistant.exceptions import HomeAssistantError
+
+    outlet, start = await tagged_outlet(hass)
+    calls = []
+
+    async def record(call):
+        calls.append(call)
+
+    hass.services.async_register("ocpp", "start_transaction", record)
+    hass.services.async_register("switch", "turn_on", record)
+    attrs = dict(hass.states.get("switch.control").attributes)
+    hass.states.async_set(
+        "switch.control", "off", {**attrs, **change} if change else {}
+    )
+    await hass.async_block_till_done()
+    outlet.set_manual_armed(True)
+    with pytest.raises(HomeAssistantError):
+        await start("001ABC")
+    assert not calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["button", "connector_round_trip"])
+async def test_tagged_start_while_button_changes(hass, change):
+    """A queued request must stop when its button becomes unavailable."""
+    import asyncio
+
+    from homeassistant.exceptions import HomeAssistantError
+
+    outlet, start = await tagged_outlet(hass)
+    outlet.set_manual_armed(True)
+    calls = []
+
+    async def record(call):
+        calls.append(call)
+
+    hass.services.async_register("ocpp", "start_transaction", record)
+    button = next(
+        i.entity_id
+        for i in er.async_entries_for_config_entry(
+            er.async_get(hass), outlet.entry.entry_id
+        )
+        if i.translation_key == "start_charging"
+    )
+    async with outlet.adapter._lock:
+        task = asyncio.create_task(start("001ABC"))
+        await asyncio.sleep(0)
+        if change == "button":
+            hass.states.async_set(button, "unavailable")
+        else:
+            attrs = dict(hass.states.get("switch.control").attributes)
+            hass.states.async_set("switch.control", "off", {**attrs, "conn_id": 2})
+            hass.states.async_set("switch.control", "off", attrs)
+    with pytest.raises(HomeAssistantError):
+        await task
+    assert not calls
+
+
+@pytest.mark.asyncio
+async def test_missing_transaction_key_preserves_observation(hass):
+    from homeassistant.exceptions import HomeAssistantError
+
+    outlet, start = await tagged_outlet(hass)
+    outlet.set_manual_armed(True)
+    calls = []
+
+    async def record(call):
+        calls.append(call)
+
+    hass.services.async_register("ocpp", "start_transaction", record)
+    await start("001ABC")
+    first = outlet._window
+    assert first is not None
+    attrs = dict(hass.states.get("switch.control").attributes)
+    del attrs["transaction_id"]
+    hass.states.async_set("switch.control", "off", attrs)
+    with pytest.raises(HomeAssistantError):
+        await start("002ABC")
+    from custom_components.chargeutils.lib.model import Action
+
+    await outlet.async_request_switch(Action.STOP)
+    assert outlet._window is first
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_tagged_start_cannot_follow_another_connector(hass):
+    outlet, start = await tagged_outlet(hass)
+    outlet.set_manual_armed(True)
+
+    async def accept(call):
+        return None
+
+    hass.services.async_register("ocpp", "start_transaction", accept)
+    await start("001ABC")
+    attrs = dict(hass.states.get("switch.control").attributes)
+    hass.states.async_set(
+        "switch.control", "on", {**attrs, "conn_id": 2, "transaction_id": "93"}
+    )
+    await hass.async_block_till_done()
+    assert not outlet.manual_armed
+    assert outlet.last_record.bound_session_id is None
+    assert outlet.last_record.verdict.value == "context_changed"
+
+
+@pytest.mark.asyncio
+async def test_tagged_start_cannot_follow_two_delayed_sessions(hass):
+    """Two pending transaction events cannot prove which start succeeded."""
+    outlet, start = await tagged_outlet(hass)
+    outlet.set_manual_armed(True)
+
+    async def accept(call):
+        return None
+
+    hass.services.async_register("ocpp", "start_transaction", accept)
+    await start("001ABC")
+    attrs = dict(hass.states.get("switch.control").attributes)
+    from homeassistant.core import Event
+
+    outlet.unsubscribe()
+    outlet.unsubscribe = None
+    pending = []
+    for tx in ("43", "44"):
+        previous = hass.states.get("switch.control")
+        hass.states.async_set("switch.control", "on", {**attrs, "transaction_id": tx})
+        pending.append(
+            Event(
+                "state_changed",
+                {
+                    "entity_id": "switch.control",
+                    "old_state": previous,
+                    "new_state": hass.states.get("switch.control"),
+                },
+            )
+        )
+    hass.states.async_set("sensor.status", "Charging")
+    for event in pending:
+        outlet.refresh_states(event)
+    await hass.async_block_till_done()
+    assert outlet.last_record.verdict.value == "context_changed"
+    assert outlet.last_record.bound_session_id is None
+    assert not outlet.manual_armed

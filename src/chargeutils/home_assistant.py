@@ -6,7 +6,7 @@ import asyncio
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, DecimalException
 from enum import StrEnum
 from typing import Protocol
@@ -502,6 +502,9 @@ class Adapter:
         self.set_manual(allow_manual)
         self._clock = clock
         self._lock = asyncio.Lock()
+        self._start_until: datetime | None = None
+        self._start_in_flight = False
+        self._start_sequence = 0
         self._future: dict[str, datetime] = {}
         self._connection_epoch: str | None = None
         self._identity: tuple[object, ...] | None = None
@@ -866,6 +869,30 @@ class Adapter:
             raise ValueError("Expected start or stop")
         return await self.dispatch(context, action=action)
 
+    def _start_address(self) -> tuple[str, int, int] | None:
+        """Read a one-shot address from the bound switch, never from the caller."""
+        switch = self._get(self._switch)
+        if not switch or switch.state != "off":
+            return None
+        attrs = switch.attributes
+        cpid, port, generation = (
+            attrs.get("devid"),
+            attrs.get("conn_id"),
+            attrs.get("charger_generation"),
+        )
+        if (
+            attrs.get("transaction_id", False) is not None
+            or not isinstance(cpid, str)
+            or not cpid
+            or cpid.strip() != cpid
+            or type(port) is not int
+            or port < 1
+            or type(generation) is not int
+            or generation < 0
+        ):
+            return None
+        return cpid, port, generation
+
     async def dispatch(
         self,
         context: Context,
@@ -873,6 +900,7 @@ class Adapter:
         action: Action | None = None,
         ma: int | None = None,
         ceiling_w: int | None = None,
+        id_tag: str | None = None,
         on_send: Callable[[Reading, int | None, datetime], None] | None = None,
     ) -> Handoff:
         """Register the actual setpoint and baseline synchronously under the lock."""
@@ -881,6 +909,27 @@ class Adapter:
         permission = self._permission()
         if permission is None:
             return Handoff.NOT_SENT
+        starting = action is Action.START and isinstance(self, OcppAdapter)
+        sequence = self._start_sequence
+        if starting and (
+            self._start_in_flight
+            or (self._start_until is not None and self._clock() < self._start_until)
+        ):
+            return Handoff.NOT_SENT
+        address = None
+        if id_tag is not None:
+            if (
+                action is not Action.START
+                or not isinstance(self, OcppAdapter)
+                or not isinstance(id_tag, str)
+                or not 1 <= len(id_tag) <= 20
+                or not id_tag.isprintable()
+                or id_tag.strip() != id_tag
+            ):
+                return Handoff.NOT_SENT
+            address = self._start_address()
+            if address is None:
+                return Handoff.NOT_SENT
         # A request without an eligible target must never wait for a profile
         # to become writable. Recheck all mutable constraints after queueing.
         initial = self.read()
@@ -905,6 +954,9 @@ class Adapter:
                 # Manual control was disabled or the outlet was not handed over.
                 return Handoff.NOT_SENT
             reading = self.read()
+            # A request queued before another start cannot outlive its reservation.
+            if starting and self._start_sequence != sequence:
+                return Handoff.NOT_SENT
             if reading.snapshot.context != context:
                 return Handoff.NOT_SENT
             watts = None
@@ -934,12 +986,21 @@ class Adapter:
                     "turn_on" if action is Action.START else "turn_off",
                 )
                 data = {"entity_id": self._switch}
+            if address is not None:
+                if (
+                    self._start_address() != address
+                    or reading.charger_generation is None
+                ):
+                    return Handoff.NOT_SENT
+                domain, service = "ocpp", "start_transaction"
+                data = {"devid": address[0], "conn_id": address[1], "id_tag": id_tag}
             if on_send is not None:
                 on_send(reading, watts, self._clock())
                 # A public callback can synchronously change HA state.
                 live = self.read()
                 if (
-                    live.snapshot.context != context
+                    (address is not None and self._start_address() != address)
+                    or live.snapshot.context != context
                     or live.adjustable_current != reading.adjustable_current
                     or live.adjustable_power != reading.adjustable_power
                     or live.snapshot.capabilities != reading.snapshot.capabilities
@@ -947,6 +1008,12 @@ class Adapter:
                     return Handoff.NOT_SENT
             if permission != self._permission():
                 return Handoff.NOT_SENT
+            if starting:
+                self._start_in_flight = True
+                self._start_sequence += 1
+                # Reserve the attempt under the dispatch lock, including ambiguous
+                # service failures. Never retain the ID tag in the adapter.
+                self._start_until = self._clock() + timedelta(seconds=90)
             try:
                 await self._hass.services.async_call(
                     domain, service, data, blocking=True
@@ -954,6 +1021,9 @@ class Adapter:
             except Exception:
                 # A service error can occur after transmission. Never retry implicitly.
                 return Handoff.UNKNOWN
+            finally:
+                if starting:
+                    self._start_in_flight = False
             return Handoff.HA_COMPLETED
 
 
@@ -1027,7 +1097,7 @@ class OcppAdapter(Adapter):
         if any(binding.entity_id == status for binding in self._limit_sensors):
             raise ValueError("Connector status cannot be a limit source")
         self._status = status
-        self._last_session: str | None = None
+        self._observed_sessions: set[str] = set()
         self._closed = set(closed_sessions)
         self._on_closed = on_session_closed
         self._on_disconnect = on_disconnect
@@ -1059,9 +1129,10 @@ class OcppAdapter(Adapter):
     def record_disconnect(self, reported: str | None = None) -> None:
         """Invalidate the last profile even when the status callback was delayed."""
         self._connection_epoch = None
+        self._start_until = None
         if self._on_disconnect is not None:
             self._closed.update(self._on_disconnect())
-        for tx in (self._last_session, reported):
+        for tx in (*self._observed_sessions, reported):
             if not tx or tx in self._closed:
                 continue
             if len(self._closed) >= 4096 or len(tx) > 128:
@@ -1070,7 +1141,7 @@ class OcppAdapter(Adapter):
                 self._closed.add(tx)
             if self._on_closed:
                 self._on_closed(tx)
-        self._last_session = None
+        self._observed_sessions.clear()
 
     def _track_connection(
         self, state: str, generation: int | None, conflict: bool
@@ -1128,6 +1199,37 @@ class OcppAdapter(Adapter):
             session, generation = pwr_session, pwr_gen
         else:
             session, generation = cur_session, cur_gen
+        # Keep the generation through Preparing -> Charging while session
+        # limit entities are unavailable. A conflicting source cannot grant control.
+        control = self._get(self._switch)
+        switch_tx, switch_gen, switch_meta, switch_bad = _ocpp_session_meta(control)
+        fallback = False
+        if switch_meta and control is not None:
+            attrs = control.attributes
+            if switch_bad or (
+                generation is not None
+                and "charger_generation" in attrs
+                and generation != switch_gen
+            ):
+                meta_conflict = True
+            elif not (cur_meta or pwr_meta) or (
+                session is None
+                and generation == switch_gen
+                and not any(
+                    state is not None and "transaction_id" in state.attributes
+                    for state in (number, power_num)
+                    if _value(state) is not None
+                )
+            ):
+                if type(switch_gen) is int:
+                    fallback = True
+                    session, generation = switch_tx, switch_gen
+                elif switch_tx is not None:
+                    meta_conflict = True
+            elif "transaction_id" in attrs and session != switch_tx:
+                meta_conflict = True
+            elif session is not None and session == switch_tx and generation is None:
+                generation = switch_gen
         active = state in ("charging", "suspendedev", "suspendedevse")
         connected = (
             True
@@ -1158,8 +1260,9 @@ class OcppAdapter(Adapter):
             if "source_timestamp" in item.attributes
             else _state_updated_at(item)
             for channel, item, present in (
-                ("current", number, cur_meta),
-                ("power_limit", power_num, pwr_meta),
+                ("current", number, cur_session == session),
+                ("power_limit", power_num, pwr_session == session),
+                ("switch", control, fallback),
             )
             if session is not None and present and item is not None
         ]
@@ -1172,12 +1275,17 @@ class OcppAdapter(Adapter):
         valid_gen = generation if type(generation) is int and generation >= 0 else None
         # Status may advance before the numbers clear their old TxProfile.
         if state in ("available", "finishing"):
-            for reported in (cur_session, pwr_session):
+            for reported in (cur_session, pwr_session, switch_tx):
                 self.record_disconnect(reported)
         elif state == "preparing" and self._last_phase == "active":
             self.record_disconnect()
-        elif connected and session is not None:
-            self._last_session = session
+        if connected or state == "preparing":
+            for tx in (cur_session, pwr_session, switch_tx):
+                if tx and tx not in self._observed_sessions:
+                    if len(tx) > 128 or len(self._observed_sessions) >= 4096:
+                        self._overflow = True
+                    else:
+                        self._observed_sessions.add(tx)
         if session in self._closed or self._overflow:
             meta_conflict = True
             transaction_at = None
@@ -1193,14 +1301,14 @@ class OcppAdapter(Adapter):
         # Shared context detects conflicts. Each target must prove membership itself.
         current_bound = (
             bound
-            and cur_meta
+            and cur_session == session
             and type(cur_gen) is int
             and not cur_attrs.get("restored")
             and not _invalid_purpose(number)
         )
         power_bound = (
             bound
-            and pwr_meta
+            and pwr_session == session
             and not pwr_attrs.get("restored")
             and type(pwr_gen) is int
             and not _invalid_purpose(power_num, required=True)
