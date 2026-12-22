@@ -18,7 +18,7 @@ class OutletSources:
     primary: str
     domains: dict[str, tuple[str, ...]]
     flags: dict[str, str]
-    current_role: str
+    currents: dict[str, str]
     required: frozenset[str] = frozenset()
 
 
@@ -31,7 +31,7 @@ SOURCES = {
             "power": ("sensor",),
         },
         flags={"connected": "status", "charging": "status"},
-        current_role="session_current",
+        currents={"session_current": "current_limit"},
     ),
     "matter": OutletSources(
         "plug",
@@ -43,12 +43,19 @@ SOURCES = {
             "power": ("sensor",),
         },
         flags={"connected": "plug", "charging": "charging", "enabled": "supply"},
-        current_role="current_limit",
+        currents={"current_limit": "current_limit"},
         required=frozenset({"supply", "charging"}),
     ),
 }
 
+CONTROL_DOMAINS = {
+    "ocpp": {"charge_control": ("switch",), "session_power": ("number",)},
+    "matter": {"charge_control": ("switch",), "power_limit": ("number",)},
+}
+
 MATTER_KEYS = {
+    "power_limit": "evse_user_max_charge_power",
+    "charge_control": "evse_charging_switch",
     "plug": "evse_plug_state",
     "charging": "evse_charging_status",
     "supply": "evse_supply_state",
@@ -63,7 +70,10 @@ def matches(item: RegistrySource, role: str, primary: RegistrySource) -> bool:
         spec is None
         or item.platform != primary.platform
         or primary.domain not in spec.domains[spec.primary]
-        or item.domain not in spec.domains.get(role, ())
+        or item.domain
+        not in spec.domains.get(
+            role, CONTROL_DOMAINS.get(item.platform, {}).get(role, ())
+        )
     ):
         return False
     if item.platform == "ocpp":
@@ -71,11 +81,17 @@ def matches(item: RegistrySource, role: str, primary: RegistrySource) -> bool:
         if not primary.unique_id.endswith(suffix):
             return False
         prefix = primary.unique_id.removesuffix(suffix)
-        return item.unique_id == {
-            "status": primary.unique_id,
-            "session_current": f"number.{prefix}.session_current_limit",
-            "power": f"{prefix}.power_active_import.sensor",
+        allowed = {
+            "status": (primary.unique_id,),
+            "session_current": (f"number.{prefix}.session_current_limit",),
+            "session_power": (f"number.{prefix}.session_power_limit",),
+            "power": (f"{prefix}.power_active_import.sensor",),
+            "charge_control": (
+                f"switch.{prefix}.charge_control",
+                f"{prefix}.charge_control.switch",
+            ),
         }.get(role)
+        return allowed is not None and item.unique_id in allowed
     if primary.translation_key != MATTER_KEYS["plug"]:
         return False
     if role == "power":

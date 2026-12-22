@@ -11,6 +11,11 @@ charging. Both can use the same dashboard layout and alert logic.
 and keep your existing controller. The release only reads HA entities.
 It sends no start, stop or limit commands.
 
+The draft in [PR #2](https://github.com/langbach/chargeutils/pull/2) adds
+opt-in manual control for testing. It requires an
+independent handover entity and explicit arming after every reload or loss
+of permission. The CLI uses simulated chargers exclusively.
+
 | What do you want to check? | Example |
 | --- | --- |
 | The car stayed idle during a planned window | [EV Smart Charging notification](docs/examples.md#1-check-a-planned-window) |
@@ -94,8 +99,7 @@ flowchart TB
 
 Choose one active control path per charger. The controller resolves user
 intent and budgets. The backend owns the connection, queue and final checks.
-The read-only prototype groups standard sensors and binary sensors on one
-device per outlet. The diagram shows the proposed control path for future work.
+Each outlet exposes its own sensors. Optional manual controls use the selected backend's existing entities.
 
 ## Read the draft
 
@@ -111,6 +115,7 @@ device per outlet. The diagram shows the proposed control path for future work.
 3. **Home Assistant** — [OCPP and Matter adapters](src/chargeutils/home_assistant.py) with a [shared HA Core test](integration_tests/ha_core.py).
 4. **Energy management** — [one decision and feedback cycle](src/chargeutils/energy.py) with three input formats.
 5. **Read-only HA integration** — [install and verify one outlet](docs/installation.md).
+6. **Manual controls** — [verify hand-over and observed effects](docs/physical-test.md).
 
 ## Open discussions
 

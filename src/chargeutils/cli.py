@@ -79,6 +79,7 @@ def _snapshot_v1(state: Snapshot) -> Document:
     """Preserve the snapshot fields accepted by existing v1 clients."""
     data = asdict(state)
     data.pop("current_limit_kind")
+    data.pop("limits")
     return data
 
 

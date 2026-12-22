@@ -6,3 +6,8 @@ __pycache__/
 .ruff_cache/
 build/
 dist/
+
+.coverage
+.coverage.*
+coverage.xml
+offline.xml

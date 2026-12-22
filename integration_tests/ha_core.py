@@ -34,6 +34,7 @@ async def exercise(hass: HomeAssistant, backend: str) -> None:
     hass.services.async_register("switch", "turn_off", record)
     target = Target("garage", "1")
     hass.states.async_set("switch.control", "on")
+    hass.states.async_set("input_boolean.manual", "on")
     attrs = {"min": 6, "max": 16, "step": 1, "unit_of_measurement": "A"}
     if backend == "ocpp":
         hass.states.async_set("sensor.status", "Charging")
@@ -54,6 +55,8 @@ async def exercise(hass: HomeAssistant, backend: str) -> None:
             session_current="number.limit",
             charge_control="switch.control",
             allow_manual=True,
+            manual_guard="input_boolean.manual",
+            profile_type="A",
         )
     else:
         for key in ("plug", "charging", "supply"):
@@ -69,6 +72,8 @@ async def exercise(hass: HomeAssistant, backend: str) -> None:
             current_limit=current,
             charge_control="switch.control",
             allow_manual=True,
+            manual_guard="input_boolean.manual",
+            profile_type="A",
         )
 
     before = await adapter.snapshot(target)

@@ -1,7 +1,7 @@
 # Home Assistant adapters
 
-For the read-only UI, see [Install the custom integration](installation.md).
-The optional manual methods below are available only in the Python library.
+For the UI and per-outlet hand-over, see [Install the custom integration](installation.md).
+The integration calls the library methods below when you enable manual controls.
 
 These are Python adapters for a host integration running on the Home Assistant
 event loop. They use `hass.states.get` and, with explicit opt-in,
@@ -67,7 +67,7 @@ cannot establish the age of the underlying sample.
 
 By default, both manual request methods return `Handoff.NOT_SENT`.
 For a user-operated control, explicitly pass `allow_manual=True` to the
-constructor. Check the entity mapping first. A request can affect a real
+constructor and name a hand-over entity. Check the entity mapping first. A request can affect a real
 charger when the host connects to real devices.
 
 ```python
@@ -79,9 +79,28 @@ async def request_ten_amps(adapter):
     return await adapter.request_current(reading.snapshot.context, 10_000)
 ```
 
+- Also pass `manual_guard="input_boolean.<name>"` (`binary_sensor` or `switch`
+  work too). It is required: without a guard nothing is sent. A request is sent
+  only while that entity is live (not restored) and exactly `on`, checked
+  before queueing and again under the lock. The guard cannot enable writes
+  by itself. See [the physical test](physical-test.md).
+- `chargeutils.verify.assess` and `judge` classify later readings against a
+  `Request`, keeping HA reply, protocol acceptance, offered limit and measured
+  power apart. Re-reading the same old value is not evidence. A legitimate
+  new session created by `Action.START` is bound unambiguously before
+  confirming; reconnects and reused transaction IDs report `context_changed`.
 - `request_current` takes positive integer milliamps. It checks HA's current
   min, max and step, converts to the entity's A or mA unit and calls
-  `number.set_value`. No implicit phase or voltage assumptions.
+  `number.set_value`. Set `profile_type="A"` or provide an explicit live A
+  profile declaration. The display unit alone cannot enable current writes.
+  Missing, conflicting or W-only profiles block current writes.
+- `request_power(context, ceiling_w)` and `request_power_for_amps(context, amps)`
+  provide an explicit W path (`W = A × phases × 230`) that floors to whole-amp
+  steps without ever exceeding the requested ceiling. OCPP requires a session
+  W number with explicit `TxProfile` metadata. Matter has no OCPP profile
+  metadata. Only map a Matter number if you have independently verified its
+  scope and reset behavior. Never map a station maximum. Both paths refuse when
+  `phases` (`1` or `3`) or `profile_type` (`"W"`) is unknown.
 - `request_switch(context, Action.START)` and `Action.STOP` target the
   configured charge control switch. Check `snapshot.capabilities.actions`
   for currently available switch operations. These describe device capabilities
@@ -100,8 +119,17 @@ async def request_ten_amps(adapter):
 **[lbbrhzn/ocpp v0.15.0](https://github.com/lbbrhzn/ocpp/blob/v0.15.0/custom_components/ocpp/number.py)**
 uses a connector's Session Current Limit. The adapter reads `confirmed_current`
 instead of the optimistic slider position. It requires a transaction and
-charger generation to write that number. Keep station Maximum Current,
-default profiles and availability switches out of the mapping. The adapter
+charger generation on that number. The session power number must supply
+its own transaction, generation and explicit `TxProfile` purpose. Each OCPP
+confirmation attribute needs a fresh `source_timestamp` to count as evidence.
+A meter needs its own source time. For a state value such as Matter current
+or charging status, a change from the baseline can use `last_changed` when
+there is no source timestamp. An attribute-only update cannot establish this.
+The component observes from dispatch through the 90-second deadline, including
+events during the service call. It retains a bounded summary per request.
+
+Keep station Maximum Current, default profiles and availability switches out
+of the mapping. The adapter
 never falls back to the station-wide [managed charge rate](https://github.com/lbbrhzn/ocpp/blob/v0.15.0/custom_components/ocpp/services.yaml).
 
 **[Matter in HA Core 2026.12.2](https://github.com/home-assistant/core/blob/2026.12.2/homeassistant/components/matter/sensor.py#L1868-L1878)**
@@ -111,6 +139,29 @@ Start is disabled by default because the [2026.12.2 switch](https://github.com/h
 requests a zero maximum. Set `start_supported=True` only after verifying the
 [fix](https://github.com/home-assistant/core/pull/198668) on the installed host.
 No discharge control is provided.
+
+## Switch operations and evidence
+
+Use `adapter.request_operation(context, operation)` for explicit intent.
+`request_switch`, existing button IDs and the simulator keep their original
+start/stop names. The last manual request exposes `operation` on dispatch.
+
+| Adapter | Start | Stop | Evidence |
+| --- | --- | --- | --- |
+| Matter | `ENABLE_CHARGING` | `DISABLE_CHARGING` | Fresh supply permission from the bound outlet |
+| OCPP | `START_TRANSACTION` | `STOP_TRANSACTION` | A fresh new transaction on the same connection, or explicit evidence that the original transaction ended |
+
+An operation for the wrong adapter returns `NOT_SENT`. The usual handover
+and manual control checks still apply. A car can draw zero watts after a
+successful start. A pause can leave the transaction open.
+
+The current HA adapter cannot infer a confirmed OCPP stop from status alone.
+Expect `unknown` at timeout or `context_changed` when identity is lost.
+A backend with a trusted end event can call
+`ObservationWindow.observe_transaction_end` with the original context,
+event timestamp and receipt timestamp. Never derive such an event from a
+missing entity, zero power, a switch change or a transaction ID alone.
+Check the charger before retrying an inconclusive command.
 
 ## Reproduce the HA Core checks
 
@@ -126,3 +177,38 @@ state machine and service registry, registers recording handlers and supplies
 synthetic states. It exercises OCPP, read-only Matter and a prospective
 writable Matter number. It does not load either device integration or send
 commands to hardware.
+
+### Manual control and session identity
+
+Enable manual control only after the handover guard is live. If the guard
+changes or disappears, explicitly rearm control. Watt requests also require a
+configured watt profile. An unsent request cannot be confirmed by a state change.
+
+For OCPP, Chargeutils keeps transaction IDs from both session sources in
+Home Assistant storage per config entry, including IDs from conflicting
+reports. Closed IDs are also retained to reject stale profiles. A reused ID cannot confirm a new start. The history survives normal
+restarts and reloads. A sudden power loss can interrupt a pending save.
+Removing the entry deletes its history. Manual permission is never restored.
+
+Tracking also runs in read-only mode to prevent replay after enabling control.
+IDs are stored in clear text. Users with access to the last manual request
+can read its bound transaction ID. Restrict access to HA, its storage and
+backups. Exclude the sensor from Recorder if its history is unnecessary.
+Removing the entry does not erase Recorder history or backups. Apply your
+retention policy separately to both.
+
+A disconnect retires every outstanding ID, including values seen only
+in queued events or restored from a prior run. A delayed transition from
+active charging to Preparing also retires the previous session. The adapter
+checks the live transaction sources both before queueing and at dispatch.
+
+The history holds up to 4,096 distinct IDs of at most 128 characters each.
+If a new ID exceeds either limit or the stored data has an invalid structure,
+manual starts and limit changes are blocked (`session_history_full`). Monitoring and stop
+requests remain available under their usual conditions.
+
+For direct Python use, pass the pre-dispatch reading as
+`baseline=sample_from_reading(before, for_action=True)` for START.
+A new OCPP transaction alone cannot prove continuity. After observing a
+disconnect, the adapter rejects the previous session's profile even if the
+number entity still reports it when the next vehicle connects.

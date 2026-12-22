@@ -43,6 +43,7 @@ def add_sources(hass, backend, device, items):
         domain, key = name.split(".")
         uid = {
             "status": f"ocpp.{device}.conn1.status_connector.sensor",
+            "watts": f"number.ocpp.{device}.conn1.session_power_limit",
             "limit": f"number.ocpp.{device}.conn1.session_current_limit",
             "power": f"ocpp.{device}.conn1.power_active_import.sensor",
             "other": f"ocpp.{device}.conn1.power_active_import.sensor",
@@ -229,3 +230,104 @@ async def test_matter_needs_both_signals(hass, only_signal):
     )
     assert result["type"] == "abort"
     assert result["reason"] == "missing_matter"
+
+
+@pytest.mark.asyncio
+async def test_manual_watt_handover(hass):
+    """Use real HA settings, entities and services with a simulated OCPP outlet."""
+    from unittest.mock import patch
+
+    add_sources(
+        hass,
+        "ocpp",
+        "Garage",
+        [
+            ("sensor.status", "Charging", {}),
+            (
+                "number.watts",
+                "11040",
+                {
+                    "unit_of_measurement": "W",
+                    "min": 4140,
+                    "max": 11040,
+                    "step": 1,
+                    "transaction_id": 42,
+                    "charger_generation": 3,
+                    "charging_profile_purpose": "TxProfile",
+                    "confirmed_power": 11040,
+                    "charging_rate_unit": "W",
+                },
+            ),
+        ],
+    )
+    registry = er.async_get(hass)
+    guard = registry.async_get_or_create(
+        "input_boolean", "input_boolean", "handover", suggested_object_id="handover"
+    )
+    hass.states.async_set(guard.entity_id, "on")
+    form = await begin(hass, "ocpp")
+    result = await hass.config_entries.flow.async_configure(
+        form["flow_id"], {"status": "sensor.status"}
+    )
+    entry = result["result"]
+    await hass.async_block_till_done()
+    options = hass.config_entries.options
+    form = await options.async_init(entry.entry_id)
+    result = await options.async_configure(
+        form["flow_id"],
+        {
+            "manual_enabled": True,
+            "manual_guard": guard.entity_id,
+            "session_power": "number.watts",
+            "profile_type": "W",
+            "phases": "3",
+        },
+    )
+    assert result["type"] == "create_entry", result
+    await hass.async_block_till_done()
+    assert entry.options["manual_guard_id"] == guard.id
+    assert view(hass, entry)["manual_control"] == "off"
+    calls = []
+
+    controls = {
+        item.translation_key: item.entity_id
+        for item in er.async_entries_for_config_entry(registry, entry.entry_id)
+    }
+    call_service = hass.services.async_call
+
+    async def route(domain, service, service_data=None, *args, **kwargs):
+        if (domain, service) == ("number", "set_value") and service_data[
+            "entity_id"
+        ] == "number.watts":
+            calls.append(dict(service_data))
+            return None
+        return await call_service(domain, service, service_data, *args, **kwargs)
+
+    outlet = entry.runtime_data
+    with patch.object(
+        type(hass.services), "async_call", new=lambda self, *a, **kw: route(*a, **kw)
+    ):
+        await outlet.async_request_power(7000)
+        assert not calls
+        await call_service(
+            "switch",
+            "turn_on",
+            {"entity_id": controls["manual_control"]},
+            blocking=True,
+        )
+        await hass.async_block_till_done()
+        await call_service(
+            "number",
+            "set_value",
+            {"entity_id": controls["power_limit_request"], "value": 7000},
+            blocking=True,
+        )
+        assert calls == [{"entity_id": "number.watts", "value": 6900}]
+        hass.states.async_set(guard.entity_id, "off")
+        await hass.async_block_till_done()
+        assert view(hass, entry)["manual_control"] == "off"
+        hass.states.async_set(guard.entity_id, "on")
+        await hass.async_block_till_done()
+        await outlet.async_request_power(7000)
+        assert len(calls) == 1
+    assert await hass.config_entries.async_unload(entry.entry_id)

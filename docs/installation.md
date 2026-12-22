@@ -1,9 +1,8 @@
 # Read one charging outlet in Home Assistant
 
-Chargeutils creates a read-only device for each outlet you add. Keep the existing
-OCPP or Matter integration connected. It remains responsible for communication.
-Chargeutils listens to state changes inside Home Assistant. It registers no
-services, switches, control numbers or automations.
+Marketplace release 0.1.0 creates a read-only device for each outlet.
+Keep OCPP or Matter connected. It provides the source entities and handles
+communication with the charger. The examples below work without manual controls.
 
 ## Install through Marketplace
 
@@ -62,6 +61,22 @@ To uninstall, remove its entries first. Uninstall through Marketplace or, for a
 manual installation, delete only the `custom_components/chargeutils` folder.
 Restart HA. Leave your backend integration in place.
 
+## Manual controls in the development build
+
+[PR #2](https://github.com/langbach/chargeutils/pull/2) adds experimental
+controls for isolated testing. These are absent from Marketplace release 0.1.0.
+See the [test plan](physical-test.md) before considering hardware tests.
+
+Each outlet starts read-only after installation, reload and restart. In
+**Configure**, select an independent handover entity (`input_boolean`,
+`binary_sensor` or `switch`). While it is on, explicitly turn on **Manual
+control** for that outlet. Losing permission disarms it. The signal cannot
+stop other controllers from writing. Check **Last manual request** for results.
+
+Give a replacement handover entity a distinct ID and select it again in
+**Configure**. A configured power source stays bound when it temporarily
+disappears from Options. Select a replacement explicitly.
+
 ## What to check before using the readings
 
 | Entity | OCPP | Matter EVSE |
@@ -86,16 +101,29 @@ and its protections in place. See [adapter semantics](home-assistant.md).
 
 ## Reproduce the tests
 
+CI runs the offline tests on Python 3.11 and 3.13. The 3.13 job measures
+library line coverage including CLI subprocesses. Coverage below 95% fails
+the job. The HA component is exercised separately. The offline JUnit and
+coverage reports are retained for seven days.
+
+```sh
+python -m pip install -e '.[dev]' 'coverage>=7.10.6,<8'
+python -m coverage run -m pytest tests
+python -m coverage combine
+python -m coverage report
+```
+
 Use separate Python 3.14 environments for the two commands below. Both build
 and load the archive with synthetic sources and require no physical charger.
 
 ```sh
 # HA 2026.10.4 with integration test fixtures
-python -m pip install pytest-homeassistant-custom-component==0.13.375
+python -m pip install . pytest-homeassistant-custom-component==0.13.375 habluetooth==7.1.2
 python -m pytest --asyncio-mode=auto integration_tests/component.py integration_tests/examples.py
 
 # HA 2026.12.2 with a temporary configuration directory
-python -m pip install homeassistant==2026.12.2
+python -m pip install . pytest homeassistant==2026.12.2
+python -m pytest integration_tests/ha_core.py
 python -m integration_tests.restart
 ```
 

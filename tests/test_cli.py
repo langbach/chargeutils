@@ -27,10 +27,12 @@ def cli(*args: str, data: str = "", status: int = 0) -> str:
 @pytest.mark.parametrize("profile", ["matter", "ocpp"])
 def test_pipeline(profile: str) -> None:
     initial = cli("snapshot", "--profile", profile)
+    assert "limits" not in json.loads(initial)["snapshot"]
     assert "current_limit_kind" not in json.loads(initial)["snapshot"]
     plan = cli("limit", "6900", data=initial)
     assert json.loads(plan) == json.loads(cli("validate", data=plan))
     result = cli("apply", data=plan)
+    assert "limits" not in json.loads(result)["snapshot"]
     assert "current_limit_kind" not in json.loads(result)["snapshot"]
     report = json.loads(cli("verify", data=result))
     assert report["evidence"] == "within_limit"

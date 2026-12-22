@@ -21,7 +21,13 @@ def _bundle(destination: Path | BytesIO) -> None:
                 and "lib" not in path.relative_to(ROOT / COMPONENT).parts
             ):
                 archive.write(path, path.relative_to(ROOT))
-        for name in ("__init__.py", "home_assistant.py", "model.py", "sources.py"):
+        for name in (
+            "__init__.py",
+            "home_assistant.py",
+            "model.py",
+            "sources.py",
+            "verify.py",
+        ):
             archive.write(ROOT / "src/chargeutils" / name, COMPONENT / "lib" / name)
         archive.write(ROOT / "LICENSE", COMPONENT / "LICENSE")
 

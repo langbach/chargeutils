@@ -6,11 +6,22 @@ import pytest
 
 from chargeutils.home_assistant import (
     Handoff,
+    LimitSensor,
     MatterAdapter,
     OcppAdapter,
 )
 from chargeutils.interfaces import Charger
-from chargeutils.model import Action, Command, CurrentLimitKind, Outcome, Reason, Target
+from chargeutils.model import (
+    Action,
+    Command,
+    CurrentLimitKind,
+    LimitLifetime,
+    LimitMeaning,
+    LimitUnit,
+    Outcome,
+    Reason,
+    Target,
+)
 
 
 @dataclass
@@ -65,6 +76,11 @@ class FakeHA:
 TARGET = Target("garage", "1")
 
 
+def hand_over(ha: FakeHA) -> str:
+    ha.states.setdefault("input_boolean.manual", FakeState("on"))
+    return "input_boolean.manual"
+
+
 def ocpp(ha: FakeHA, *, manual: bool = True) -> OcppAdapter:
     return OcppAdapter(
         ha,
@@ -74,6 +90,8 @@ def ocpp(ha: FakeHA, *, manual: bool = True) -> OcppAdapter:
         charge_control="switch.control",
         power="sensor.power",
         allow_manual=manual,
+        manual_guard=hand_over(ha),
+        profile_type="A",
     )
 
 
@@ -90,6 +108,8 @@ def matter(
         charge_control="switch.control",
         power="sensor.power",
         allow_manual=True,
+        manual_guard=hand_over(ha),
+        profile_type="A",
         start_supported=start,
     )
 
@@ -373,3 +393,174 @@ def test_restored_matter_limit_is_not_a_live_user_maximum() -> None:
     assert adapter.read().snapshot.current_limit_kind is CurrentLimitKind.USER_MAXIMUM
     assert asyncio.run(adapter.request_current(before, 10000)) is Handoff.NOT_SENT
     assert not ha.services.calls
+
+
+def test_multiple_limits_preserve_target_units_and_source_time() -> None:
+    ha = FakeHA()
+    station = Target("garage", None)
+    observed = datetime.now(UTC) - timedelta(minutes=2)
+    ha.states["sensor.station_limit"] = FakeState(
+        "6.9", {"unit_of_measurement": "kW", "source_timestamp": observed.isoformat()}
+    )
+    adapter = OcppAdapter(
+        ha,
+        TARGET,
+        status="sensor.status",
+        session_current="number.session",
+        limit_sensors=(LimitSensor("sensor.station_limit", station),),
+    )
+    snap = adapter.read().snapshot
+    session, site = snap.limits
+    assert session.target == TARGET and session.session == snap.context
+    assert session.lifetime is LimitLifetime.SESSION
+    assert session.value == snap.current_limit_ma == 12000
+    assert session.unit is LimitUnit.MILLIAMPERE and session.observed_at is None
+    assert session.meaning is LimitMeaning.ACCEPTED_SETTING
+    assert site.target == station and site.session is None
+    assert site.value == 6900 and site.unit is LimitUnit.WATT
+    assert site.observed_at == observed and site.lifetime is LimitLifetime.UNKNOWN
+    assert site.source == "sensor.station_limit"
+    assert not snap.capabilities.actions
+    assert asyncio.run(adapter.request_current(snap.context, 10000)) is Handoff.NOT_SENT
+    ha.states["number.session"].attributes["transaction_id"] = None
+    only_station = adapter.read().snapshot
+    assert only_station.limits == (site,)
+    assert only_station.current_limit_ma is None
+    assert not ha.services.calls
+
+
+def test_matter_user_limit_coexists_with_zero_reported_maximum() -> None:
+    ha = FakeHA()
+    ha.states["sensor.current"].state = "0"
+    ha.states["sensor.max"] = FakeState("0", {"unit_of_measurement": "A"})
+    adapter = MatterAdapter(
+        ha,
+        TARGET,
+        plug="binary_sensor.plug",
+        supply="binary_sensor.enabled",
+        charging="binary_sensor.charging",
+        current_limit="sensor.current",
+        limit_sensors=(LimitSensor("sensor.max", TARGET),),
+    )
+    user, maximum = adapter.read().snapshot.limits
+    assert user.meaning is LimitMeaning.USER_MAXIMUM
+    assert user.lifetime is LimitLifetime.UNTIL_CHANGED
+    assert maximum.meaning is LimitMeaning.REPORTED_MAXIMUM
+    assert user.value == maximum.value == 0
+    assert maximum.unit is LimitUnit.MILLIAMPERE
+    assert not ha.services.calls
+
+
+@pytest.mark.parametrize(
+    ("value", "unit"),
+    [("unknown", "W"), ("3", "Wh"), ("-1", "W"), ("0.5", "mA"), ("NaN", "A")],
+)
+def test_bad_secondary_limit_is_isolated(value: str, unit: str) -> None:
+    ha = FakeHA()
+    adapter = OcppAdapter(
+        ha,
+        TARGET,
+        status="sensor.status",
+        session_current="number.session",
+        limit_sensors=(LimitSensor("sensor.max", TARGET),),
+    )
+    expected = adapter.read().snapshot.limits
+    assert len(expected) == 1
+    ha.states["sensor.max"] = FakeState(value, {"unit_of_measurement": unit})
+    assert adapter.read().snapshot.limits == expected
+    ha.states["sensor.max"] = FakeState(
+        "16", {"unit_of_measurement": "A", "restored": True}
+    )
+    assert adapter.read().snapshot.limits == expected
+
+
+@pytest.mark.parametrize(
+    "stamp", ["invalid", "2026-01-01T00:00:00", "2999-01-01T00:00:00Z"]
+)
+def test_limit_time_is_never_fabricated(stamp: str) -> None:
+    ha = FakeHA()
+    ha.states["sensor.max"] = FakeState(
+        "1000", {"unit_of_measurement": "W", "source_timestamp": stamp}
+    )
+    adapter = OcppAdapter(
+        ha,
+        TARGET,
+        status="sensor.status",
+        limit_sensors=(LimitSensor("sensor.max", TARGET),),
+    )
+    assert adapter.read().snapshot.limits[0].observed_at is None
+
+
+def test_limit_bindings_must_be_distinct_and_local() -> None:
+    ha = FakeHA()
+    binding = LimitSensor("sensor.max", TARGET)
+    for extra in (
+        (binding, binding),
+        (LimitSensor("sensor.other", Target("other", None)),),
+        (LimitSensor("sensor.status", TARGET),),
+        (LimitSensor("sensor.power", TARGET),),
+    ):
+        with pytest.raises(ValueError):
+            OcppAdapter(
+                ha,
+                TARGET,
+                status="sensor.status",
+                power="sensor.power",
+                limit_sensors=extra,
+            )
+    with pytest.raises(ValueError):
+        LimitSensor("number.station", TARGET)
+
+
+def test_session_limit_time_does_not_cross_connection_generations() -> None:
+    ha = FakeHA()
+    adapter = ocpp(ha)
+    first = adapter.read().snapshot
+    attrs = ha.states["number.session"].attributes
+    stamp = datetime.now(UTC)
+    attrs["source_timestamp"] = stamp.isoformat()
+    live = adapter.read().snapshot
+    assert live.limits[0].observed_at == stamp
+    assert live.context == first.context
+    attrs["source_timestamp"] = (stamp - timedelta(minutes=1)).isoformat()
+    attrs["charger_generation"] = 4
+    after = adapter.read().snapshot
+    assert after.context.session_id == first.context.session_id
+    assert after.context.epoch != first.context.epoch
+    assert after.limits[0].observed_at is None
+
+
+def test_round2_undated_snapshot() -> None:
+    from chargeutils.verify import Request, Verdict, judge
+
+    ha = FakeHA()
+    adapter = ocpp(ha)
+    now = datetime.now(UTC)
+    adapter._clock = lambda: now
+    ctx = adapter.read().snapshot.context
+    req = Request(ctx, now, now + timedelta(seconds=90), milliamps=12000)
+    assert asyncio.run(adapter.request_current(ctx, 12000)) is Handoff.HA_COMPLETED
+    now += timedelta(seconds=4)
+    snapshot = asyncio.run(adapter.snapshot(TARGET))
+    assert judge(req, [snapshot], now=req.deadline) is Verdict.UNKNOWN
+
+
+def test_future_current_limit_requires_a_new_timestamp() -> None:
+    ha = FakeHA()
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    attrs = ha.states["sensor.current"].attributes
+    attrs["source_timestamp"] = (now + timedelta(seconds=1)).isoformat()
+    adapter = MatterAdapter(
+        ha,
+        TARGET,
+        plug="binary_sensor.plug",
+        supply="binary_sensor.enabled",
+        charging="binary_sensor.charging",
+        current_limit="sensor.current",
+        clock=lambda: now,
+    )
+    assert adapter.read().snapshot.limits[0].observed_at is None
+    now += timedelta(seconds=2)
+    assert adapter.read().snapshot.limits[0].observed_at is None
+    attrs["source_timestamp"] = now.isoformat()
+    assert adapter.read().snapshot.limits[0].observed_at == now
