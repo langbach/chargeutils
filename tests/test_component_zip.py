@@ -2643,14 +2643,16 @@ def test_delayed_plug_event_preserves_active_session(
         h, o, _ = await armed_outlet(built_component[1])
         status = o.ids["status"]
         assert h.states.require(status).state == "Charging"
-        h.bus.fire(
-            "state_changed",
-            {
-                "entity_id": status,
-                "old_state": FakeState(state=prior),
-                "new_state": FakeState(state="Preparing"),
-            },
-        )
+        # A queued attribute update repeats Preparing after the plug event.
+        for previous in (prior, "Preparing"):
+            h.bus.fire(
+                "state_changed",
+                {
+                    "entity_id": status,
+                    "old_state": FakeState(state=previous),
+                    "new_state": FakeState(state="Preparing"),
+                },
+            )
         assert not o.manual_armed
         assert "42" not in o._closed_sessions
         o.set_manual_armed(True)

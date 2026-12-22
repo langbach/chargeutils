@@ -1110,15 +1110,18 @@ class OcppAdapter(Adapter):
         """Observe queued transitions even if the latest live state is newer."""
         state = state.lower()
         # A queued plug event can arrive after the next transaction started.
-        # Only an explicit disconnect before Preparing rules out a replug
-        # of the active session. Faults and reservations do not prove this.
+        # Repeated Preparing updates and plugs after a disconnect are not evidence
+        # of another replug. Faults and reservations can mask a disconnect.
         prior = (previous or "").lower()
         was_active = prior in (
             "charging",
             "occupied",
             "suspendedev",
             "suspendedevse",
-        ) or (self._last_phase == "active" and prior not in ("available", "finishing"))
+        ) or (
+            self._last_phase == "active"
+            and prior not in ("available", "finishing", "preparing")
+        )
         if state in ("available", "finishing") or (state == "preparing" and was_active):
             self.record_disconnect()
             self._last_phase = state
