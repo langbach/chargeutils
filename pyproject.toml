@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chargeutils"
-version = "0.1.0.dev4"
+version = "0.2.0b1"
 description = "Draft contracts for EV chargers and home energy managers"
 readme = "README.md"
 license = "Apache-2.0"

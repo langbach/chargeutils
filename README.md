@@ -11,8 +11,8 @@ charging. Both can use the same dashboard layout and alert logic.
 and keep your existing controller. The release only reads HA entities.
 It sends no start, stop or limit commands.
 
-The draft in [PR #2](https://github.com/langbach/chargeutils/pull/2) adds
-opt-in manual control for testing. It requires an
+[0.2.0-beta.1](https://github.com/langbach/chargeutils/releases/tag/0.2.0-beta.1) adds
+opt-in manual control and tagged OCPP starts for supervised testing with simulated chargers. It requires an
 independent handover entity and explicit arming after every reload or loss
 of permission. The CLI uses simulated chargers exclusively.
 

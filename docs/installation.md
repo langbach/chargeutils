@@ -61,10 +61,10 @@ To uninstall, remove its entries first. Uninstall through Marketplace or, for a
 manual installation, delete only the `custom_components/chargeutils` folder.
 Restart HA. Leave your backend integration in place.
 
-## Manual controls in the development build
+## Manual controls in 0.2.0-beta.1
 
-[PR #2](https://github.com/langbach/chargeutils/pull/2) adds experimental
-controls for isolated testing. These are absent from Marketplace release 0.1.0.
+For an isolated test instance, select the [0.2.0-beta.1 prerelease](https://github.com/langbach/chargeutils/releases/tag/0.2.0-beta.1) and install one of the archives above. It includes experimental
+controls and [tagged OCPP starts](home-assistant.md#one-rfid-tag-per-start). Charger behavior has only been simulated. These are absent from Marketplace release 0.1.0.
 See the [test plan](physical-test.md) before considering hardware tests.
 
 Each outlet starts read-only after installation, reload and restart. In
