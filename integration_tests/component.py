@@ -632,3 +632,24 @@ async def test_tagged_start_cannot_follow_another_connector(hass):
     assert not outlet.manual_armed
     assert outlet.last_record.bound_session_id is None
     assert outlet.last_record.verdict.value == "context_changed"
+
+
+@pytest.mark.asyncio
+async def test_tagged_start_cannot_follow_two_delayed_sessions(hass):
+    """Two pending transaction events cannot prove which start succeeded."""
+    outlet, start = await tagged_outlet(hass)
+    outlet.set_manual_armed(True)
+
+    async def accept(call):
+        return None
+
+    hass.services.async_register("ocpp", "start_transaction", accept)
+    await start("001ABC")
+    attrs = dict(hass.states.get("switch.control").attributes)
+    for tx in ("43", "44"):
+        hass.states.async_set("switch.control", "on", {**attrs, "transaction_id": tx})
+    hass.states.async_set("sensor.status", "Charging")
+    await hass.async_block_till_done()
+    assert outlet.last_record.verdict.value == "context_changed"
+    assert outlet.last_record.bound_session_id is None
+    assert not outlet.manual_armed
