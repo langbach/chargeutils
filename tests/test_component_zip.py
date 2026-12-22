@@ -2539,3 +2539,91 @@ def test_duplicate_ordinary_start_keeps_first_transaction(
         assert len(h.services.calls) == 1
 
     asyncio.run(run())
+
+
+def test_history_bound_checked_before_state_callbacks(
+    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        c = built_component[1]
+        monkeypatch.setattr(c, "MAX_SESSIONS", 1)
+        h, o, _ = await armed_outlet(c)
+        assert o._seen_sessions == {"42"}
+        for entity in (POWER, o.ids["session_current"]):
+            s = h.states.require(entity)
+            h.states.set(
+                entity, s.state, dict(s.attributes, transaction_id=43), fire=False
+            )
+        result = await o.async_request_power(6900)
+        assert not h.services.calls
+        assert result.reason == "session_history_full"
+        assert o._history_full
+
+    asyncio.run(run())
+
+
+def test_delayed_preparing_retires_previous_session(
+    built_component: tuple[Path, Any],
+) -> None:
+    async def run() -> None:
+        h, o, _ = await armed_outlet(built_component[1])
+        status = o.ids["status"]
+        previous = h.states.require(status)
+        h.states.set(status, "Occupied", fire=False)
+        h.bus.fire(
+            "state_changed",
+            {
+                "entity_id": status,
+                "old_state": previous,
+                "new_state": FakeState(state="Preparing", attributes={}),
+            },
+        )
+        o.set_manual_armed(True)
+        await o.async_request_power(6900)
+        assert not h.services.calls
+        assert "42" in o._closed_sessions
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reload_first", [False, True])
+def test_disconnect_retires_id_seen_only_in_queue(
+    built_component: tuple[Path, Any], reload_first: bool
+) -> None:
+    async def run() -> None:
+        h, o, _ = await armed_outlet(built_component[1])
+        attrs = dict(h.states.require(POWER).attributes, transaction_id=43)
+        h.bus.fire(
+            "state_changed",
+            {
+                "entity_id": POWER,
+                "new_state": FakeState(state="6900", attributes=attrs),
+            },
+        )
+        assert "43" in o._seen_sessions
+        if reload_first:
+            await h.config_entries.async_reload(o.entry.entry_id)
+            o = o.entry.runtime_data
+        h.states.set(o.ids["status"], "Available")
+        h.states.set(o.ids["status"], "Occupied")
+        h.states.set(POWER, "6900", attrs)
+        current = o.ids["session_current"]
+        h.states.set(
+            current, "10", dict(h.states.require(current).attributes, transaction_id=43)
+        )
+        o.set_manual_armed(True)
+        await o.async_request_power(6900)
+        assert not h.services.calls
+        assert "43" in o._closed_sessions
+        for entity in (current, POWER):
+            source = h.states.require(entity)
+            h.states.set(
+                entity, source.state, dict(source.attributes, transaction_id=44)
+            )
+        o.set_manual_armed(True)
+        await o.async_request_power(6900)
+        assert h.services.calls == [
+            ("number", "set_value", {"entity_id": POWER, "value": 6900})
+        ]
+
+    asyncio.run(run())

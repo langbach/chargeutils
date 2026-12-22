@@ -219,6 +219,15 @@ class Outlet(DataUpdateCoordinator):
             "full": self._history_full,
         }
 
+    def _close_observed_sessions(self):
+        """Retire queued and restored IDs once per disconnect, in one save."""
+        if len(self._seen_sessions) == len(self._closed_sessions):
+            return frozenset()
+        retired = self._seen_sessions - self._closed_sessions
+        self._closed_sessions.update(retired)
+        self._save_history()
+        return frozenset(retired)
+
     def _mark_closed(self, tx):
         self._remember(tx)
         if tx in self._seen_sessions and tx not in self._closed_sessions:
@@ -341,6 +350,7 @@ class Outlet(DataUpdateCoordinator):
                     profile_type=self.profile_type,
                     closed_sessions=frozenset(self._closed_sessions),
                     on_session_closed=self._mark_closed,
+                    on_disconnect=self._close_observed_sessions,
                     power_limit_required="session_power" in self.all_sources,
                     clock=lambda: self._clock(),
                     **{
@@ -505,12 +515,11 @@ class Outlet(DataUpdateCoordinator):
                 for state in (reported, current)
             )
         if source in (self.ids.get("status"), self.ids.get("plug")):
-            if (
-                reported
-                and reported.state.lower() in ("available", "finishing")
-                and isinstance(self.adapter, OcppAdapter)
-            ):
-                self.adapter.record_disconnect()
+            if reported and isinstance(self.adapter, OcppAdapter):
+                previous = event.data.get("old_state")
+                self.adapter.observe_status(
+                    reported.state, previous.state if previous else None
+                )
             return (
                 reported is None
                 or current is None
@@ -629,6 +638,7 @@ class Outlet(DataUpdateCoordinator):
         if self.manual_armed and not self._same_handover():
             self.set_manual_armed(False)
         adapter = self.adapter
+        self._remember_sources()
         reading = adapter.read() if adapter else None
         requested_w = ceiling_w if type(ceiling_w) is int else None
         requested_ma = milliamps if type(milliamps) is int else None
@@ -637,6 +647,8 @@ class Outlet(DataUpdateCoordinator):
 
         def on_send(before, watts, sent_at):
             nonlocal window, dispatched
+            # A new transaction can precede its HA state callback while queued.
+            self._remember_sources()
             # A registry mutation can precede its callback while the service waits.
             registry = er.async_get(self.hass)
             primary = self.spec.primary

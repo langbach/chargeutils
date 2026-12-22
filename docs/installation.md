@@ -101,6 +101,18 @@ and its protections in place. See [adapter semantics](home-assistant.md).
 
 ## Reproduce the tests
 
+CI runs the offline tests on Python 3.11 and 3.13. The 3.13 job measures
+library line coverage including CLI subprocesses. Coverage below 95% fails
+the job. The HA component is exercised separately. The offline JUnit and
+coverage reports are retained for seven days.
+
+```sh
+python -m pip install -e '.[dev]' 'coverage>=7.10.6,<8'
+python -m coverage run -m pytest tests
+python -m coverage combine
+python -m coverage report
+```
+
 Use separate Python 3.14 environments for the two commands below. Both build
 and load the archive with synthetic sources and require no physical charger.
 

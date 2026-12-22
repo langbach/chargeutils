@@ -197,6 +197,11 @@ backups. Exclude the sensor from Recorder if its history is unnecessary.
 Removing the entry does not erase Recorder history or backups. Apply your
 retention policy separately to both.
 
+A disconnect retires every outstanding ID, including values seen only
+in queued events or restored from a prior run. A delayed transition from
+active charging to Preparing also retires the previous session. The adapter
+checks the live transaction sources both before queueing and at dispatch.
+
 The history holds up to 4,096 distinct IDs of at most 128 characters each.
 If a new ID exceeds either limit or the stored data has an invalid structure,
 manual starts and limit changes are blocked (`session_history_full`). Monitoring and stop
