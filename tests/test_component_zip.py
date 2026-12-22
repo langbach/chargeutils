@@ -2627,3 +2627,54 @@ def test_disconnect_retires_id_seen_only_in_queue(
         ]
 
     asyncio.run(run())
+
+
+def test_delayed_plug_event_preserves_active_session(
+    built_component: tuple[Path, Any],
+) -> None:
+    async def run() -> None:
+        h, o, _ = await armed_outlet(built_component[1])
+        status = o.ids["status"]
+        assert h.states.require(status).state == "Charging"
+        h.bus.fire(
+            "state_changed",
+            {
+                "entity_id": status,
+                "old_state": FakeState(state="Available"),
+                "new_state": FakeState(state="Preparing"),
+            },
+        )
+        assert not o.manual_armed
+        assert "42" not in o._closed_sessions
+        o.set_manual_armed(True)
+        await o.async_request_power(6900)
+        assert h.services.calls == [
+            ("number", "set_value", {"entity_id": POWER, "value": 6900})
+        ]
+
+    asyncio.run(run())
+
+
+def test_history_bound_rechecked_after_queue(
+    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        c = built_component[1]
+        monkeypatch.setattr(c, "MAX_SESSIONS", 1)
+        h, o, _ = await armed_outlet(c)
+        current = o.ids["session_current"]
+        h.states.set(current, "unavailable")
+        o.set_manual_armed(True)
+        async with o.adapter._lock:
+            task = asyncio.create_task(o.async_request_power(6900))
+            await asyncio.sleep(0)
+            assert not task.done()
+            # This source cannot authorize a write but still consumes history.
+            h.states.set(current, "unavailable", {"transaction_id": 43}, fire=False)
+            assert not o._history_full
+        result = await task
+        assert o._history_full
+        assert result.reason == "session_history_full"
+        assert not h.services.calls
+
+    asyncio.run(run())

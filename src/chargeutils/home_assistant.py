@@ -1109,11 +1109,19 @@ class OcppAdapter(Adapter):
     def observe_status(self, state: str, previous: str | None = None) -> None:
         """Observe queued transitions even if the latest live state is newer."""
         state = state.lower()
-        was_active = self._last_phase == "active" or (previous or "").lower() in (
-            "charging",
-            "occupied",
-            "suspendedev",
-            "suspendedevse",
+        # A queued plug event can arrive after the next transaction started.
+        # Its known predecessor takes precedence over the newer live phase.
+        prior = (previous or "").lower()
+        was_active = (
+            self._last_phase == "active"
+            if prior in ("", "unknown", "unavailable")
+            else prior
+            in (
+                "charging",
+                "occupied",
+                "suspendedev",
+                "suspendedevse",
+            )
         )
         if state in ("available", "finishing") or (state == "preparing" and was_active):
             self.record_disconnect()
