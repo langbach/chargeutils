@@ -223,9 +223,9 @@ number entity still reports it when the next vehicle connects.
 
 ## One RFID tag per start
 
-This experiment builds on manual control in Chargeutils PR #2. It requires the
+This experiment builds on [manual control](installation.md#manual-controls-in-020-beta1). It requires the
 OCPP change for [#2317](https://github.com/lbbrhzn/ocpp/issues/2317).
-The published read-only Chargeutils release cannot start a session.
+The read-only Chargeutils release 0.1.0 cannot start a session.
 
 Use the OCPP action directly if you only need a tag. Use the Chargeutils
 action if you also want its outlet binding, handover checks and observation
