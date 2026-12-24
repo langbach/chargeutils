@@ -71,7 +71,8 @@ for the separate MQTT replay and its limits.
 
 ## Where control belongs
 
-Manual controls are under review in [PR #2](https://github.com/langbach/chargeutils/pull/2).
+Manual controls are available for supervised testing in
+[0.2.0-beta.1](installation.md#manual-controls-in-020-beta1).
 They are outside 0.1.0. Automatic regulation remains a design goal.
 An OCPP charger can require a session limit in watts even when HA exposes a
 current control in amperes. Never substitute a station maximum for a session limit.

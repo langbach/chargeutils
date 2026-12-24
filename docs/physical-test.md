@@ -1,10 +1,8 @@
-# Physical test of manual control · phase 6b
+# Physical test of manual control
 
 Status: **protocol only. Nothing here has been run on hardware.** The library
 and custom component can write only after explicit per-outlet opt-in and live
-hand-over. The owner decided on 19 December 2026 that chargeutils must not
-write to the house charger for now and that the physical test runs the
-following week.
+hand-over. Read the whole protocol and decide your own limits before you start.
 
 ## What the offline work already shows
 
@@ -45,53 +43,51 @@ following week.
   single new session inside the deadline) before confirming. OCPP status and
   transaction events may arrive in either order. Charging without a transaction
   stays pending and expires as `unknown`.
-- **Offline tests only.** Tests use fake Home Assistant objects, the built
-  component ZIP and the simulator. Real Home Assistant Core, the installed
-  `lbbrhzn/ocpp` integration and physical hardware have not been run here.
+- **Synthetic sources only.** Tests use fake Home Assistant objects, the built
+  component ZIP, the simulator and real Home Assistant Core with synthetic
+  entities. The `lbbrhzn/ocpp` integration itself and physical hardware have
+  not been run.
 
 ## Conditions before the test
 
-1. **One writer (owner decision, not in phase 6a scope).** The house
-   controller (`ev_charger_shell.py` and its write discipline) must not write
-   to the charger during the test. Today it does not read a hand-over entity.
-   Before the test, the owner either stops it for the window or adds the
-   hand-over rule to it, then shows in HA history that no `set_charge_rate`
-   or switch call came from it during the window.
-2. **Quiet house.** The deploy gate reports nothing charging, no appliance
-   running and no planned window within 10 minutes. The vehicle is connected
-   and the owner is present.
+1. **One writer.** No other controller may write to the charger during the
+   test. Stop the one that normally does, or make it obey the hand-over
+   entity. Afterwards, check in the HA history that it sent no limit or switch
+   call during the window.
+2. **Quiet installation.** No other large load is running or about to start.
+   The vehicle is connected, and somebody who can stop the charger by hand
+   stays beside it.
 3. **Backup.** A fresh HA backup, and a note of the charger profile and the
    session limit before the test.
-4. **Mapping and W-only session target.** The house charger accepts power
-   limits in **W only**; a value in **A** must not be sent to it, and the
-   station maximum (`number.ocpp.<id>.maximum_current`,
-   `ChargePointMaxProfile`, `TxDefaultProfile`) must never be used as a
-   session limit. On the installed `lbbrhzn/ocpp 0.15.0`, verify BEFORE any
-   physical regulation whether a session-scoped W `number` entity
+4. **Mapping and session target.** Know which unit your charger accepts. If it
+   accepts power limits in **W only**, never send it a value in **A**. Never
+   use the station maximum (`number.ocpp.<id>.maximum_current`,
+   `ChargePointMaxProfile`, `TxDefaultProfile`) as a session limit. The watt
+   path needs a session-scoped W `number` entity
    (`number.ocpp.<id>.session_power_limit`, `unit_of_measurement: W`,
    `transaction_id`, `charger_generation`, `confirmed_power`,
-   `charging_profile_purpose: TxProfile`) exists. If the installed integration
-   only exposes `session_current_limit` (in A), **do not run physical
-   regulation** — keep `profile_type="W"` so the A path stays blocked until a
-   verified session W target is available.
-5. **Known phase count and profile type.** Confirm the fixed phase count
-   (`1` or `3`) and `profile_type="W"` in the outlet's Options before arming
-   `Manual control`. Leaving either as `unknown` intentionally blocks all W
-   regulation.
+   `charging_profile_purpose: TxProfile`). `lbbrhzn/ocpp` 0.15.0 only exposes
+   `session_current_limit` in A. On a W-only charger, **do not test limits**
+   with that release. Keep `profile_type="W"` so the A path stays blocked.
+5. **Known phase count and profile type.** Set the fixed phase count (`1` or
+   `3`) and the profile type in the outlet's Options before arming `Manual
+   control`. Leaving either as `unknown` blocks all W limits.
+6. **Limits of the installation.** Write down the highest current each phase
+   may carry, from the installation and its protective devices. Decide how you
+   will measure it. Chargeutils does not measure or protect the phases.
 
 ## Steps
 
-Run each step only with the owner present. **Any 10 A / 6,900 W figure below
-is an arithmetic example only (`10 A × 3 phases × 230 V = 6,900 W`), NOT
-permission to send that value.** The owner chooses the concrete ceiling
-before starting.
+**Any 10 A / 6,900 W figure below is an arithmetic example only
+(`10 A × 3 phases × 230 V = 6,900 W`), not a recommended value.** Choose the
+ceiling for your installation before starting.
 
 | # | Step | Expected | Stop if |
 | --- | --- | --- | --- |
-| 1 | Hand-over off (or `Manual control` switch off). Request a W ceiling (e.g. arithmetic example `6,900 W`). | Refused (`not_sent`), zero service calls in the HA log. | Any call is sent. |
+| 1 | Hand-over off (or `Manual control` switch off). Request a W ceiling (e.g. arithmetic example `6,900 W`). | The action fails with `Request not sent` (`not_sent`), zero service calls in the HA log. | Any call is sent. |
 | 2 | Hand-over on, `Manual control` on, W-only profile, session running. Attempt an A request (if tested via Python) or inspect UI. | A request refused (`not_sent`); no A write entity in UI. | Any value in A is sent. |
-| 3 | Hand-over on, `Manual control` on, session running, verified W session entity. Request owner-chosen W ceiling (e.g. arithmetic example `7,000 W` → floors to `6,900 W` on 3 phases). | `ha_reply=ha_completed`, `protocol_acceptance=not_observed`. Verdict `confirmed` within 90 s on fresh `confirmed_power` (not a stale re-read). | `not_confirmed`, `context_changed`, or sent W > requested ceiling. |
-| 4 | Compare fresh measured power (with source time) over two minutes against the sent W limit. | `power_evidence=within_limit` and within the owner's tolerance. | `power_evidence=above_limit` or > 25 A on any phase. Restore the previous limit at once. |
+| 3 | Hand-over on, `Manual control` on, session running, verified W session entity. Request your chosen W ceiling (e.g. arithmetic example `7,000 W` → floors to `6,900 W` on 3 phases). | `ha_reply=ha_completed`, `protocol_acceptance=not_observed`. Verdict `confirmed` within 90 s if the entity supplies a fresh `source_timestamp` with `confirmed_power`. Without that timestamp, expect `unknown` and check the limit on the charger. | `not_confirmed`, `context_changed`, or sent W > requested ceiling. |
+| 4 | Compare fresh measured power (with source time) over two minutes against the sent W limit. | `power_evidence=within_limit` and within your tolerance. | `power_evidence=above_limit`, or any phase above the limit you wrote down. Restore the previous limit at once. |
 | 5 | Stop, then start. | Verify the stop independently on the charger. Without an explicit end event, expect `unknown` or `context_changed`. Start binds the new session ID unambiguously (`bound_session_id` populated) and reports `confirmed` (a new session may take 45–90 s). | A pause alone confirms a stop, or an old transaction confirms a start. |
 | 6 | Withdraw hand-over (or turn `Manual control` off) while a request waits. | The waiting request is refused (`not_sent`). | A call is sent after withdrawal. |
 | 7 | Unplug and replug between request and readback. | `context_changed`. | `confirmed` from the old session. |
@@ -104,17 +100,5 @@ Record for each step: request time, `ha_reply`, `protocol_acceptance`,
 ## Restore
 
 Turn `Manual control` off and set the hand-over entity to `off`. Restore the
-previous session limit and the house controller. Check that the house
-controller writes again and that the phase relief limits (plan 23 A, regulate
-down at 25 A) are active.
-
-## Open before phase 6b
-
-- Verify on the live HA host whether `lbbrhzn/ocpp 0.15.0` exposes a session
-  W number entity or requires a future `TxProfile`-in-W adapter path (not
-  guessed offline without the installed service schema).
-- Run `integration_tests/component.py`, `integration_tests/ha_core.py` and
-  `integration_tests/restart.py` in a Python 3.14 Home Assistant test
-  environment.
-- Owner decision on pausing or gating `ev_charger_shell.py` during the test
-  window.
+previous session limit and your normal controller. Check that the controller
+writes again and that its own protections are active.

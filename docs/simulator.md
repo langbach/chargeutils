@@ -16,7 +16,7 @@ three-phase outlet. Real devices differ.
 | `ocpp` (default) | Watt limit | 1 W |
 | `matter` | Whole amperes at 230 V on each of three phases | 690 W |
 
-Run these commands after [installation](../README.md#try-it-locally).
+Run these commands after [installation](../README.md#try-the-simulator-locally).
 
 ```sh
 evchargectl snapshot --profile matter
