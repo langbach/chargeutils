@@ -71,7 +71,8 @@ Each outlet starts read-only after installation, reload and restart. In
 **Configure**, select an independent handover entity (`input_boolean`,
 `binary_sensor` or `switch`). While it is on, explicitly turn on **Manual
 control** for that outlet. Losing permission disarms it. The signal cannot
-stop other controllers from writing. Check **Last manual request** for results.
+stop other controllers from writing. A refused request fails the action with a
+reason. Check **Last manual request** for the later evidence.
 
 Give a replacement handover entity a distinct ID and select it again in
 **Configure**. A configured power source stays bound when it temporarily

@@ -25,7 +25,7 @@ class ManualControlSwitch(OutletEntity, SwitchEntity):
         return self.coordinator.manual_armed
 
     async def async_turn_on(self, **kwargs):
-        self.coordinator.set_manual_armed(True)
+        self.coordinator.arm()
 
     async def async_turn_off(self, **kwargs):
         self.coordinator.set_manual_armed(False)

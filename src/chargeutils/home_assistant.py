@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -29,6 +30,8 @@ from .model import (
     Snapshot,
     Target,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class State(Protocol):
@@ -1043,8 +1046,17 @@ class Adapter:
                 await self._hass.services.async_call(
                     domain, service, data, blocking=True
                 )
-            except Exception:
+            except Exception as err:
                 # A service error can occur after transmission. Never retry implicitly.
+                # A start error can quote the ID tag, so log only its type.
+                _LOGGER.warning(
+                    "%s.%s failed with an unknown outcome: %s",
+                    domain,
+                    service,
+                    type(err).__name__
+                    if action is Action.START
+                    else f"{type(err).__name__}: {err}",
+                )
                 return Handoff.UNKNOWN
             finally:
                 if starting:

@@ -590,3 +590,26 @@ def test_slow_start_rejects_duplicate_even_after_deadline() -> None:
         assert len(ha.services.calls) == 1
 
     asyncio.run(run())
+
+
+def test_failed_tagged_start_never_logs_the_tag(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def run() -> None:
+        ha, adapter = waiting_car()
+
+        async def reject(*args: object, **kwargs: object) -> None:
+            ha.services.calls.append(("ocpp", "start_transaction", {}))
+            raise RuntimeError(f"rejected {args}")
+
+        ha.services.async_call = reject  # type: ignore[method-assign,assignment]
+        reply = await adapter.dispatch(
+            adapter.read().snapshot.context, action=Action.START, id_tag="001ABC"
+        )
+        assert reply is Handoff.UNKNOWN
+        assert len(ha.services.calls) == 1
+
+    asyncio.run(run())
+    assert "ocpp.start_transaction failed" in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "001ABC" not in caplog.text

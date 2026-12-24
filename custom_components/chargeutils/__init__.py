@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 
 from homeassistant.const import STATE_UNAVAILABLE, Platform
 from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
@@ -105,6 +106,16 @@ class RequestRecord:
             if self.deadline is not None
             else None,
         }
+
+
+def require_sent(record: RequestRecord) -> None:
+    """Fail the caller's action unless Home Assistant completed the command."""
+    if record.ha_reply is Handoff.NOT_SENT:
+        raise HomeAssistantError(f"Request not sent: {record.reason}")
+    if record.ha_reply is Handoff.UNKNOWN:
+        raise HomeAssistantError(
+            "Request sent with an unknown outcome. Check the outlet before retrying."
+        )
 
 
 MAX_SESSIONS = 4096
@@ -580,6 +591,14 @@ class Outlet(DataUpdateCoordinator):
                 )
                 self._evaluate(self._clock())
         self.async_set_updated_data(reading)
+
+    def arm(self) -> None:
+        """Arm for the user, or say why manual control stays off."""
+        self.set_manual_armed(True)
+        if not self.manual_armed:
+            # STOP leaves out the reasons that only concern new sessions.
+            reason = self._refusal_reason(reading=self.data, action=Action.STOP)
+            raise HomeAssistantError(f"Manual control not armed: {reason}")
 
     def _refusal_reason(
         self,

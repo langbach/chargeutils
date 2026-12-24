@@ -7,7 +7,7 @@ from homeassistant.const import UnitOfElectricCurrent, UnitOfPower
 from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 
-from . import OutletEntity
+from . import OutletEntity, require_sent
 from .lib.home_assistant import ProfileType
 
 
@@ -98,7 +98,7 @@ class PowerLimitRequest(OutletEntity, NumberEntity):
             )
         except DecimalException:
             watts = 0
-        await self.coordinator.async_request_power(watts)
+        require_sent(await self.coordinator.async_request_power(watts))
 
 
 class CurrentLimitRequest(OutletEntity, NumberEntity):
@@ -152,4 +152,4 @@ class CurrentLimitRequest(OutletEntity, NumberEntity):
             )
         except DecimalException:
             ma = 0
-        await self.coordinator.async_request_current(ma)
+        require_sent(await self.coordinator.async_request_current(ma))

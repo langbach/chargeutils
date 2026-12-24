@@ -108,7 +108,11 @@ async def request_ten_amps(adapter):
   even when manual writes are disabled.
 - Requests recheck the observed context and capabilities under a per-adapter
   lock. `HA_COMPLETED` means the HA service returned. Only the charger can
-  confirm acceptance. An exception yields `UNKNOWN` without retry.
+  confirm acceptance. An exception yields `UNKNOWN` without retry and is logged.
+  Errors from a start are logged by type only because they can quote the ID tag.
+- The integration's buttons, numbers and **Manual control** switch raise
+  `HomeAssistantError` with the reason when a request is refused. They also
+  raise after an unknown outcome. Check the outlet before retrying that one.
 - A manual call can still race with a session change after HA receives it.
   State polling can miss reconnects. Neither adapter offers guarded dispatch.
   The common `Charger.apply` path always returns `NOT_SENT`. Automated watt

@@ -877,3 +877,36 @@ async def test_connector_device_accepts_no_second_identifier(hass):
     with pytest.raises(HomeAssistantError, match="No matching idle OCPP connector"):
         await start("001ABC")
     assert not calls
+
+
+@pytest.mark.asyncio
+async def test_refused_actions_fail_the_caller(hass):
+    """An automation must stop instead of continuing after a refusal."""
+    from homeassistant.exceptions import HomeAssistantError
+
+    outlet, _ = await tagged_outlet(hass)
+    entities = {
+        i.translation_key: i.entity_id
+        for i in er.async_entries_for_config_entry(
+            er.async_get(hass), outlet.entry.entry_id
+        )
+    }
+
+    async def act(domain, service, key):
+        await hass.services.async_call(
+            domain, service, {"entity_id": entities[key]}, blocking=True
+        )
+
+    with pytest.raises(HomeAssistantError, match="manual_disabled"):
+        await act("button", "press", "stop_charging")
+    hass.states.async_set("input_boolean.handover", "off")
+    await hass.async_block_till_done()
+    with pytest.raises(HomeAssistantError, match="guard_not_on"):
+        await act("switch", "turn_on", "manual_control")
+    hass.states.async_set("input_boolean.handover", "on")
+    await hass.async_block_till_done()
+    await act("switch", "turn_on", "manual_control")
+    assert outlet.manual_armed
+    # The car has no transaction, so there is nothing to stop.
+    with pytest.raises(HomeAssistantError, match="unsupported"):
+        await act("button", "press", "stop_charging")

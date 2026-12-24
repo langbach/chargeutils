@@ -29,6 +29,10 @@ from scripts.build_component import build
 # ---------------------------------------------------------------------------
 
 
+class FakeHomeAssistantError(Exception):
+    """Stand in for homeassistant.exceptions.HomeAssistantError."""
+
+
 @dataclass
 class FakeState:
     state: str
@@ -311,6 +315,8 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
     const = types.ModuleType("homeassistant.const")
     core = types.ModuleType("homeassistant.core")
     config_entries = types.ModuleType("homeassistant.config_entries")
+    exceptions = types.ModuleType("homeassistant.exceptions")
+    exceptions.HomeAssistantError = FakeHomeAssistantError  # type: ignore[attr-defined]
     helpers = types.ModuleType("homeassistant.helpers")
     er = types.ModuleType("homeassistant.helpers.entity_registry")
     dr = types.ModuleType("homeassistant.helpers.device_registry")
@@ -525,6 +531,7 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
         ("homeassistant.const", const),
         ("homeassistant.core", core),
         ("homeassistant.config_entries", config_entries),
+        ("homeassistant.exceptions", exceptions),
         ("homeassistant.helpers", helpers),
         ("homeassistant.helpers.entity_registry", er),
         ("homeassistant.helpers.device_registry", dr),
@@ -1047,7 +1054,8 @@ def test_ocpp_watt_manual_control_lifecycle_disabling_reload_and_restart(
         # 1. Starts disarmed: zero service calls even when guard is on.
         hass.states.set("input_boolean.manual_garage", "on")
         assert e["manual_control"].is_on is False
-        await e["power_limit_request"].async_set_native_value(7000.0)
+        with pytest.raises(FakeHomeAssistantError, match="manual_disabled"):
+            await e["power_limit_request"].async_set_native_value(7000.0)
         assert not hass.services.calls
         assert e["last_request"].native_value == "not_sent"
         assert e["last_request"].extra_state_attributes["reason"] == "manual_disabled"
@@ -1060,8 +1068,10 @@ def test_ocpp_watt_manual_control_lifecycle_disabling_reload_and_restart(
                 hass.states.remove("input_boolean.manual_garage")
             else:
                 hass.states.set("input_boolean.manual_garage", bad_guard)
-            await e["stop_charging"].async_press()
-            await e["power_limit_request"].async_set_native_value(7000.0)
+            with pytest.raises(FakeHomeAssistantError, match="guard_not_on"):
+                await e["stop_charging"].async_press()
+            with pytest.raises(FakeHomeAssistantError, match="guard_not_on"):
+                await e["power_limit_request"].async_set_native_value(7000.0)
             assert not hass.services.calls
             assert e["last_request"].native_value == "not_sent"
             assert e["last_request"].extra_state_attributes["reason"] == "guard_not_on"
@@ -1128,7 +1138,8 @@ def test_ocpp_watt_manual_control_lifecycle_disabling_reload_and_restart(
         # 4. Disabling via ManualControlSwitch stops further writes immediately.
         await e["manual_control"].async_turn_off()
         assert e["manual_control"].is_on is False
-        await e["stop_charging"].async_press()
+        with pytest.raises(FakeHomeAssistantError, match="manual_disabled"):
+            await e["stop_charging"].async_press()
         assert len(hass.services.calls) == 1
         assert e["last_request"].native_value == "not_sent"
         assert e["last_request"].extra_state_attributes["reason"] == "manual_disabled"
@@ -1140,7 +1151,8 @@ def test_ocpp_watt_manual_control_lifecycle_disabling_reload_and_restart(
         e_reloaded = _all_entities(hass, entry)
         assert e_reloaded["manual_control"].is_on is False
         assert entry.runtime_data.adapter.allow_manual is False
-        await e_reloaded["stop_charging"].async_press()
+        with pytest.raises(FakeHomeAssistantError, match="manual_disabled"):
+            await e_reloaded["stop_charging"].async_press()
         assert len(hass.services.calls) == 1
         assert e_reloaded["last_request"].native_value == "not_sent"
 
@@ -1178,8 +1190,10 @@ def test_ocpp_watt_manual_control_lifecycle_disabling_reload_and_restart(
         e2 = _all_entities(hass2, restarted_entry)
         assert e2["manual_control"].is_on is False
         assert restarted_entry.runtime_data.adapter.allow_manual is False
-        await e2["power_limit_request"].async_set_native_value(6900.0)
-        await e2["stop_charging"].async_press()
+        with pytest.raises(FakeHomeAssistantError, match="manual_disabled"):
+            await e2["power_limit_request"].async_set_native_value(6900.0)
+        with pytest.raises(FakeHomeAssistantError, match="manual_disabled"):
+            await e2["stop_charging"].async_press()
         assert not hass2.services.calls
         assert e2["last_request"].native_value == "not_sent"
         assert e2["last_request"].extra_state_attributes["reason"] == "manual_disabled"
@@ -1317,7 +1331,8 @@ def test_component_refuses_watt_request_with_unknown_phases_or_profile(
             _hass.states.set("input_boolean.manual", "on")
             e = _all_entities(_hass, _entry)
             await e["manual_control"].async_turn_on()
-            await e["power_limit_request"].async_set_native_value(6900.0)
+            with pytest.raises(FakeHomeAssistantError, match=_reason):
+                await e["power_limit_request"].async_set_native_value(6900.0)
             assert not _hass.services.calls
             assert e["last_request"].native_value == "not_sent"
             assert e["last_request"].extra_state_attributes["reason"] == _reason
@@ -1413,7 +1428,8 @@ def test_component_start_session_binding_and_timeout_visibility(
         # Timeout on HA service call stays visibly unknown (never confirmed).
         hass.services.fail = True
         clock_now = clock_now + timedelta(seconds=10)
-        await e["stop_charging"].async_press()
+        with pytest.raises(FakeHomeAssistantError, match="unknown outcome"):
+            await e["stop_charging"].async_press()
         assert e["last_request"].native_value == "unknown"
         attrs2 = e["last_request"].extra_state_attributes
         assert attrs2["ha_reply"] == "unknown"
@@ -1937,7 +1953,8 @@ def test_round3_conflict_blocks_start(built_component: tuple[Path, Any]) -> None
         )
         attrs = dict(hass.states.require(POWER).attributes, transaction_id=43)
         hass.states.set(POWER, "11040", attrs)
-        await entities["start_charging"].async_press()
+        with pytest.raises(FakeHomeAssistantError, match="unsupported"):
+            await entities["start_charging"].async_press()
         assert not hass.services.calls
         assert (
             component.Action.START
@@ -2694,5 +2711,41 @@ def test_history_bound_rechecked_after_queue(
         assert o._history_full
         assert result.reason == "session_history_full"
         assert not h.services.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("guard", ["off", "unknown", None])
+def test_arming_without_handover_raises(
+    built_component: tuple[Path, Any], guard: str | None
+) -> None:
+    async def run() -> None:
+        hass, outlet, entities = await armed_outlet(built_component[1])
+        if guard is None:
+            hass.states.remove(GUARD)
+        else:
+            hass.states.set(GUARD, guard)
+        outlet._history_full = True
+        with pytest.raises(FakeHomeAssistantError, match="guard_not_on"):
+            await entities["manual_control"].async_turn_on()
+        assert not outlet.manual_armed
+        # Disarming must always succeed.
+        await entities["manual_control"].async_turn_off()
+
+    asyncio.run(run())
+
+
+def test_failed_limit_raises_once_and_is_logged(
+    built_component: tuple[Path, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    async def run() -> None:
+        hass, outlet, entities = await armed_outlet(built_component[1])
+        hass.services.fail = True
+        with pytest.raises(FakeHomeAssistantError, match="unknown outcome"):
+            await entities["power_limit_request"].async_set_native_value(7000.0)
+        assert len(hass.services.calls) == 1
+        assert outlet.last_record.state == "unknown"
+        assert outlet.last_record.sent_watts == 6900
+        assert "TimeoutError: simulated HA service timeout" in caplog.text
 
     asyncio.run(run())
