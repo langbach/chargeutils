@@ -85,3 +85,9 @@ def test_exclude_unrelated_files(
     with ZipFile(tmp_path / "package.zip") as archive:
         assert "lib/stale.py" not in archive.namelist()
         assert "other.png" not in archive.namelist()
+
+
+def test_minimum_home_assistant_version() -> None:
+    """HA ships probatio, which the config flow imports, from 2026.9.0."""
+    config = json.loads((ROOT / "hacs.json").read_text())
+    assert config["homeassistant"] == "2026.9.0"

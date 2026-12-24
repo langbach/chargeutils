@@ -4,6 +4,8 @@ Marketplace release 0.1.0 creates a read-only device for each outlet.
 Keep OCPP or Matter connected. It provides the source entities and handles
 communication with the charger. The examples below work without manual controls.
 
+Home Assistant 2026.9.0 or newer is required. CI tests 2026.10.4 and 2026.12.2.
+
 ## Install through Marketplace
 
 1. Add [langbach/chargeutils](https://github.com/langbach/chargeutils) as a
