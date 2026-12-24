@@ -33,12 +33,15 @@ async def begin(hass, backend):
     return await flow.async_configure(menu["flow_id"], {"next_step_id": backend})
 
 
-def add_sources(hass, backend, device, items):
+def add_sources(hass, backend, device, items, *, flat_ids=None):
+    """Add one connector. Pass flat_ids for a charger with a single connector."""
     cfg = MockConfigEntry(domain=backend)
     cfg.add_to_hass(hass)
     dev = dr.async_get(hass).async_get_or_create(
         config_entry_id=cfg.entry_id,
-        identifiers={(backend, device + "-conn1" if backend == "ocpp" else device)},
+        identifiers={(backend, item) for item in flat_ids}
+        if flat_ids
+        else {(backend, device + "-conn1" if backend == "ocpp" else device)},
         name=device,
     )
     for name, value, attrs in items:
@@ -52,6 +55,8 @@ def add_sources(hass, backend, device, items):
             "other": f"ocpp.{device}.conn1.power_active_import.sensor",
             "maximum": f"number.ocpp.{device}.maximum_current",
         }.get(key, key)
+        if flat_ids:
+            uid = uid.replace(".conn1.", ".")
         translation = {
             "plug": "evse_plug_state",
             "charging": "evse_charging_status",
@@ -336,7 +341,9 @@ async def test_manual_watt_handover(hass):
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
-async def tagged_outlet(hass, *, extra=(), measurements=None, options=None):
+async def tagged_outlet(
+    hass, *, extra=(), measurements=None, options=None, flat_ids=None
+):
     """Configure an idle OCPP outlet with a live generation and a handover."""
     add_sources(
         hass,
@@ -356,6 +363,7 @@ async def tagged_outlet(hass, *, extra=(), measurements=None, options=None):
             ),
             *extra,
         ],
+        flat_ids=flat_ids,
     )
     registry = er.async_get(hass)
     guard = registry.async_get_or_create(
@@ -794,4 +802,78 @@ async def test_losing_an_accepted_limit_still_disarms(hass, state):
     assert not outlet.manual_armed
     with routed:
         assert (await outlet.async_request_current(16000)).state == "not_sent"
+    assert not calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ids", [{"ABC123", "garage"}, {"garage"}])
+async def test_tagged_start_on_single_connector_charger(hass, ids):
+    """OCPP registers the charger device under its own ID and its HA name."""
+    outlet, start = await tagged_outlet(hass, flat_ids=ids)
+    outlet.set_manual_armed(True)
+    calls = []
+
+    async def record(call):
+        calls.append(dict(call.data))
+
+    hass.services.async_register("ocpp", "start_transaction", record)
+    await start("001ABC")
+    assert calls == [{"devid": "garage", "conn_id": 1, "id_tag": "001ABC"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ids", "change"),
+    [
+        ({"ABC123", "garage"}, {"conn_id": 2}),
+        ({"ABC123", "garage"}, {"devid": "ABC123"}),
+        ({"ABC123", "garage"}, {"devid": "neighbour"}),
+        ({"ABC123", "other"}, {}),
+        ({"garage", "garage-conn1"}, {}),
+        ({"garage", "garage-conn2"}, {}),
+        ({"garage-conn1"}, {}),
+        ({"ABC123", "garage", "neighbour"}, {}),
+    ],
+)
+async def test_single_connector_match_stays_exact(hass, ids, change):
+    """A second identifier must not admit another connector or charger."""
+    from homeassistant.exceptions import HomeAssistantError
+
+    outlet, start = await tagged_outlet(hass, flat_ids=ids)
+    calls = []
+
+    async def record(call):
+        calls.append(call)
+
+    hass.services.async_register("ocpp", "start_transaction", record)
+    attrs = dict(hass.states.get("switch.control").attributes)
+    hass.states.async_set("switch.control", "off", {**attrs, **change})
+    await hass.async_block_till_done()
+    outlet.set_manual_armed(True)
+    with pytest.raises(HomeAssistantError, match="No matching idle OCPP connector"):
+        await start("001ABC")
+    assert not calls
+
+
+@pytest.mark.asyncio
+async def test_connector_device_accepts_no_second_identifier(hass):
+    """A numbered connector has exactly one identifier and stays strict."""
+    from homeassistant.exceptions import HomeAssistantError
+
+    outlet, start = await tagged_outlet(hass)
+    calls = []
+
+    async def record(call):
+        calls.append(call)
+
+    hass.services.async_register("ocpp", "start_transaction", record)
+    registry = dr.async_get(hass)
+    registry.async_update_device(
+        outlet.entry.data["device"],
+        new_identifiers={("ocpp", "garage-conn1"), ("ocpp", "garage-conn2")},
+    )
+    await hass.async_block_till_done()
+    outlet.set_manual_armed(True)
+    with pytest.raises(HomeAssistantError, match="No matching idle OCPP connector"):
+        await start("001ABC")
     assert not calls

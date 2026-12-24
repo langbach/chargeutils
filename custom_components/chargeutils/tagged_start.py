@@ -32,16 +32,22 @@ def _target(hass, outlet, button):
     device = dr.async_get(hass).async_get(control.device_id)
     if not device:
         return None
-    if control.unique_id == f"switch.ocpp.{cpid}.conn{port}.charge_control":
-        expected = f"{cpid}-conn{port}"
-    elif port == 1 and control.unique_id == f"switch.ocpp.{cpid}.charge_control":
-        expected = cpid
-    else:
-        return None
     registered = {
         identity for domain, identity in device.identifiers if domain == "ocpp"
     }
-    return address if registered == {expected} else None
+    if control.unique_id == f"switch.ocpp.{cpid}.conn{port}.charge_control":
+        matched = registered == {f"{cpid}-conn{port}"}
+    elif port == 1 and control.unique_id == f"switch.ocpp.{cpid}.charge_control":
+        # A single connector sits on the charger device. OCPP registers that
+        # device under both the charger's own ID and its Home Assistant name.
+        matched = (
+            cpid in registered
+            and len(registered) <= 2
+            and not any(item.startswith(f"{cpid}-conn") for item in registered)
+        )
+    else:
+        matched = False
+    return address if matched else None
 
 
 def register(hass):
