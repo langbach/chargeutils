@@ -1108,6 +1108,10 @@ def first_limit_pending(previous: State | None, state: State) -> bool:
     )
 
 
+_ACTIVE = ("charging", "occupied", "suspendedev", "suspendedevse")
+_PLUG_PHASES = (*_ACTIVE, "preparing", "available", "finishing")
+
+
 class OcppAdapter(Adapter):
     """lbbrhzn/ocpp connector status and session limit, never station maximum."""
 
@@ -1165,6 +1169,9 @@ class OcppAdapter(Adapter):
         self._bound_targets: set[str] = set()
         self._last_phase: str | None = None
         self._last_generation: int | None = None
+        self._live: tuple[str, int] | None = None
+        self._paused: str | None = None
+        self._interrupted = False
 
     def observe_status(self, state: str, previous: str | None = None) -> None:
         """Observe queued transitions even if the latest live state is newer."""
@@ -1173,45 +1180,91 @@ class OcppAdapter(Adapter):
         # Repeated Preparing updates and plugs after a disconnect are not evidence
         # of another replug. Faults and reservations can mask a disconnect.
         prior = (previous or "").lower()
-        was_active = prior in (
-            "charging",
-            "occupied",
-            "suspendedev",
-            "suspendedevse",
-        ) or (
+        if state not in _PLUG_PHASES:
+            self._interrupted = True
+        was_active = prior in _ACTIVE or (
             self._last_phase == "active"
             and prior not in ("available", "finishing", "preparing")
         )
-        if state in ("available", "finishing") or (state == "preparing" and was_active):
+        if state == "preparing" and was_active:
+            if prior not in _ACTIVE:
+                self._interrupted = True
+            self._pause_or_disconnect()
+            self._last_phase = state
+        elif state in ("available", "finishing"):
             self.record_disconnect()
             self._last_phase = state
+
+    def _reported_transaction(self) -> tuple[str | None, object]:
+        """Only Charge Control reports the transaction while the car is paused.
+
+        The session limits are unavailable then, so a value they still show
+        may belong to a car that has left.
+        """
+        session, generation, _, _ = _ocpp_session_meta(self._get(self._switch))
+        return session, generation
+
+    def _pause_or_disconnect(self) -> None:
+        """OCPP 2.x reports Preparing when the car pauses in one transaction.
+
+        Keep that transaction only on a direct step from an active status.
+        """
+        live = self._live
+        if (
+            live is not None
+            and not self._interrupted
+            and live[0] not in self._closed
+            and self._reported_transaction() == live
+        ):
+            self._paused = live[0]
+            self._connection_epoch = None
+        else:
+            self.record_disconnect()
+
+    def _check_paused(self, active: bool) -> None:
+        """Retire a paused transaction as soon as it is no longer reported."""
+        if self._paused is None:
+            return
+        reported = self._reported_transaction()
+        if reported == self._live and not self._interrupted:
+            if active:
+                self._paused = None
+        elif reported[0] in (None, self._paused):
+            self.record_disconnect(self._paused)
+        else:
+            # The new transaction may already be known. Retire only the old one.
+            self._connection_epoch = None
+            self._retire(self._paused)
+            self._observed_sessions.discard(self._paused)
+            self._paused = None
 
     def record_disconnect(self, reported: str | None = None) -> None:
         """Invalidate the last profile even when the status callback was delayed."""
         self._connection_epoch = None
         self._start_until = None
+        self._paused = None
         if self._on_disconnect is not None:
             self._closed.update(self._on_disconnect())
         for tx in (*self._observed_sessions, reported):
-            if not tx or tx in self._closed:
-                continue
-            if len(self._closed) >= 4096 or len(tx) > 128:
-                self._overflow = True
-            else:
-                self._closed.add(tx)
-            if self._on_closed:
-                self._on_closed(tx)
+            if tx:
+                self._retire(tx)
         self._observed_sessions.clear()
+
+    def _retire(self, tx: str) -> None:
+        if tx in self._closed:
+            return
+        if len(self._closed) >= 4096 or len(tx) > 128:
+            self._overflow = True
+        else:
+            self._closed.add(tx)
+        if self._on_closed:
+            self._on_closed(tx)
 
     def _track_connection(
         self, state: str, generation: int | None, conflict: bool
     ) -> None:
         """A transaction may appear mid-connection, including after Preparing."""
-        phase = (
-            "active"
-            if state in ("charging", "occupied", "suspendedev", "suspendedevse")
-            else state
-        )
+        phase = "active" if state in _ACTIVE else state
         if (
             self._connection_epoch is None
             or conflict
@@ -1338,7 +1391,14 @@ class OcppAdapter(Adapter):
             for reported in (cur_session, pwr_session, switch_tx):
                 self.record_disconnect(reported)
         elif state == "preparing" and self._last_phase == "active":
-            self.record_disconnect()
+            self._pause_or_disconnect()
+        if state not in _PLUG_PHASES:
+            self._interrupted = True
+        self._check_paused(state in _ACTIVE)
+        if state in _ACTIVE:
+            self._interrupted = False
+            if session is not None and valid_gen is not None and not meta_conflict:
+                self._live = (session, valid_gen)
         if connected or state == "preparing":
             for tx in (cur_session, pwr_session, switch_tx):
                 if tx and tx not in self._observed_sessions:

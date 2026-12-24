@@ -204,7 +204,10 @@ retention policy separately to both.
 
 A disconnect retires every outstanding ID, including values seen only
 in queued events or restored from a prior run. A delayed transition from
-active charging to Preparing also retires the previous session. The adapter
+active charging to Preparing also retires the previous session, unless Charge
+Control still reports the same open transaction. OCPP 2.x chargers report that
+when the car pauses. Release 0.15.0 of the OCPP integration does not expose the
+transaction on Charge Control, so there the session stays retired. The adapter
 checks the live transaction sources both before queueing and at dispatch.
 
 The history holds up to 4,096 distinct IDs of at most 128 characters each.

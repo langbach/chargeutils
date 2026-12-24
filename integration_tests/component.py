@@ -945,3 +945,47 @@ async def test_options_can_be_saved_without_a_guard(hass):
     form = await flow.async_init(entry.entry_id)
     result = await flow.async_configure(form["flow_id"], {"manual_enabled": False})
     assert result["type"] == "create_entry"
+
+
+@pytest.mark.asyncio
+async def test_pause_in_one_transaction_keeps_limits_usable(hass):
+    """OCPP 2.x reports Preparing while the same transaction stays open."""
+    outlet, _, calls, routed = await limited_outlet(hass)
+    control = dict(hass.states.get("switch.control").attributes)
+
+    async def show(status, tx):
+        active = status == "Charging"
+        hass.states.async_set("sensor.status", status)
+        hass.states.async_set(
+            "switch.control",
+            "on" if active else "off",
+            {**control, "transaction_id": tx},
+        )
+        hass.states.async_set(
+            "number.limit",
+            "unknown" if active else "unavailable",
+            {**SESSION_LIMIT, "transaction_id": tx} if active else {},
+        )
+        await hass.async_block_till_done()
+
+    for status in ("Charging", "Preparing", "Charging"):
+        await show(status, "43")
+    outlet.set_manual_armed(True)
+    with routed:
+        assert (await outlet.async_request_current(10000)).state != "not_sent"
+    # The next transaction replaces the paused one without a new plug event.
+    await show("Preparing", "43")
+    await show("Preparing", "44")
+    await show("Charging", "44")
+    assert outlet._closed_sessions == {"43"}
+    outlet.set_manual_armed(True)
+    with routed:
+        assert (await outlet.async_request_current(12000)).state != "not_sent"
+    assert [call["value"] for call in calls] == [10.0, 12.0]
+    # A real disconnect still retires the session.
+    await show("Available", None)
+    await show("Charging", "44")
+    outlet.set_manual_armed(True)
+    with routed:
+        assert (await outlet.async_request_current(10000)).state == "not_sent"
+    assert len(calls) == 2

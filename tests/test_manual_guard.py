@@ -602,7 +602,7 @@ def test_failed_tagged_start_never_logs_the_tag(
             ha.services.calls.append(("ocpp", "start_transaction", {}))
             raise RuntimeError(f"rejected {args}")
 
-        ha.services.async_call = reject  # type: ignore[method-assign,assignment]
+        ha.services.async_call = reject  # type: ignore[method-assign]
         reply = await adapter.dispatch(
             adapter.read().snapshot.context, action=Action.START, id_tag="001ABC"
         )
