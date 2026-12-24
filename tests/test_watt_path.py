@@ -665,3 +665,42 @@ def test_invalid_profile_at_enqueue_cannot_become_authorized() -> None:
         assert len(ha.services.calls) == 1
 
     asyncio.run(run())
+
+
+def test_fractional_overdraw_is_reported_above_limit() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from chargeutils.verify import (
+        ObservationWindow,
+        PowerEvidence,
+        Request,
+        sample_from_reading,
+    )
+
+    ha = FakeHA()
+    adapter = watt_ocpp(ha, include_current=False)
+    before = adapter.read()
+    sent = datetime.now(UTC)
+    window = ObservationWindow(
+        Request(
+            context=before.snapshot.context,
+            sent_at=sent,
+            deadline=sent + timedelta(seconds=90),
+            watts=6900,
+            baseline=sample_from_reading(before),
+        )
+    )
+    for value, expected in (
+        ("6.900000000000001", PowerEvidence.WITHIN_LIMIT),
+        ("6.9004", PowerEvidence.ABOVE_LIMIT),
+    ):
+        ha.states["sensor.power"] = FakeState(
+            value,
+            {
+                "unit_of_measurement": "kW",
+                "source_timestamp": datetime.now(UTC).isoformat(),
+            },
+        )
+        window.observe(sample_from_reading(adapter.read()))
+        evidence = window.assess(now=datetime.now(UTC)).power_evidence
+        assert evidence is expected

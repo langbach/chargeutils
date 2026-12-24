@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, DecimalException
+from decimal import ROUND_CEILING, Decimal, DecimalException
 from enum import StrEnum
 from typing import Protocol
 from uuid import uuid4
@@ -98,6 +98,22 @@ def _scaled(value: object, factor: int) -> int | None:
             return None
         scaled = n * factor
         return int(scaled) if scaled == scaled.to_integral_value() else None
+    except DecimalException:
+        return None
+
+
+def _measured(value: str, factor: int) -> int | None:
+    """Round a meter reading up to a whole unit, so it never hides an overdraw.
+
+    Setpoints and limits use _scaled and stay exact. Summed phases carry binary
+    floating point noise, so digits below a millionth of a unit are dropped.
+    """
+    try:
+        n = Decimal(value)
+        if not n.is_finite() or n.adjusted() > 9 or len(n.as_tuple().digits) > 20:
+            return None
+        scaled = (n * factor).quantize(Decimal("1e-6"))
+        return int(scaled.to_integral_value(rounding=ROUND_CEILING))
     except DecimalException:
         return None
 
@@ -705,7 +721,7 @@ class Adapter:
         if power and _value(power) is not None:
             unit = power.attributes.get("unit_of_measurement")
             if unit in ("W", "kW"):
-                reported = _scaled(power.state, 1000 if unit == "kW" else 1)
+                reported = _measured(power.state, 1000 if unit == "kW" else 1)
             if reported is not None and stamp is not None and stamp >= self._since:
                 power_source_at = stamp
                 watts = reported

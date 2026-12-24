@@ -56,7 +56,8 @@ an adapter invalidates earlier contexts.
 | Current | Confirmed session value with transaction ID and charger generation | User maximum current sensor, or an explicitly mapped writable number if available |
 | Session identity | Reported transaction ID and observed generation | No inferred transaction ID. Plug transitions change the local context. |
 
-A display-only power reading in W or kW appears as `reported_power_w`.
+A display-only power reading in W or kW appears as `reported_power_w`,
+rounded up to a whole watt. Limits and setpoints are never rounded.
 The stricter `snapshot.power_w` requires an ISO 8601 `source_timestamp`
 attribute with a UTC offset, observed since the adapter established its current
 context and no later than the read. This is an optional convention for a

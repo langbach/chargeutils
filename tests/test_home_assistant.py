@@ -564,3 +564,50 @@ def test_future_current_limit_requires_a_new_timestamp() -> None:
     assert adapter.read().snapshot.limits[0].observed_at is None
     attrs["source_timestamp"] = now.isoformat()
     assert adapter.read().snapshot.limits[0].observed_at == now
+
+
+@pytest.mark.parametrize(
+    ("raw", "unit", "watts"),
+    [
+        ("7360.5", "W", 7361),
+        ("7359.812", "W", 7360),
+        ("7.3605", "kW", 7361),
+        ("6900.0", "W", 6900),
+        ("0.0004", "kW", 1),
+        ("0.0", "kW", 0),
+        ("-5.5", "W", -5),
+        # Binary noise from summed phases is not an overdraw.
+        (str(2.1 + 2.1 + 2.7), "kW", 6900),
+        ("6.900000000000001", "kW", 6900),
+        ("6.8999999999999995", "kW", 6900),
+        # A real excess counts, however small.
+        ("6.900300000000001", "kW", 6901),
+        ("nan", "W", None),
+        ("inf", "W", None),
+        ("1e12", "W", None),
+        ("bad", "W", None),
+    ],
+)
+def test_fractional_meter_reading(raw: str, unit: str, watts: int | None) -> None:
+    ha = FakeHA()
+    adapter = ocpp(ha)
+    adapter.read()
+    ha.states["sensor.power"] = FakeState(
+        raw,
+        {
+            "unit_of_measurement": unit,
+            "source_timestamp": datetime.now(UTC).isoformat(),
+        },
+    )
+    reading = adapter.read()
+    assert reading.reported_power_w == watts
+    assert reading.snapshot.power_w == watts
+
+
+@pytest.mark.parametrize("step", ["0.5", "1.0005"])
+def test_fractional_setpoint_range_is_not_rounded(step: str) -> None:
+    ha = FakeHA()
+    ha.states["number.limit"] = FakeState(
+        "16000", {"min": 6000, "max": 16000, "step": step, "unit_of_measurement": "mA"}
+    )
+    assert matter(ha, current="number.limit").read().adjustable_current is None
