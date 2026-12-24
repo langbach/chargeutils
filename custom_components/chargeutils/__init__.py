@@ -24,6 +24,7 @@ from .lib.home_assistant import (
     MatterAdapter,
     OcppAdapter,
     ProfileType,
+    first_limit_pending,
 )
 from .lib.model import Action, Target
 from .lib.sources import SOURCES, matches
@@ -541,8 +542,13 @@ class Outlet(DataUpdateCoordinator):
                 self._remember(state.attributes.get("transaction_id"))
         if (
             reported is None
-            or reported.state in ("unknown", "unavailable")
+            or reported.state == "unavailable"
             or reported.attributes.get("restored")
+        ):
+            return True
+        if reported.state == "unknown" and (
+            source == self.ids.get("charge_control")
+            or not first_limit_pending(event.data.get("old_state"), reported)
         ):
             return True
         attrs = reported.attributes

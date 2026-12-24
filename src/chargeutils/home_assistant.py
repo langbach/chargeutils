@@ -71,6 +71,15 @@ def _value(state: State | None) -> str | None:
     return state.state
 
 
+def _available(state: State | None) -> bool:
+    """An available number is unknown until its first limit has been accepted."""
+    return (
+        state is not None
+        and state.state not in ("unavailable", "")
+        and not state.attributes.get("restored")
+    )
+
+
 def _flag(state: State | None) -> bool | None:
     return {"on": True, "off": False}.get(_value(state) or "")
 
@@ -192,7 +201,7 @@ def watt_limit_for_ceiling(
 
 
 def _range(state: State | None) -> CurrentRange | None:
-    if state is None or _value(state) is None:
+    if state is None or not _available(state):
         return None
     attrs = state.attributes
     unit = str(attrs.get("unit_of_measurement"))
@@ -215,7 +224,7 @@ def _range(state: State | None) -> CurrentRange | None:
 
 
 def _power_range(state: State | None) -> PowerRange | None:
-    if state is None or _value(state) is None:
+    if state is None or not _available(state):
         return None
     attrs = state.attributes
     if attrs.get("unit_of_measurement") != "W":
@@ -316,7 +325,7 @@ def _resolve_profile(
 
 def _invalid_purpose(state: State | None, *, required: bool = False) -> bool:
     """Reject conflicting aliases and require explicit TxProfile for OCPP watts."""
-    if state is None or _value(state) is None:
+    if state is None or not _available(state):
         return required
     purposes = [
         state.attributes[key]
@@ -1045,6 +1054,29 @@ def _ocpp_session_meta(
         generation,
         present,
         malformed,
+    )
+
+
+def first_limit_pending(previous: State | None, state: State) -> bool:
+    """True while an available session number still waits for its first limit.
+
+    A number that loses an accepted value also becomes unknown. Only the step
+    from unavailable, or a repeat for the same transaction, is a normal start.
+    """
+    if previous is None or previous.state not in ("unavailable", "unknown"):
+        return False
+    session, generation, _, malformed = _ocpp_session_meta(state)
+    return (
+        _available(state)
+        and not malformed
+        and session is not None
+        and type(generation) is int
+        and state.attributes.get("confirmed_current") is None
+        and state.attributes.get("confirmed_power") is None
+        and (
+            previous.state == "unavailable"
+            or _ocpp_session_meta(previous)[:2] == (session, generation)
+        )
     )
 
 

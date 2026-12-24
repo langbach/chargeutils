@@ -336,7 +336,7 @@ async def test_manual_watt_handover(hass):
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
-async def tagged_outlet(hass):
+async def tagged_outlet(hass, *, extra=(), measurements=None, options=None):
     """Configure an idle OCPP outlet with a live generation and a handover."""
     add_sources(
         hass,
@@ -354,6 +354,7 @@ async def tagged_outlet(hass):
                     "transaction_id": None,
                 },
             ),
+            *extra,
         ],
     )
     registry = er.async_get(hass)
@@ -364,16 +365,19 @@ async def tagged_outlet(hass):
     form = await begin(hass, "ocpp")
     submit = hass.config_entries.flow.async_configure
     result = await submit(form["flow_id"], {"status": "sensor.status"})
+    if measurements:
+        result = await submit(form["flow_id"], measurements)
     await hass.async_block_till_done()
     entry = result["result"]
-    options = hass.config_entries.options
-    form = await options.async_init(entry.entry_id)
-    result = await options.async_configure(
+    flow = hass.config_entries.options
+    form = await flow.async_init(entry.entry_id)
+    result = await flow.async_configure(
         form["flow_id"],
         {
             "manual_enabled": True,
             "manual_guard": guard.entity_id,
             "charge_control": "switch.control",
+            **(options or {}),
         },
     )
     assert result["type"] == "create_entry", result
@@ -671,3 +675,123 @@ async def test_tagged_start_cannot_follow_two_delayed_sessions(hass):
     assert outlet.last_record.verdict.value == "context_changed"
     assert outlet.last_record.bound_session_id is None
     assert not outlet.manual_armed
+
+
+SESSION_LIMIT = {
+    "min": 0,
+    "max": 32.0,
+    "step": 1,
+    "mode": "auto",
+    "profile_purpose": "TxProfile",
+    "transaction_id": "43",
+    "charger_generation": 1,
+    "profile_id": 1001,
+    "confirmed_current": None,
+    "unit_of_measurement": "A",
+    "icon": "mdi:ev-station",
+    "friendly_name": "garage Session Current Limit",
+}
+
+
+async def limited_outlet(hass):
+    """Arm an idle outlet that also maps the real Session Current Limit."""
+    from unittest.mock import patch
+
+    outlet, start = await tagged_outlet(
+        hass,
+        extra=[("number.limit", "unavailable", {})],
+        measurements={"session_current": "number.limit"},
+        options={"profile_type": "A"},
+    )
+    outlet.set_manual_armed(True)
+    calls = []
+    call_service = hass.services.async_call
+
+    async def route(domain, service, data=None, *args, **kwargs):
+        if (data or {}).get("entity_id") == "number.limit":
+            calls.append(dict(data))
+            return None
+        return await call_service(domain, service, data, *args, **kwargs)
+
+    routed = patch.object(
+        type(hass.services), "async_call", new=lambda self, *a, **kw: route(*a, **kw)
+    )
+    return outlet, start, calls, routed
+
+
+@pytest.mark.asyncio
+async def test_first_limit_after_tagged_start(hass):
+    """A new session leaves the limit unknown without withdrawing permission."""
+    outlet, start, calls, routed = await limited_outlet(hass)
+
+    async def accept(call):
+        return None
+
+    hass.services.async_register("ocpp", "start_transaction", accept)
+    await start("001ABC")
+    attrs = dict(hass.states.get("switch.control").attributes)
+    hass.states.async_set("sensor.status", "Charging")
+    hass.states.async_set("switch.control", "on", {**attrs, "transaction_id": "43"})
+    hass.states.async_set("number.limit", "unknown", SESSION_LIMIT)
+    await hass.async_block_till_done()
+    assert outlet.manual_armed
+    assert outlet.last_record.bound_session_id == "43"
+    items = er.async_entries_for_config_entry(er.async_get(hass), outlet.entry.entry_id)
+    request = next(
+        i.entity_id for i in items if i.translation_key == "current_limit_request"
+    )
+    assert hass.states.get(request).state == "unknown"
+    with routed:
+        await hass.services.async_call(
+            "number", "set_value", {"entity_id": request, "value": 10}, blocking=True
+        )
+    assert calls == [{"entity_id": "number.limit", "value": 10.0}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"transaction_id": None},
+        {"transaction_id": "44"},
+        {"charger_generation": 2},
+        {"charger_generation": None},
+        {"confirmed_current": 10},
+    ],
+)
+async def test_unknown_limit_with_changed_identity_disarms(hass, change):
+    outlet, _, calls, routed = await limited_outlet(hass)
+    attrs = dict(hass.states.get("switch.control").attributes)
+    hass.states.async_set("sensor.status", "Charging")
+    hass.states.async_set("switch.control", "on", {**attrs, "transaction_id": "43"})
+    hass.states.async_set("number.limit", "unknown", SESSION_LIMIT)
+    await hass.async_block_till_done()
+    assert outlet.manual_armed
+    hass.states.async_set("number.limit", "unknown", {**SESSION_LIMIT, **change})
+    await hass.async_block_till_done()
+    assert not outlet.manual_armed
+    with routed:
+        assert (await outlet.async_request_current(10000)).state == "not_sent"
+    assert not calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["unknown", "unavailable"])
+async def test_losing_an_accepted_limit_still_disarms(hass, state):
+    outlet, _, calls, routed = await limited_outlet(hass)
+    attrs = dict(hass.states.get("switch.control").attributes)
+    hass.states.async_set("sensor.status", "Charging")
+    hass.states.async_set("switch.control", "on", {**attrs, "transaction_id": "43"})
+    hass.states.async_set(
+        "number.limit", "10", {**SESSION_LIMIT, "confirmed_current": 10.0}
+    )
+    await hass.async_block_till_done()
+    assert outlet.manual_armed
+    hass.states.async_set(
+        "number.limit", state, SESSION_LIMIT if state == "unknown" else {}
+    )
+    await hass.async_block_till_done()
+    assert not outlet.manual_armed
+    with routed:
+        assert (await outlet.async_request_current(16000)).state == "not_sent"
+    assert not calls
