@@ -910,3 +910,38 @@ async def test_refused_actions_fail_the_caller(hass):
     # The car has no transaction, so there is nothing to stop.
     with pytest.raises(HomeAssistantError, match="unsupported"):
         await act("button", "press", "stop_charging")
+
+
+@pytest.mark.asyncio
+async def test_options_can_be_saved_without_a_guard(hass):
+    """Leaving the hand-over empty is valid only while control is disabled."""
+    outlet, _ = await tagged_outlet(hass)
+    entry = outlet.entry
+    flow = hass.config_entries.options
+
+    def guard_field(form):
+        return next(k for k in form["data_schema"].schema if k == "manual_guard")
+
+    form = await flow.async_init(entry.entry_id)
+    assert guard_field(form).description == {
+        "suggested_value": "input_boolean.handover"
+    }
+    form = await flow.async_configure(form["flow_id"], {"manual_enabled": True})
+    assert form["errors"] == {"manual_guard": "missing_guard"}
+
+    # The saved guard has been deleted, so nothing can be suggested.
+    er.async_get(hass).async_remove("input_boolean.handover")
+    await hass.async_block_till_done()
+    form = await flow.async_init(entry.entry_id)
+    assert guard_field(form).description is None
+    result = await flow.async_configure(form["flow_id"], {"manual_enabled": False})
+    assert result["type"] == "create_entry"
+    await hass.async_block_till_done()
+    assert not entry.runtime_data.manual_configured
+
+    # A first visit with control off must not demand a guard either.
+    hass.config_entries.async_update_entry(entry, options={})
+    await hass.async_block_till_done()
+    form = await flow.async_init(entry.entry_id)
+    result = await flow.async_configure(form["flow_id"], {"manual_enabled": False})
+    assert result["type"] == "create_entry"

@@ -285,9 +285,12 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
     probatio = types.ModuleType("probatio")
 
     class _Marker:
-        def __init__(self, schema: str, default: Any = None) -> None:
+        def __init__(
+            self, schema: str, default: Any = None, description: Any = None
+        ) -> None:
             self.schema = schema
             self.default = default
+            self.description = description
 
         def __hash__(self) -> int:
             return hash(self.schema)

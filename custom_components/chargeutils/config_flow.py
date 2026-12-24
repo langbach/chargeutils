@@ -267,9 +267,12 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
             vol.Required(
                 "manual_enabled", default=current.get("manual_enabled") is True
             ): bool,
+            # A default would be filled in again when the field is left empty.
             vol.Optional(
                 "manual_guard",
-                default="" if guard_replaced else saved_guard,
+                description=None
+                if guard_replaced
+                else {"suggested_value": saved_guard},
             ): EntitySelector(EntitySelectorConfig(domain=GUARD_DOMAINS)),
         }
         for key, domains in CONTROL_FIELDS[backend].items():
