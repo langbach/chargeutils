@@ -10,20 +10,20 @@
         }
       },
       "ocpp": {
-        "title": "Select one outlet",
+        "title": "Choose outlet",
         "data": {
-          "status": "Connector status"
+          "status": "Outlet"
         }
       },
       "matter": {
-        "title": "Select one outlet",
+        "title": "Choose outlet",
         "data": {
-          "plug": "Vehicle plugged in"
+          "plug": "Outlet"
         }
       },
       "measurements": {
-        "title": "Choose sources",
-        "description": "Use only entities for the same outlet as {outlet}. Leave optional measurements blank when unsure. New outlets start read-only.",
+        "title": "Choose measurements",
+        "description": "Chargeutils could not find all measurements for {outlet} by itself. Choose only measurements from this outlet, and leave optional fields empty when unsure. Chargeutils only reads until you turn control on yourself.",
         "data": {
           "charging": "Charging",
           "supply": "Charging enabled",
@@ -47,24 +47,32 @@
   "options": {
     "step": {
       "init": {
-        "title": "Manual control for {outlet}",
-        "description": "Choose a registered entity independent of the charger and Chargeutils. Turn it on before arming manual control. Arm again after a reload, restart or loss of hand-over.",
+        "title": "Settings for {outlet}",
+        "description": "Chargeutils only reads until you allow control here. Afterwards, also turn on Manual control on the device. Do that again each time Home Assistant has restarted or the permission switch has been off.",
         "data": {
-          "preparing_connected": "Preparing or Finishing means a car is plugged in (display only)",
-          "manual_enabled": "Enable manual control entities for this outlet",
-          "manual_guard": "Hand-over entity (must be on to send)",
-          "charge_control": "Charge control switch (start/stop)",
-          "session_power": "Session power limit (W, never station maximum)",
+          "preparing_connected": "Show the car as connected when the charger reports Preparing or Finishing",
+          "manual_enabled": "Allow control of this outlet",
+          "manual_guard": "Permission switch (must be on before Chargeutils may control)",
+          "charge_control": "Switch that starts and stops charging",
+          "session_power": "Power limit for the current charging session (W)",
           "power_limit": "Power limit (W)",
-          "profile_type": "Charger limit profile type (W, A or unknown)",
-          "phases": "Fixed phase count (1, 3 or unknown)",
-          "start_supported": "Allow Matter start (only after verifying HA fix)"
+          "profile_type": "The charger accepts limits in",
+          "phases": "Number of phases",
+          "start_supported": "Allow starting a charge through Matter"
+        },
+        "data_description": {
+          "preparing_connected": "Turn this on if your charger only reports it with the cable in the car. It only changes what is shown.",
+          "manual_guard": "Choose a switch in Home Assistant that does not belong to the charger or Chargeutils. When you turn it off, Chargeutils sends no more commands. It does not cut the power.",
+          "session_power": "Do not choose the maximum for the whole charger.",
+          "profile_type": "W is watts and A is amperes. Choose unknown if you are not sure.",
+          "phases": "Choose 1 or 3 only if the car always charges with that number. Otherwise choose unknown.",
+          "start_supported": "Turn this on only after checking that starting works with your version of Home Assistant."
         }
       }
     },
     "error": {
-      "missing_guard": "Name a hand-over entity to enable manual control.",
-      "invalid_guard": "Choose a registered input_boolean, binary_sensor or switch independent of the charger and Chargeutils.",
+      "missing_guard": "Choose a permission switch to allow control.",
+      "invalid_guard": "Choose an input_boolean, binary_sensor or switch that does not belong to the charger or Chargeutils.",
       "invalid_source": "Select an active entity on this device.",
       "invalid_profile": "Choose W, A or unknown.",
       "invalid_phases": "Choose 1, 3 or unknown."
@@ -87,7 +95,7 @@
     },
     "sensor": {
       "power": {
-        "name": "Reported power"
+        "name": "Charging power"
       },
       "current_limit": {
         "name": "Current limit"
@@ -96,7 +104,7 @@
         "name": "Power limit"
       },
       "last_request": {
-        "name": "Last manual request"
+        "name": "Last command"
       }
     },
     "switch": {
@@ -114,10 +122,10 @@
     },
     "number": {
       "power_limit_request": {
-        "name": "Request power limit (W)"
+        "name": "Set power limit (W)"
       },
       "current_limit_request": {
-        "name": "Request current limit (A)"
+        "name": "Set current limit (A)"
       }
     }
   }

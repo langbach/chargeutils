@@ -2,6 +2,7 @@
 
 from zipfile import ZipFile
 
+import probatio as vol
 import pytest
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -109,20 +110,16 @@ async def test_ocpp(hass):
     )
     form = await begin(hass, "ocpp")
     submit = hass.config_entries.flow.async_configure
-    step = await submit(form["flow_id"], {"status": "sensor.status"})
-    assert step["step_id"] == "measurements"
-    assert step["data_schema"].schema["session_current"].config["include_entities"] == [
-        "number.limit"
-    ]
-    assert (
-        "sensor.other"
-        not in step["data_schema"].schema["power"].config["include_entities"]
-    )
-    result = await submit(
-        form["flow_id"], {"power": "sensor.power", "session_current": "number.limit"}
-    )
+    result = await submit(form["flow_id"], {"status": "sensor.status"})
     await hass.async_block_till_done()
     entry = result["result"]
+    registry = er.async_get(hass)
+    assert entry.title == "Garage"
+    assert entry.data["sources"] == {
+        "status": registry.async_get("sensor.status").id,
+        "session_current": registry.async_get("number.limit").id,
+        "power": registry.async_get("sensor.power").id,
+    }
     assert view(hass, entry) == dict(
         connected="on", charging="on", current_limit="10.0", power="1200"
     )
@@ -165,13 +162,7 @@ async def test_matter(hass):
     )
     form = await begin(hass, "matter")
     submit = hass.config_entries.flow.async_configure
-    step = await submit(form["flow_id"], {"plug": "binary_sensor.plug"})
-    assert step["data_schema"].schema["charging"].config["include_entities"] == [
-        "binary_sensor.charging"
-    ]
-    data = dict(supply="binary_sensor.supply")
-    data.update(charging="binary_sensor.charging", current_limit="sensor.limit")
-    entry = (await submit(form["flow_id"], data))["result"]
+    entry = (await submit(form["flow_id"], {"plug": "binary_sensor.plug"}))["result"]
     await hass.async_block_till_done()
     assert view(hass, entry) == dict(
         connected="on", charging="off", enabled="on", current_limit="6.0"
@@ -182,6 +173,119 @@ async def test_matter(hass):
     assert view(hass, entry)["current_limit"] == "unknown"
     assert view(hass, entry)["charging"] == "unknown"
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+def choices(form, role):
+    return {
+        item["value"]: item["label"]
+        for item in form["data_schema"].schema[role].config["options"]
+    }
+
+
+@pytest.mark.asyncio
+async def test_choose_charger_by_name(hass):
+    add_sources(hass, "ocpp", "cp-1", [("sensor.status", "Available", {})])
+    form = await begin(hass, "ocpp")
+    assert choices(form, "status") == {"sensor.status": "cp-1"}
+    assert form["data_schema"]({}) == {"status": "sensor.status"}
+
+    device = er.async_get(hass).async_get("sensor.status").device_id
+    dr.async_get(hass).async_update_device(device, name_by_user="Driveway")
+    form = await begin(hass, "ocpp")
+    assert choices(form, "status") == {"sensor.status": "Driveway"}
+    result = await hass.config_entries.flow.async_configure(
+        form["flow_id"], {"status": "sensor.status"}
+    )
+    assert result["title"] == "Driveway"
+
+
+@pytest.mark.asyncio
+async def test_same_name_is_told_apart(hass):
+    registry, devices = er.async_get(hass), dr.async_get(hass)
+    cfg = MockConfigEntry(domain="ocpp")
+    cfg.add_to_hass(hass)
+    for item in ("one", "two"):
+        device = devices.async_get_or_create(
+            config_entry_id=cfg.entry_id, identifiers={("ocpp", item)}, name="Garage"
+        )
+        registry.async_get_or_create(
+            "sensor",
+            "ocpp",
+            f"ocpp.{item}.status_connector.sensor",
+            suggested_object_id=item,
+            device_id=device.id,
+            config_entry=cfg,
+        )
+    form = await begin(hass, "ocpp")
+    assert choices(form, "status") == {
+        "sensor.one": "Garage (sensor.one)",
+        "sensor.two": "Garage (sensor.two)",
+    }
+    assert "status" not in {
+        str(key): key.default
+        for key in form["data_schema"].schema
+        if key.default is not vol.UNDEFINED
+    }
+
+
+MATTER_OUTLET = [
+    ("binary_sensor.plug", "on", {}),
+    ("binary_sensor.supply", "on", {}),
+    ("binary_sensor.charging", "off", {}),
+]
+
+
+@pytest.mark.asyncio
+async def test_ask_when_two_limits_fit(hass):
+    """Matter can report the user limit as both a sensor and a number."""
+    add_sources(
+        hass,
+        "matter",
+        "Carport",
+        [
+            *MATTER_OUTLET,
+            ("sensor.limit", "6", {"unit_of_measurement": "A"}),
+            ("number.limit", "6", {"unit_of_measurement": "A"}),
+        ],
+    )
+    form = await begin(hass, "matter")
+    step = await hass.config_entries.flow.async_configure(
+        form["flow_id"], {"plug": "binary_sensor.plug"}
+    )
+    assert step["step_id"] == "measurements"
+    assert step["description_placeholders"] == {"outlet": "Carport"}
+    suggested = {
+        str(key): (key.description or {}).get("suggested_value")
+        for key in step["data_schema"].schema
+    }
+    assert suggested == {
+        "supply": "binary_sensor.supply",
+        "charging": "binary_sensor.charging",
+        "current_limit": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_ask_when_a_device_has_two_plugs(hass):
+    """One matching signal can belong to the other outlet. Never guess it."""
+    add_sources(hass, "matter", "Carport", MATTER_OUTLET)
+    registry = er.async_get(hass)
+    plug = registry.async_get("binary_sensor.plug")
+    registry.async_get_or_create(
+        "binary_sensor",
+        "matter",
+        "plug-2",
+        translation_key="evse_plug_state",
+        suggested_object_id="plug_2",
+        device_id=plug.device_id,
+        config_entry=hass.config_entries.async_get_entry(plug.config_entry_id),
+    )
+    form = await begin(hass, "matter")
+    step = await hass.config_entries.flow.async_configure(
+        form["flow_id"], {"plug": "binary_sensor.plug_2"}
+    )
+    assert step["step_id"] == "measurements"
+    assert not any(key.description for key in step["data_schema"].schema)
 
 
 @pytest.mark.asyncio
@@ -374,7 +478,8 @@ async def tagged_outlet(
     submit = hass.config_entries.flow.async_configure
     result = await submit(form["flow_id"], {"status": "sensor.status"})
     if measurements:
-        result = await submit(form["flow_id"], measurements)
+        bound = set(result["result"].data["sources"].values())
+        assert {registry.async_get(item).id for item in measurements.values()} <= bound
     await hass.async_block_till_done()
     entry = result["result"]
     flow = hass.config_entries.options

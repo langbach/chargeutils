@@ -128,6 +128,15 @@ Each outlet exposes its own sensors. Optional manual controls use the selected b
 This is an independent proposal. Feedback is particularly welcome on representing
 multi-outlet stations, safe dispatch and evidence from devices with limited telemetry.
 
+## How this code is written and checked
+
+Most of the code and documentation is written and checked by AI. One AI session
+writes a change and a separate one reviews it. Automated tests then run it
+against simulated chargers, and the Home Assistant parts inside a real Home
+Assistant Core. This finds many mistakes, but does not show how a physical
+charger behaves. No control command has been tested on one yet, so
+[reports from real chargers](docs/physical-test.md) are especially useful.
+
 ## Development
 
 ```sh

@@ -10,20 +10,20 @@
         }
       },
       "ocpp": {
-        "title": "Vælg ét ladestik",
+        "title": "Vælg ladestik",
         "data": {
-          "status": "Stikstatus"
+          "status": "Ladestik"
         }
       },
       "matter": {
-        "title": "Vælg ét ladestik",
+        "title": "Vælg ladestik",
         "data": {
-          "plug": "Bil tilsluttet"
+          "plug": "Ladestik"
         }
       },
       "measurements": {
         "title": "Vælg målinger",
-        "description": "Vælg kun entiteter for samme stik som {outlet}. Lad valgfri felter være tomme ved tvivl. Nye stik starter som skrivebeskyttede.",
+        "description": "Chargeutils kunne ikke selv finde alle målinger for {outlet}. Vælg kun målinger fra dette ladestik, og lad valgfrie felter være tomme, hvis du er i tvivl. Chargeutils aflæser kun, indtil du selv slår styring til.",
         "data": {
           "charging": "Opladning i gang",
           "supply": "Opladning tilladt",
@@ -47,24 +47,32 @@
   "options": {
     "step": {
       "init": {
-        "title": "Manuel styring for {outlet}",
-        "description": "Vælg en registreret hjælper, som er uafhængig af ladeboksen og Chargeutils. Tænd den, før du aktiverer manuel styring. Når den slukkes, eller integrationen genstarter, skal du aktivere styringen igen.",
+        "title": "Indstillinger for {outlet}",
+        "description": "Chargeutils aflæser kun, indtil du slår styring til her. Bagefter skal du også tænde Manuel styring på enheden. Det skal du gøre igen, hver gang Home Assistant er genstartet, eller sikkerhedskontakten har været slukket.",
         "data": {
-          "preparing_connected": "Preparing og Finishing betyder, at en bil er tilsluttet (kun visning)",
-          "manual_enabled": "Aktivér entiteter til manuel styring for dette stik",
-          "manual_guard": "Overdragelsesentitet (skal være tændt for at sende)",
-          "charge_control": "Kontakt til ladestyring (start/stop)",
-          "session_power": "Effektgrænse for sessionen (W, aldrig stationsmaksimum)",
+          "preparing_connected": "Vis bilen som tilsluttet, når laderen melder Preparing eller Finishing",
+          "manual_enabled": "Tillad styring af dette ladestik",
+          "manual_guard": "Sikkerhedskontakt (skal være tændt, før Chargeutils må styre)",
+          "charge_control": "Kontakt, der starter og stopper opladning",
+          "session_power": "Effektgrænse for den aktuelle opladning (W)",
           "power_limit": "Effektgrænse (W)",
-          "profile_type": "Laderens profiltype (W, A eller ukendt)",
-          "phases": "Fast antal faser (1, 3 eller ukendt)",
-          "start_supported": "Tillad Matter-start (kun efter verificeret HA-rettelse)"
+          "profile_type": "Laderen modtager grænser i",
+          "phases": "Antal faser",
+          "start_supported": "Tillad start af opladning via Matter"
+        },
+        "data_description": {
+          "preparing_connected": "Slå til, hvis din lader kun melder dette, når kablet sidder i bilen. Det ændrer kun visningen.",
+          "manual_guard": "Vælg en kontakt i Home Assistant, som ikke hører til laderen eller Chargeutils. Når du slukker den, sender Chargeutils ikke flere kommandoer. Den afbryder ikke strømmen.",
+          "session_power": "Vælg ikke laderens samlede maksimum.",
+          "profile_type": "W er watt, og A er ampere. Vælg unknown, hvis du ikke ved det.",
+          "phases": "Vælg kun 1 eller 3, hvis bilen altid lader med det antal. Vælg ellers unknown.",
+          "start_supported": "Slå kun til, hvis du har kontrolleret, at start virker med din version af Home Assistant."
         }
       }
     },
     "error": {
-      "missing_guard": "Angiv en overdragelsesentitet for at aktivere manuel styring.",
-      "invalid_guard": "Vælg en registreret input_boolean, binary_sensor eller switch, der er uafhængig af ladeboksen og Chargeutils.",
+      "missing_guard": "Vælg en sikkerhedskontakt for at tillade styring.",
+      "invalid_guard": "Vælg en input_boolean, binary_sensor eller switch, der ikke hører til laderen eller Chargeutils.",
       "invalid_source": "Vælg en aktiv entitet på enheden.",
       "invalid_profile": "Vælg W, A eller ukendt.",
       "invalid_phases": "Vælg 1, 3 eller ukendt."
@@ -87,7 +95,7 @@
     },
     "sensor": {
       "power": {
-        "name": "Rapporteret effekt"
+        "name": "Ladeeffekt"
       },
       "current_limit": {
         "name": "Strømgrænse"
@@ -96,7 +104,7 @@
         "name": "Effektgrænse"
       },
       "last_request": {
-        "name": "Seneste manuelle forespørgsel"
+        "name": "Seneste kommando"
       }
     },
     "switch": {
@@ -114,10 +122,10 @@
     },
     "number": {
       "power_limit_request": {
-        "name": "Anmod om effektgrænse (W)"
+        "name": "Sæt effektgrænse (W)"
       },
       "current_limit_request": {
-        "name": "Anmod om strømgrænse (A)"
+        "name": "Sæt strømgrænse (A)"
       }
     }
   }

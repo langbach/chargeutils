@@ -5,7 +5,13 @@ from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.selector import EntitySelector, EntitySelectorConfig
+from homeassistant.helpers.selector import (
+    EntitySelector,
+    EntitySelectorConfig,
+    SelectOptionDict,
+    SelectSelector,
+    SelectSelectorConfig,
+)
 
 from . import DOMAIN, valid_guard_entity
 from .lib.sources import CONTROL_DOMAINS as CONTROL_FIELDS
@@ -30,6 +36,37 @@ def _selection_changed(flow, entries, selected):
     )
 
 
+def _outlets(registry, backend):
+    """Entities that each stand for one outlet, keyed by entity ID."""
+    spec = SOURCES[backend]
+    role = spec.primary
+    return {
+        entry.entity_id: entry
+        for entry in registry.entities.values()
+        if entry.platform == backend
+        and entry.domain in spec.domains[role]
+        and entry.device_id
+        and not entry.disabled
+        and matches(entry, role, entry)
+    }
+
+
+def _outlet_names(hass, outlets):
+    """Name each outlet after its device. Add the source only to tell two apart."""
+    devices = dr.async_get(hass)
+    names = {}
+    for entity_id, entry in outlets.items():
+        device = devices.async_get(entry.device_id)
+        names[entity_id] = (
+            device and (device.name_by_user or device.name)
+        ) or entry.platform.upper()
+    shared = list(names.values())
+    return {
+        entity_id: name if shared.count(name) == 1 else f"{name} ({entity_id})"
+        for entity_id, name in names.items()
+    }
+
+
 class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Select the backend, then the outlet and its measurements."""
 
@@ -48,18 +85,8 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return await self._outlet("matter", user_input)
 
     async def _outlet(self, backend, user_input):
-        spec = SOURCES[backend]
-        role = spec.primary
-        domain = spec.domains[role][0]
-        sources = {
-            entry.entity_id: entry
-            for entry in er.async_get(self.hass).entities.values()
-            if entry.platform == backend
-            and entry.domain == domain
-            and entry.device_id
-            and not entry.disabled
-            and matches(entry, role, entry)
-        }
+        role = SOURCES[backend].primary
+        sources = _outlets(er.async_get(self.hass), backend)
         if not sources:
             return self.async_abort(reason="no_outlet")
         if _selection_changed(self, sources.values(), [(user_input or {}).get(role)]):
@@ -73,16 +100,18 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self.primary = source
                 return await self.async_step_measurements()
             errors["base"] = "invalid_source"
+        names = _outlet_names(self.hass, sources)
+        options = [
+            SelectOptionDict(value=entity_id, label=names[entity_id])
+            for entity_id in sorted(sources, key=lambda item: (names[item], item))
+        ]
+        field = (
+            vol.Required(role, default=options[0]["value"])
+            if len(options) == 1
+            else vol.Required(role)
+        )
         schema = vol.Schema(
-            {
-                vol.Required(role): EntitySelector(
-                    EntitySelectorConfig(
-                        domain=domain,
-                        integration=backend,
-                        include_entities=sorted(sources),
-                    )
-                )
-            }
+            {field: SelectSelector(SelectSelectorConfig(options=options))}
         )
         return self.async_show_form(step_id=backend, data_schema=schema, errors=errors)
 
@@ -103,7 +132,18 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
         selected = [(user_input or {}).get(key) for key in spec.domains]
         if _selection_changed(self, candidates.values(), selected):
             return self.async_abort(reason="device_changed")
+        outlets = _outlets(registry, self.backend)
+        name = _outlet_names(self.hass, outlets).get(
+            self.primary.entity_id, self.primary.entity_id
+        )
+        # OCPP sources carry their connector. Matter sources only share a device,
+        # so a second outlet on that device leaves the choice to the user.
+        certain = (
+            self.backend == "ocpp"
+            or [item.device_id for item in outlets.values()].count(device.id) == 1
+        )
         sources = {role: self.primary.id}
+        found = {}
         schema = {}
         errors = {}
         for key, domains in spec.domains.items():
@@ -119,7 +159,12 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return self.async_abort(reason="missing_matter")
             if allowed:
                 field = vol.Required if mandatory else vol.Optional
-                schema[field(key)] = EntitySelector(
+                suggested = None
+                if len(allowed) == 1:
+                    found[key] = candidates[allowed[0]].id
+                    if certain:
+                        suggested = {"suggested_value": allowed[0]}
+                schema[field(key, description=suggested)] = EntitySelector(
                     EntitySelectorConfig(include_entities=allowed, domain=list(domains))
                 )
             if user_input is not None:
@@ -128,14 +173,16 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     sources[key] = candidates[entity].id
                 elif entity or mandatory:
                     errors["base"] = "invalid_source"
-        if user_input is not None or not schema:
+        complete = not schema or (certain and len(found) == len(schema))
+        if user_input is None and complete:
+            sources |= found
+        if user_input is not None or complete:
             if len(set(sources.values())) != len(sources):
                 errors["base"] = "duplicate"
             if not errors:
                 self._abort_if_unique_id_configured()
-                name = device.name_by_user or device.name or self.backend
                 return self.async_create_entry(
-                    title=f"{name} · {self.primary.original_name or self.primary.entity_id}",
+                    title=name,
                     data={
                         "backend": self.backend,
                         "device": device.id,
@@ -146,7 +193,7 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="measurements",
             data_schema=vol.Schema(schema),
             errors=errors,
-            description_placeholders={"outlet": self.primary.entity_id},
+            description_placeholders={"outlet": name},
         )
 
 
@@ -329,5 +376,5 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
             step_id="init",
             data_schema=vol.Schema(schema),
             errors=errors,
-            description_placeholders={"outlet": primary.entity_id},
+            description_placeholders={"outlet": entry.title},
         )
