@@ -50,6 +50,7 @@
         "title": "Manuel styring for {outlet}",
         "description": "Vælg en registreret hjælper, som er uafhængig af ladeboksen og Chargeutils. Tænd den, før du aktiverer manuel styring. Når den slukkes, eller integrationen genstarter, skal du aktivere styringen igen.",
         "data": {
+          "preparing_connected": "Preparing og Finishing betyder, at en bil er tilsluttet (kun visning)",
           "manual_enabled": "Aktivér entiteter til manuel styring for dette stik",
           "manual_guard": "Overdragelsesentitet (skal være tændt for at sende)",
           "charge_control": "Kontakt til ladestyring (start/stop)",

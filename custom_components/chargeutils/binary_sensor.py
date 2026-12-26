@@ -15,4 +15,16 @@ class OutletFlag(OutletEntity, BinarySensorEntity):
     @property
     def is_on(self):
         reading = self.coordinator.data
-        return getattr(reading.snapshot, self.translation_key) if reading else None
+        if reading is None:
+            return None
+        value = getattr(reading.snapshot, self.translation_key)
+        if (
+            value is None
+            and self.translation_key == "connected"
+            and self.coordinator.preparing_connected
+        ):
+            # Display only. Manual requests still treat these states as unknown.
+            status = self.hass.states.get(self.coordinator.ids.get("status", ""))
+            if status and status.state.lower() in ("preparing", "finishing"):
+                return True
+        return value

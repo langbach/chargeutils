@@ -208,12 +208,18 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                 if v.domain in domains and matches(v, key, primary)
             )
 
+        display = {}
+        if backend == "ocpp":
+            display["preparing_connected"] = (user_input or current).get(
+                "preparing_connected"
+            ) is True
+
         if user_input is not None:
             enabled = user_input.get("manual_enabled") is True
             if not enabled:
                 # Keep unavailable power bindings across disable/enable cycles.
                 return self.async_create_entry(
-                    title="", data={**current, "manual_enabled": False}
+                    title="", data={**current, **display, "manual_enabled": False}
                 )
             guard = user_input.get("manual_guard")
             registration = (
@@ -258,12 +264,16 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                     "control_sources": control_sources,
                     "profile_type": None if raw_profile == "unknown" else raw_profile,
                     "phases": None if raw_phases == "unknown" else int(raw_phases),
+                    **display,
                 }
                 if backend == "matter":
                     data["start_supported"] = user_input.get("start_supported") is True
                 return self.async_create_entry(title="", data=data)
 
         schema = {
+            vol.Optional(key, default=value): bool for key, value in display.items()
+        }
+        schema |= {
             vol.Required(
                 "manual_enabled", default=current.get("manual_enabled") is True
             ): bool,

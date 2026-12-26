@@ -50,6 +50,7 @@
         "title": "Manual control for {outlet}",
         "description": "Choose a registered entity independent of the charger and Chargeutils. Turn it on before arming manual control. Arm again after a reload, restart or loss of hand-over.",
         "data": {
+          "preparing_connected": "Preparing or Finishing means a car is plugged in (display only)",
           "manual_enabled": "Enable manual control entities for this outlet",
           "manual_guard": "Hand-over entity (must be on to send)",
           "charge_control": "Charge control switch (start/stop)",

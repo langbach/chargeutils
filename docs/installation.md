@@ -84,11 +84,20 @@ disappears from Options. Select a replacement explicitly.
 
 | Entity | OCPP | Matter EVSE |
 | --- | --- | --- |
-| Vehicle connected | Charging, suspended or occupied. Preparing is unknown. | Plug state |
-| Charging | Charging. Suspended is off. | Charging status |
+| Vehicle connected | Charging, suspended or occupied. Preparing and Finishing are unknown unless you say otherwise in **Configure**. | Plug state |
+| Charging | Charging. Preparing, Finishing and suspended are off. | Charging status |
 | Charging enabled | Omitted because a transaction cannot prove permission | Supply state |
 | Current limit (optional) | Confirmed session limit in A, with transaction and charger generation | User maximum in A |
 | Reported power (optional) | Power.Active.Import in W | Selected power sensor in W |
+
+OCPP 1.6 chargers can send Preparing after a card is shown, without a cable.
+If yours sends it only with a car plugged in, turn on
+**Preparing or Finishing means a car is plugged in**. It changes the display
+and never what manual control accepts.
+
+Some chargers send no power reading after a stop. A non-zero OCPP reading that
+last changed before charging stopped is therefore unknown. A reading that gets
+stuck while the charger still reports Charging is not detected.
 
 OCPP source matching uses the connector identifiers from lbbrhzn/ocpp 0.15.
 A station limit cannot stand in for a session limit. Matter matching uses

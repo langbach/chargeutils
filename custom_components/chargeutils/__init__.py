@@ -147,6 +147,7 @@ class Outlet(DataUpdateCoordinator):
         self.spec = SOURCES[entry.data["backend"]]
         self.sources = dict(entry.data["sources"])
         opts = entry.options or {}
+        self.preparing_connected = opts.get("preparing_connected") is True
         guard = opts.get("manual_guard")
         self.manual_configured = opts.get(
             "manual_enabled"

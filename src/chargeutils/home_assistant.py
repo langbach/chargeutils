@@ -649,6 +649,7 @@ class Adapter:
         state_limits: bool = False,
         transaction_at: datetime | None = None,
         transaction_conflict: bool = False,
+        idle_since: datetime | None = None,
     ) -> Reading:
         now = self._clock()
         effective_profile, profile_conflict = _resolve_profile(
@@ -725,6 +726,12 @@ class Adapter:
             unit = power.attributes.get("unit_of_measurement")
             if unit in ("W", "kW"):
                 reported = _measured(power.state, 1000 if unit == "kW" else 1)
+            # OCPP keeps the last charging power after a stop. Its last_reported
+            # moves with every ping, so only a change can date the reading.
+            if reported and idle_since is not None:
+                measured_at = stamp or power.last_changed
+                if measured_at < idle_since:
+                    reported = None
             if reported is not None and stamp is not None and stamp >= self._since:
                 power_source_at = stamp
                 watts = reported
@@ -1351,7 +1358,11 @@ class OcppAdapter(Adapter):
             if state == "available"
             else None
         )
-        charging = state == "charging" if active or state == "available" else None
+        charging = (
+            state == "charging"
+            if active or state in ("available", "preparing", "finishing")
+            else None
+        )
 
         # Preparing can advance before or after the transaction arrives.
         # Preserve the epoch only on this forward status transition.
@@ -1470,6 +1481,7 @@ class OcppAdapter(Adapter):
             charger_generation=valid_gen,
             transaction_at=transaction_at,
             transaction_conflict=meta_conflict,
+            idle_since=status.last_changed if status and charging is False else None,
         )
 
 

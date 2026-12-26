@@ -989,3 +989,44 @@ async def test_pause_in_one_transaction_keeps_limits_usable(hass):
     with routed:
         assert (await outlet.async_request_current(10000)).state == "not_sent"
     assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_preparing_can_mean_connected(hass):
+    """The option changes the display only and survives turning control on and off."""
+    outlet, _ = await tagged_outlet(hass)
+    entry = outlet.entry
+    flow = hass.config_entries.options
+
+    async def configure(data):
+        form = await flow.async_init(entry.entry_id)
+        result = await flow.async_configure(form["flow_id"], data)
+        assert result["type"] == "create_entry", result
+        await hass.async_block_till_done()
+
+    async def shown(status):
+        hass.states.async_set("sensor.status", status)
+        await hass.async_block_till_done()
+        states = view(hass, entry)
+        return states["connected"], states["charging"]
+
+    assert await shown("Preparing") == ("unknown", "off")
+    await configure({"manual_enabled": False, "preparing_connected": True})
+    assert await shown("Preparing") == ("on", "off")
+    assert await shown("Finishing") == ("on", "off")
+    assert await shown("Available") == ("off", "off")
+    assert await shown("Faulted") == ("unknown", "unknown")
+    await shown("Preparing")
+    assert entry.runtime_data.data.snapshot.connected is None
+
+    await configure(
+        {
+            "manual_enabled": True,
+            "manual_guard": "input_boolean.handover",
+            "charge_control": "switch.control",
+            "preparing_connected": True,
+        }
+    )
+    assert await shown("Preparing") == ("on", "off")
+    await configure({"manual_enabled": False, "preparing_connected": False})
+    assert await shown("Preparing") == ("unknown", "off")
