@@ -1,5 +1,5 @@
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -611,3 +611,21 @@ def test_fractional_setpoint_range_is_not_rounded(step: str) -> None:
         "16000", {"min": 6000, "max": 16000, "step": step, "unit_of_measurement": "mA"}
     )
     assert matter(ha, current="number.limit").read().adjustable_current is None
+
+
+@pytest.mark.parametrize("action", [Action.LIMIT, Action.CLEAR])
+def test_other_actions_cannot_become_switch_commands(
+    monkeypatch: pytest.MonkeyPatch, action: Action
+) -> None:
+    ha = FakeHA()
+    adapter = ocpp(ha)
+    reading = adapter.read()
+    capabilities = reading.snapshot.capabilities
+    snapshot = replace(
+        reading.snapshot,
+        capabilities=replace(capabilities, actions=capabilities.actions | {action}),
+    )
+    monkeypatch.setattr(adapter, "read", lambda: replace(reading, snapshot=snapshot))
+    result = asyncio.run(adapter.dispatch(snapshot.context, action=action))
+    assert result is Handoff.NOT_SENT
+    assert not ha.services.calls

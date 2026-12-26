@@ -362,6 +362,14 @@ class Handoff(StrEnum):
     UNKNOWN = "unknown"
 
 
+class StartEvidence(StrEnum):
+    """Observations since sending an OCPP start, including during the call."""
+
+    IDLE = "idle"
+    SESSION = "session"
+    GAP = "gap"
+
+
 @dataclass(frozen=True)
 class Reading:
     snapshot: Snapshot
@@ -382,6 +390,47 @@ class Reading:
     transaction_at: datetime | None = None
     transaction_conflict: bool = False
     connection_epoch: str | None = None
+    plugged: bool | None = None
+    plugged_since: datetime | None = None
+    cable_epoch: str | None = None
+    evse_suspended: bool = False
+    finishing: bool = False
+    phases: int | None = None
+
+    @property
+    def watts_per_amp(self) -> int | None:
+        return amps_to_watts(1, phases=self.phases)
+
+    @property
+    def applied_ma(self) -> int | None:
+        if self.profile_type is ProfileType.WATTS:
+            if self.confirmed_power_limit_w is None or not self.watts_per_amp:
+                return None
+            return self.confirmed_power_limit_w * 1000 // self.watts_per_amp
+        return self.snapshot.current_limit_ma
+
+    @property
+    def maximum_ma(self) -> int | None:
+        return self.setting_ma(None)
+
+    def setting_ma(self, ceiling_ma: int | None) -> int | None:
+        """Highest supported positive setting within the ceiling, if any."""
+        current = self.adjustable_current
+        if current:
+            ma = current.maximum_ma
+            if ceiling_ma is not None:
+                ma = min(ma, ceiling_ma)
+            ma -= (ma - current.minimum_ma) % current.step_ma
+            return ma if current.permits(ma) else None
+        power = self.adjustable_power
+        if power and self.watts_per_amp:
+            watts = power.maximum_w
+            if ceiling_ma is not None:
+                watts = min(watts, ceiling_ma // 1000 * self.watts_per_amp)
+            value = watt_limit_for_ceiling(watts, phases=self.phases, power_range=power)
+            if value is not None:
+                return value // self.watts_per_amp * 1000
+        return None
 
 
 def _utcnow() -> datetime:
@@ -533,6 +582,9 @@ class Adapter:
         self._start_until: datetime | None = None
         self._start_in_flight = False
         self._start_sequence = 0
+        self._start_evidence: StartEvidence | None = None
+        self._resume_from: Reading | None = None
+        self._cable_epoch: str | None = None
         self._future: dict[str, datetime] = {}
         self._connection_epoch: str | None = None
         self._identity: tuple[object, ...] | None = None
@@ -647,11 +699,22 @@ class Adapter:
         status_state: State | None = None,
         charger_generation: int | None = None,
         state_limits: bool = False,
+        plugged_since: datetime | None = None,
         transaction_at: datetime | None = None,
         transaction_conflict: bool = False,
         idle_since: datetime | None = None,
     ) -> Reading:
         now = self._clock()
+        status = (_value(status_state) or "").lower()
+        plugged = connected
+        if isinstance(self, OcppAdapter):
+            if status in ("preparing", "finishing"):
+                plugged = True
+            if plugged is not True:
+                self._cable_epoch = None
+                self._resume_from = None
+            elif self._cable_epoch is None:
+                self._cable_epoch = uuid4().hex
         effective_profile, profile_conflict = _resolve_profile(
             self._profile_type, current, power_limit
         )
@@ -802,6 +865,12 @@ class Adapter:
             transaction_at=transaction_at,
             transaction_conflict=transaction_conflict,
             connection_epoch=self._connection_epoch,
+            plugged=plugged,
+            plugged_since=plugged_since,
+            cable_epoch=context.epoch if state_limits else self._cable_epoch,
+            evse_suspended=status == "suspendedevse",
+            finishing=status == "finishing",
+            phases=self._phases,
             limit_changed_at=_changed_at(limit_entity)
             if state_limits and channel not in self._future
             else None,
@@ -928,6 +997,16 @@ class Adapter:
             return None
         return cpid, port, generation
 
+    @property
+    def start_evidence(self) -> StartEvidence | None:
+        return self._start_evidence
+
+    @property
+    def start_reserved(self) -> bool:
+        return self._start_in_flight or (
+            self._start_until is not None and self._clock() < self._start_until
+        )
+
     async def dispatch(
         self,
         context: Context,
@@ -936,53 +1015,106 @@ class Adapter:
         ma: int | None = None,
         ceiling_w: int | None = None,
         id_tag: str | None = None,
+        hold: bool = False,
+        limit_amps: int | None = None,
+        limit_watts: int | None = None,
+        resume_from: Reading | None = None,
+        still_valid: Callable[[Reading], bool] | None = None,
         on_send: Callable[[Reading, int | None, datetime], None] | None = None,
     ) -> Handoff:
         """Register the actual setpoint and baseline synchronously under the lock."""
-        if sum(x is not None for x in (action, ma, ceiling_w)) != 1:
+        if sum(x is not None for x in (action, ma, ceiling_w)) + hold != 1:
+            return Handoff.NOT_SENT
+        if hold and not isinstance(self, OcppAdapter):
             return Handoff.NOT_SENT
         permission = self._permission()
         if permission is None:
             return Handoff.NOT_SENT
         starting = action is Action.START and isinstance(self, OcppAdapter)
         sequence = self._start_sequence
-        if starting and (
-            self._start_in_flight
-            or (self._start_until is not None and self._clock() < self._start_until)
+        limited = limit_amps is not None or limit_watts is not None
+        if limited and (
+            not starting or (limit_amps is not None and limit_watts is not None)
         ):
             return Handoff.NOT_SENT
+        if resume_from is not None and not (
+            isinstance(self, OcppAdapter) and (limited or action is Action.STOP)
+        ):
+            return Handoff.NOT_SENT
+        if starting and self.start_reserved:
+            return Handoff.NOT_SENT
         address = None
-        if id_tag is not None:
-            if (
-                action is not Action.START
-                or not isinstance(self, OcppAdapter)
-                or not isinstance(id_tag, str)
-                or not 1 <= len(id_tag) <= 20
-                or not id_tag.isprintable()
-                or id_tag.strip() != id_tag
-            ):
-                return Handoff.NOT_SENT
+        if id_tag is not None and (
+            not starting
+            or not isinstance(id_tag, str)
+            or not 1 <= len(id_tag) <= 20
+            or not id_tag.isprintable()
+            or id_tag.strip() != id_tag
+        ):
+            return Handoff.NOT_SENT
+        if id_tag is not None or limited:
             address = self._start_address()
             if address is None:
                 return Handoff.NOT_SENT
-        # A request without an eligible target must never wait for a profile
-        # to become writable. Recheck all mutable constraints after queueing.
-        initial = self.read()
-        if initial.snapshot.context != context:
-            return Handoff.NOT_SENT
-        if (
-            ceiling_w is not None
-            and self.resolve_power_limit(ceiling_w, initial) is None
-        ):
-            return Handoff.NOT_SENT
-        if ma is not None and (
-            not initial.adjustable_current or not initial.adjustable_current.permits(ma)
-        ):
-            return Handoff.NOT_SENT
-        if action is not None and (
-            not isinstance(action, Action)
-            or action not in initial.snapshot.capabilities.actions
-        ):
+
+        def eligible(live: Reading) -> bool:
+            if live.snapshot.context != context:
+                return False
+            current, power = live.adjustable_current, live.adjustable_power
+            if hold:
+                return bool(
+                    (current and current.minimum_ma == 0)
+                    or (power and power.minimum_w == 0)
+                )
+            if ceiling_w is not None:
+                return self.resolve_power_limit(ceiling_w, live) is not None
+            if ma is not None:
+                return bool(current and current.permits(ma))
+            if resume_from is not None:
+                if (
+                    live.cable_epoch is None
+                    or live.cable_epoch != resume_from.cable_epoch
+                    or live.charger_generation != resume_from.charger_generation
+                    or live.transaction_conflict
+                ):
+                    return False
+                if starting:
+                    if (
+                        self._resume_from is not resume_from
+                        or context.session_id is not None
+                    ):
+                        return False
+                elif (
+                    not live.evse_suspended
+                    or context != resume_from.snapshot.context
+                    or context.session_id is None
+                ):
+                    return False
+            if limited:
+                if limit_amps is not None:
+                    if (
+                        type(limit_amps) is not int
+                        or limit_amps <= 0
+                        or live.profile_type is not ProfileType.AMPS
+                    ):
+                        return False
+                elif (
+                    type(limit_watts) is not int
+                    or limit_watts <= 0
+                    or live.profile_type is not ProfileType.WATTS
+                    or self._profile_type is not ProfileType.WATTS
+                    or not live.watts_per_amp
+                    or limit_watts % live.watts_per_amp
+                ):
+                    return False
+                if resume_from is not None and live.finishing:
+                    return True
+            return (
+                action is Action.START or action is Action.STOP
+            ) and action in live.snapshot.capabilities.actions
+
+        # A queued request must be eligible both before and after the wait.
+        if not eligible(self.read()):
             return Handoff.NOT_SENT
         async with self._lock:
             if permission != self._permission():
@@ -992,11 +1124,20 @@ class Adapter:
             # A request queued before another start cannot outlive its reservation.
             if starting and self._start_sequence != sequence:
                 return Handoff.NOT_SENT
-            if reading.snapshot.context != context:
+            if still_valid is not None and not still_valid(reading):
+                return Handoff.NOT_SENT
+            if not eligible(reading):
                 return Handoff.NOT_SENT
             watts = None
             data: dict[str, object]
-            if ceiling_w is not None:
+            if hold:
+                domain, service = "number", "set_value"
+                entity = self._current
+                if reading.adjustable_power:
+                    watts = 0
+                    entity = self._power_limit
+                data = {"entity_id": entity, "value": 0}
+            elif ceiling_w is not None:
                 watts = self.resolve_power_limit(ceiling_w, reading)
                 if watts is None or self._power_limit is None:
                     return Handoff.NOT_SENT
@@ -1011,31 +1152,35 @@ class Adapter:
                     "entity_id": self._current,
                     "value": ma / 1000 if limits.unit == "A" else ma,
                 }
-            else:
-                if (
-                    action is not Action.START and action is not Action.STOP
-                ) or action not in reading.snapshot.capabilities.actions:
-                    return Handoff.NOT_SENT
-                domain, service = (
-                    "switch",
-                    "turn_on" if action is Action.START else "turn_off",
-                )
-                data = {"entity_id": self._switch}
-            if address is not None:
+            elif address is not None:
                 if (
                     self._start_address() != address
                     or reading.charger_generation is None
                 ):
                     return Handoff.NOT_SENT
                 domain, service = "ocpp", "start_transaction"
-                data = {"devid": address[0], "conn_id": address[1], "id_tag": id_tag}
+                data = {"devid": address[0], "conn_id": address[1]}
+                if id_tag is not None:
+                    data["id_tag"] = id_tag
+                if limit_amps is not None:
+                    data["limit_amps"] = limit_amps
+                if limit_watts is not None:
+                    watts = limit_watts
+                    data["limit_watts"] = watts
+            else:
+                domain, service = (
+                    "switch",
+                    "turn_on" if action is Action.START else "turn_off",
+                )
+                data = {"entity_id": self._switch}
             if on_send is not None:
                 on_send(reading, watts, self._clock())
+            if on_send is not None or still_valid is not None:
                 # A public callback can synchronously change HA state.
                 live = self.read()
                 if (
                     (address is not None and self._start_address() != address)
-                    or live.snapshot.context != context
+                    or not eligible(live)
                     or live.adjustable_current != reading.adjustable_current
                     or live.adjustable_power != reading.adjustable_power
                     or live.snapshot.capabilities != reading.snapshot.capabilities
@@ -1043,7 +1188,11 @@ class Adapter:
                     return Handoff.NOT_SENT
             if permission != self._permission():
                 return Handoff.NOT_SENT
+            if action is Action.STOP:
+                self._resume_from = resume_from
+                self._start_evidence = None
             if starting:
+                self._start_evidence = StartEvidence.IDLE
                 self._start_in_flight = True
                 self._start_sequence += 1
                 # Reserve the attempt under the dispatch lock, including ambiguous
@@ -1115,7 +1264,8 @@ def first_limit_pending(previous: State | None, state: State) -> bool:
     )
 
 
-_ACTIVE = ("charging", "occupied", "suspendedev", "suspendedevse")
+_SESSION_STATES = ("charging", "suspendedev", "suspendedevse")
+_ACTIVE = (*_SESSION_STATES, "occupied")
 _PLUG_PHASES = (*_ACTIVE, "preparing", "available", "finishing")
 
 
@@ -1180,6 +1330,26 @@ class OcppAdapter(Adapter):
         self._paused: str | None = None
         self._interrupted = False
 
+    def _observe_start(self, state: str, prior: str = "") -> None:
+        if self._start_evidence is None:
+            return
+        if state not in _PLUG_PHASES or (prior and prior not in _PLUG_PHASES):
+            self._start_evidence = StartEvidence.GAP
+        elif self._start_evidence is StartEvidence.IDLE and (
+            state in _SESSION_STATES
+            or prior in _SESSION_STATES
+            or _flag(self._get(self._switch))
+            or any(
+                _ocpp_session_meta(self._get(entity))[0]
+                for entity in (self._switch, self._current, self._power_limit)
+            )
+        ):
+            self._start_evidence = StartEvidence.SESSION
+        else:
+            return
+        # Revoke even a retry already queued on the dispatch lock.
+        self._resume_from = None
+
     def observe_status(self, state: str, previous: str | None = None) -> None:
         """Observe queued transitions even if the latest live state is newer."""
         state = state.lower()
@@ -1187,8 +1357,11 @@ class OcppAdapter(Adapter):
         # Repeated Preparing updates and plugs after a disconnect are not evidence
         # of another replug. Faults and reservations can mask a disconnect.
         prior = (previous or "").lower()
+        self._observe_start(state, prior)
         if state not in _PLUG_PHASES:
             self._interrupted = True
+            self._cable_epoch = None
+            self._resume_from = None
         was_active = prior in _ACTIVE or (
             self._last_phase == "active"
             and prior not in ("available", "finishing", "preparing")
@@ -1199,7 +1372,7 @@ class OcppAdapter(Adapter):
             self._pause_or_disconnect()
             self._last_phase = state
         elif state in ("available", "finishing"):
-            self.record_disconnect()
+            self._retire_sessions(None, unplugged=state == "available")
             self._last_phase = state
 
     def _reported_transaction(self) -> tuple[str | None, object]:
@@ -1226,7 +1399,7 @@ class OcppAdapter(Adapter):
             self._paused = live[0]
             self._connection_epoch = None
         else:
-            self.record_disconnect()
+            self._retire_sessions(None)
 
     def _check_paused(self, active: bool) -> None:
         """Retire a paused transaction as soon as it is no longer reported."""
@@ -1237,7 +1410,7 @@ class OcppAdapter(Adapter):
             if active:
                 self._paused = None
         elif reported[0] in (None, self._paused):
-            self.record_disconnect(self._paused)
+            self._retire_sessions(self._paused)
         else:
             # The new transaction may already be known. Retire only the old one.
             self._connection_epoch = None
@@ -1247,8 +1420,19 @@ class OcppAdapter(Adapter):
 
     def record_disconnect(self, reported: str | None = None) -> None:
         """Invalidate the last profile even when the status callback was delayed."""
+        self._retire_sessions(reported, unplugged=True)
+
+    def _retire_sessions(
+        self, reported: str | None, *, unplugged: bool = False
+    ) -> None:
+        # Finishing retires the profile, but the cable can still be in.
+        if unplugged:
+            self._cable_epoch = None
+            self._resume_from = None
+        if unplugged or self._start_evidence is StartEvidence.SESSION:
+            # The start was used, or its car has left.
+            self._start_until = None
         self._connection_epoch = None
-        self._start_until = None
         self._paused = None
         if self._on_disconnect is not None:
             self._closed.update(self._on_disconnect())
@@ -1350,7 +1534,8 @@ class OcppAdapter(Adapter):
                 meta_conflict = True
             elif session is not None and session == switch_tx and generation is None:
                 generation = switch_gen
-        active = state in ("charging", "suspendedev", "suspendedevse")
+        self._observe_start(state)
+        active = state in _SESSION_STATES
         connected = (
             True
             if active or state == "occupied"
@@ -1400,7 +1585,7 @@ class OcppAdapter(Adapter):
         # Status may advance before the numbers clear their old TxProfile.
         if state in ("available", "finishing"):
             for reported in (cur_session, pwr_session, switch_tx):
-                self.record_disconnect(reported)
+                self._retire_sessions(reported, unplugged=state == "available")
         elif state == "preparing" and self._last_phase == "active":
             self._pause_or_disconnect()
         if state not in _PLUG_PHASES:
@@ -1410,6 +1595,11 @@ class OcppAdapter(Adapter):
             self._interrupted = False
             if session is not None and valid_gen is not None and not meta_conflict:
                 self._live = (session, valid_gen)
+                if (
+                    self._resume_from
+                    and self._resume_from.snapshot.context.session_id != session
+                ):
+                    self._resume_from = None
         if connected or state == "preparing":
             for tx in (cur_session, pwr_session, switch_tx):
                 if tx and tx not in self._observed_sessions:
@@ -1567,4 +1757,5 @@ class MatterAdapter(Adapter):
             power_adjustable=connected is True and _value(power_num) is not None,
             status_state=supply,
             state_limits=True,
+            plugged_since=plug.last_changed if plug else None,
         )

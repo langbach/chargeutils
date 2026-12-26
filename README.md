@@ -26,6 +26,8 @@ See [what each backend exposes](docs/examples.md#compatibility) before you choos
 
 For shared OCPP 1.6 chargers, see the [experimental RFID start example](docs/home-assistant.md#one-rfid-tag-per-start).
 
+[Outlet control](docs/control.md) applies one per-phase ceiling, holds and resumes a simulated OCPP or Matter outlet.
+
 ## Try the simulator locally
 
 Use Python 3.11 or newer. The library has no runtime dependencies.

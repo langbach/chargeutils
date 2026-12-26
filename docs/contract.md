@@ -56,8 +56,9 @@ round up past a budget.
    A station epoch covers station-level state. Outlet sessions have their own epochs.
 2. A budget is a ceiling on imported watts. Zero requests no import. A controller
    may propose a supported stop or report infeasibility to the caller. A 3,000 W
-   budget cannot authorize a 4,140 W minimum. Deciding whether to pause or switch
-   phases is outside this draft. A budget alone never starts charging.
+   budget cannot authorize a 4,140 W minimum. [Outlet control](control.md) can
+   pause charging and resume its own hold. Phase switching remains outside
+   this draft. A budget alone never starts charging.
 3. The writer orders revisions per target, epoch and stream. Limit and clear
    share one stream. Start and stop share another. The example uses a single
    budget stream and copies its revision. In production the writer must serialize
