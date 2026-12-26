@@ -23,7 +23,7 @@
       },
       "measurements": {
         "title": "Vælg målinger",
-        "description": "Chargeutils kunne ikke selv finde alle målinger for {outlet}. Vælg kun målinger fra dette ladestik, og lad valgfrie felter være tomme, hvis du er i tvivl. Chargeutils aflæser kun, indtil du selv slår styring til.",
+        "description": "Vælg målinger for {outlet}. Kontrollér, at hver måling hører til dette stik. Lad valgfrie felter stå tomme, hvis du er i tvivl. Chargeutils starter uden styring.",
         "data": {
           "charging": "Opladning i gang",
           "supply": "Opladning tilladt",
@@ -48,7 +48,7 @@
     "step": {
       "init": {
         "title": "Indstillinger for {outlet}",
-        "description": "Chargeutils aflæser kun, indtil du slår styring til her. Bagefter skal du også tænde Manuel styring på enheden. Det skal du gøre igen, hver gang Home Assistant er genstartet, eller sikkerhedskontakten har været slukket.",
+        "description": "Chargeutils starter med kun at aflæse. Hvis du vil styre opladningen, skal du tillade styring her og gemme indstillingerne. Når sikkerhedskontakten er tændt, kan du slå Manuel styring til på enheden. Slå Manuel styring til igen efter genstart af Home Assistant, genindlæsning af integrationen eller tab af tilladelse.",
         "data": {
           "preparing_connected": "Vis bilen som tilsluttet, når laderen melder Preparing eller Finishing",
           "manual_enabled": "Tillad styring af dette ladestik",
@@ -62,7 +62,7 @@
         },
         "data_description": {
           "preparing_connected": "Slå til, hvis din lader kun melder dette, når kablet sidder i bilen. Det ændrer kun visningen.",
-          "manual_guard": "Vælg en kontakt i Home Assistant, som ikke hører til laderen eller Chargeutils. Når du slukker den, sender Chargeutils ikke flere kommandoer. Den afbryder ikke strømmen.",
+          "manual_guard": "Vælg en registreret til/fra-hjælper, binær sensor eller kontakt, som er uafhængig af laderen og Chargeutils. Når den slukker eller bliver utilgængelig, blokerer Chargeutils nye kommandoer. Det stopper ikke en igangværende opladning.",
           "session_power": "Vælg ikke laderens samlede maksimum.",
           "profile_type": "W er watt, og A er ampere. Vælg unknown, hvis du ikke ved det.",
           "phases": "Vælg kun 1 eller 3, hvis bilen altid lader med det antal. Vælg ellers unknown.",
@@ -72,7 +72,7 @@
     },
     "error": {
       "missing_guard": "Vælg en sikkerhedskontakt for at tillade styring.",
-      "invalid_guard": "Vælg en input_boolean, binary_sensor eller switch, der ikke hører til laderen eller Chargeutils.",
+      "invalid_guard": "Vælg en aktiv, registreret input_boolean, binary_sensor eller switch, der er uafhængig af laderen og Chargeutils. Brug et nyt entitets-id ved udskiftning.",
       "invalid_source": "Vælg en aktiv entitet på enheden.",
       "invalid_profile": "Vælg W, A eller ukendt.",
       "invalid_phases": "Vælg 1, 3 eller ukendt."
@@ -104,7 +104,7 @@
         "name": "Effektgrænse"
       },
       "last_request": {
-        "name": "Seneste kommando"
+        "name": "Seneste anmodning"
       }
     },
     "switch": {

@@ -12,8 +12,9 @@ hand-over. Read the whole protocol and decide your own limits before you start.
   and HA restart: enabling manual control in Options exposes a runtime-only
   per-outlet `Manual control` switch (always starts `off`, never restored)
   alongside explicit Start/Stop buttons, limit request controls and a
-  `Last command` sensor. The hand-over entity must be exactly `on`;
-  missing, `off`, `unavailable` and `unknown` all give zero service calls. The
+  `Last request` sensor (`Last manual request` in 0.2.0-beta.1).
+  The hand-over entity must be exactly `on`. If it is missing, `off`,
+  `unavailable` or `unknown`, Chargeutils makes no service calls. The
   check runs again under the per-adapter lock, so disarming or withdrawing
   hand-over while a request waits stops the second request. Dispatch checks
   the live guard again after the synchronous `on_send` callback.

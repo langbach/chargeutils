@@ -36,7 +36,7 @@ def _selection_changed(flow, entries, selected):
     )
 
 
-def _outlets(registry, backend):
+def _outlets(registry, backend, *, include_disabled=False):
     """Entities that each stand for one outlet, keyed by entity ID."""
     spec = SOURCES[backend]
     role = spec.primary
@@ -46,7 +46,7 @@ def _outlets(registry, backend):
         if entry.platform == backend
         and entry.domain in spec.domains[role]
         and entry.device_id
-        and not entry.disabled
+        and (include_disabled or not entry.disabled)
         and matches(entry, role, entry)
     }
 
@@ -94,12 +94,18 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors = {}
         if user_input is not None:
             if source := sources.get(user_input[role]):
+                if (
+                    hasattr(self, "_shown_devices")
+                    and self._shown_devices.get(source.entity_id) != source.device_id
+                ):
+                    return self.async_abort(reason="device_changed")
                 await self.async_set_unique_id(source.id)
                 self._abort_if_unique_id_configured()
                 self.backend = backend
                 self.primary = source
                 return await self.async_step_measurements()
             errors["base"] = "invalid_source"
+        self._shown_devices = {key: item.device_id for key, item in sources.items()}
         names = _outlet_names(self.hass, sources)
         options = [
             SelectOptionDict(value=entity_id, label=names[entity_id])
@@ -132,15 +138,16 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
         selected = [(user_input or {}).get(key) for key in spec.domains]
         if _selection_changed(self, candidates.values(), selected):
             return self.async_abort(reason="device_changed")
-        outlets = _outlets(registry, self.backend)
+        registered = _outlets(registry, self.backend, include_disabled=True)
+        outlets = {key: item for key, item in registered.items() if not item.disabled}
         name = _outlet_names(self.hass, outlets).get(
             self.primary.entity_id, self.primary.entity_id
         )
-        # OCPP sources carry their connector. Matter sources only share a device,
-        # so a second outlet on that device leaves the choice to the user.
-        certain = (
-            self.backend == "ocpp"
-            or [item.device_id for item in outlets.values()].count(device.id) == 1
+        # OCPP identifies the connector. A disabled Matter plug can still
+        # have active measurements on the device.
+        certain = self.backend == "ocpp" or not any(
+            item.device_id == device.id and item.id != self.primary.id
+            for item in registered.values()
         )
         sources = {role: self.primary.id}
         found = {}
