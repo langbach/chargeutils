@@ -469,6 +469,17 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
         def __init__(self, config: EntitySelectorConfig) -> None:
             self.config = config
 
+    @dataclass
+    class SelectSelectorConfig:
+        options: list[dict[str, str]]
+
+    class SelectSelector:
+        def __init__(self, config: SelectSelectorConfig) -> None:
+            self.config = config
+
+    selector.SelectOptionDict = dict  # type: ignore[attr-defined]
+    selector.SelectSelector = SelectSelector  # type: ignore[attr-defined]
+    selector.SelectSelectorConfig = SelectSelectorConfig  # type: ignore[attr-defined]
     selector.EntitySelector = EntitySelector  # type: ignore[attr-defined]
     selector.EntitySelectorConfig = EntitySelectorConfig  # type: ignore[attr-defined]
 
@@ -848,15 +859,11 @@ def test_fresh_install_is_read_only_for_both_adapters(
         # OCPP config flow creates a strictly read-only entry.
         flow = config_flow_mod.ChargeutilsFlow()
         flow.hass = hass
-        step = await flow.async_step_ocpp({"status": ocpp_ents["status"].entity_id})
-        assert step["step_id"] == "measurements"
-        res = await flow.async_step_measurements(
-            {
-                "power": ocpp_ents["power"].entity_id,
-                "session_current": ocpp_ents["session_current"].entity_id,
-            }
-        )
+        res = await flow.async_step_ocpp({"status": ocpp_ents["status"].entity_id})
         assert res["type"] == "create_entry"
+        assert res["data"]["sources"] == {
+            role: ocpp_ents[role].id for role in ("status", "power", "session_current")
+        }
         ocpp_entry = FakeConfigEntry(
             entry_id="e-ocpp",
             unique_id=ocpp_ents["status"].id,
@@ -874,15 +881,12 @@ def test_fresh_install_is_read_only_for_both_adapters(
         # Matter config flow also creates a strictly read-only entry.
         mflow = config_flow_mod.ChargeutilsFlow()
         mflow.hass = hass
-        mstep = await mflow.async_step_matter({"plug": matter_ents["plug"].entity_id})
-        assert mstep["step_id"] == "measurements"
-        mres = await mflow.async_step_measurements(
-            {
-                "supply": matter_ents["supply"].entity_id,
-                "charging": matter_ents["charging"].entity_id,
-                "current_limit": matter_ents["current_limit"].entity_id,
-            }
-        )
+        mres = await mflow.async_step_matter({"plug": matter_ents["plug"].entity_id})
+        assert mres["type"] == "create_entry"
+        assert mres["data"]["sources"] == {
+            role: matter_ents[role].id
+            for role in ("plug", "supply", "charging", "current_limit")
+        }
         matter_entry = FakeConfigEntry(
             entry_id="e-matter",
             unique_id=matter_ents["plug"].id,

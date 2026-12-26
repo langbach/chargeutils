@@ -13,8 +13,8 @@ Home Assistant 2026.9.0 or newer is required. CI tests 2026.10.4 and 2026.12.2.
 2. Install [Chargeutils 0.1.0](https://github.com/langbach/chargeutils/releases/tag/0.1.0).
    Restart Home Assistant when your existing controller can safely be interrupted.
 3. Under **Settings → Devices & services → Add integration**, choose **Chargeutils**,
-   select your backend and choose the connector or plug. For Matter, also choose
-   the charging and supply sensors. Check that all sources belong to one outlet.
+   select your backend and choose the outlet by name. Chargeutils finds the
+   measurements and asks only when more than one fits.
 4. [Compare your outlet readings](#what-to-check-before-using-the-readings)
    before trying the [examples](examples.md).
 
@@ -52,10 +52,10 @@ update and removal before submitting to the
    those files. No pip installation in HA is needed.
 3. Restart Home Assistant. Under **Settings → Devices & services → Add integration**,
    search for **Chargeutils**. Choose **OCPP** or **Matter EVSE**.
-4. Choose the OCPP connector status or Matter plug sensor for one outlet.
-   For Matter, also choose the charging and supply sensors. If several endpoints
-   share a device, check the endpoint of each selected source yourself.
-   Leave optional sources empty when uncertain. Repeat for other outlets.
+4. Choose one outlet by name. Chargeutils finds its measurements and asks only
+   when more than one fits. If several Matter plugs share a device, choose the
+   sources yourself and check the endpoint of each. Leave optional sources
+   empty when uncertain. Repeat for other outlets.
 
 Home Assistant displays its usual custom integration warning.
 To change the source mapping, remove the Chargeutils entry and add it again.
@@ -70,13 +70,13 @@ controls and [tagged OCPP starts](home-assistant.md#one-rfid-tag-per-start). Cha
 See the [test plan](physical-test.md) before considering hardware tests.
 
 Each outlet starts read-only after installation, reload and restart. In
-**Configure**, select an independent handover entity (`input_boolean`,
+**Configure**, select an independent permission switch (`input_boolean`,
 `binary_sensor` or `switch`). While it is on, explicitly turn on **Manual
 control** for that outlet. Losing permission disarms it. The signal cannot
 stop other controllers from writing. A refused request fails the action with a
-reason. Check **Last manual request** for the later evidence.
+reason. Check **Last command** for the later evidence.
 
-Give a replacement handover entity a distinct ID and select it again in
+Give a replacement permission switch a distinct ID and select it again in
 **Configure**. A configured power source stays bound when it temporarily
 disappears from Options. Select a replacement explicitly.
 
@@ -88,11 +88,11 @@ disappears from Options. Select a replacement explicitly.
 | Charging | Charging. Preparing, Finishing and suspended are off. | Charging status |
 | Charging enabled | Omitted because a transaction cannot prove permission | Supply state |
 | Current limit (optional) | Confirmed session limit in A, with transaction and charger generation | User maximum in A |
-| Reported power (optional) | Power.Active.Import in W | Selected power sensor in W |
+| Charging power (optional) | Power.Active.Import in W | Selected power sensor in W |
 
 OCPP 1.6 chargers can send Preparing after a card is shown, without a cable.
 If yours sends it only with a car plugged in, turn on
-**Preparing or Finishing means a car is plugged in**. It changes the display
+**Show the car as connected when the charger reports Preparing or Finishing**. It changes the display
 and never what manual control accepts.
 
 Some chargers send no power reading after a stop. A non-zero OCPP reading that
@@ -107,7 +107,7 @@ Missing sources are unavailable. Ambiguous values are unknown. Neither means zer
 
 Compare the new device with the original entities while unplugged, plugged in,
 charging and suspended. Check that the values recover after a backend reconnect.
-Reported power is for display. It can be an old reading and has no guarantee
+Charging power is for display. It can be an old reading and has no guarantee
 of sample age, session identity or phase coverage. Keep the existing controller
 and its protections in place. See [adapter semantics](home-assistant.md).
 
