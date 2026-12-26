@@ -48,11 +48,11 @@
     "step": {
       "init": {
         "title": "Indstillinger for {outlet}",
-        "description": "Chargeutils starter med kun at aflæse. Hvis du vil styre opladningen, skal du tillade styring her og gemme indstillingerne. Når sikkerhedskontakten er tændt, kan du slå Manuel styring til på enheden. Slå Manuel styring til igen efter genstart af Home Assistant, genindlæsning af integrationen eller tab af tilladelse.",
+        "description": "Chargeutils starter med kun at aflæse. Hvis du vil styre opladningen, skal du tillade styring her og gemme indstillingerne. Når tilladelseskontakten er tændt, kan du slå Manuel styring til på enheden. Slå Manuel styring til igen efter genstart af Home Assistant, genindlæsning af integrationen eller tab af tilladelse.",
         "data": {
           "preparing_connected": "Vis bilen som tilsluttet, når laderen melder Preparing eller Finishing",
           "manual_enabled": "Tillad styring af dette ladestik",
-          "manual_guard": "Sikkerhedskontakt (skal være tændt, før Chargeutils må styre)",
+          "manual_guard": "Tilladelseskontakt (skal være tændt, før Chargeutils må styre)",
           "charge_control": "Kontakt, der starter og stopper opladning",
           "session_power": "Effektgrænse for den aktuelle opladning (W)",
           "power_limit": "Effektgrænse (W)",
@@ -71,7 +71,7 @@
       }
     },
     "error": {
-      "missing_guard": "Vælg en sikkerhedskontakt for at tillade styring.",
+      "missing_guard": "Vælg en tilladelseskontakt for at tillade styring.",
       "invalid_guard": "Vælg en aktiv, registreret input_boolean, binary_sensor eller switch, der er uafhængig af laderen og Chargeutils. Brug et nyt entitets-id ved udskiftning.",
       "invalid_source": "Vælg en aktiv entitet på enheden.",
       "invalid_profile": "Vælg W, A eller ukendt.",
