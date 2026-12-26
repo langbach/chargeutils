@@ -13,8 +13,9 @@ Home Assistant 2026.9.0 or newer is required. CI tests 2026.10.4 and 2026.12.2.
 2. Install [Chargeutils 0.1.0](https://github.com/langbach/chargeutils/releases/tag/0.1.0).
    Restart Home Assistant when your existing controller can safely be interrupted.
 3. Under **Settings → Devices & services → Add integration**, choose **Chargeutils**,
-   select your backend and choose the outlet by name. Chargeutils finds the
-   measurements and asks only when more than one fits.
+   select your backend and choose the OCPP connector status or Matter plug
+   sensor. In 0.1.0 and 0.2.0-beta.1, select the sources for that outlet
+   when prompted. Matter requires charging and supply sensors.
 4. [Compare your outlet readings](#what-to-check-before-using-the-readings)
    before trying the [examples](examples.md).
 
@@ -52,10 +53,15 @@ update and removal before submitting to the
    those files. No pip installation in HA is needed.
 3. Restart Home Assistant. Under **Settings → Devices & services → Add integration**,
    search for **Chargeutils**. Choose **OCPP** or **Matter EVSE**.
-4. Choose one outlet by name. Chargeutils finds its measurements and asks only
-   when more than one fits. If several Matter plugs share a device, choose the
-   sources yourself and check the endpoint of each. Leave optional sources
-   empty when uncertain. Repeat for other outlets.
+4. In a build from this checkout, choose one outlet by device name. If names
+   match, use the entity ID to tell them apart. A single outlet is preselected.
+   Chargeutils fills in unique matches for the OCPP connector or for a Matter
+   device with one registered plug. If several measurements fit a role, check
+   the suggested values and choose the remaining sources.
+5. If several Matter plugs share a device, even if a plug sensor is disabled,
+   Chargeutils asks you to choose all measurements without suggestions. Check
+   each endpoint. Enable missing charging and supply sensors before setup.
+   Leave optional fields empty if unsure. Repeat for other outlets.
 
 Home Assistant displays its usual custom integration warning.
 To change the source mapping, remove the Chargeutils entry and add it again.
@@ -70,17 +76,23 @@ controls and [tagged OCPP starts](home-assistant.md#one-rfid-tag-per-start). Cha
 See the [test plan](physical-test.md) before considering hardware tests.
 
 Each outlet starts read-only after installation, reload and restart. In
-**Configure**, select an independent permission switch (`input_boolean`,
-`binary_sensor` or `switch`). While it is on, explicitly turn on **Manual
-control** for that outlet. Losing permission disarms it. The signal cannot
-stop other controllers from writing. A refused request fails the action with a
-reason. Check **Last command** for the later evidence.
+**Configure**, enable control and select an independent permission switch
+(`input_boolean`, `binary_sensor` or `switch`, called **Hand-over entity** in
+the beta). Save the settings. While that switch is on, turn on **Manual
+control** for the outlet. Losing permission disarms control and blocks new
+requests. It does not stop charging or prevent other controllers from writing.
+A refused request fails the action with a reason. Check **Last manual request**
+(**Last request** in this checkout) for the outcome, including refusals.
 
 Give a replacement permission switch a distinct ID and select it again in
 **Configure**. A configured power source stays bound when it temporarily
 disappears from Options. Select a replacement explicitly.
 
 ## What to check before using the readings
+
+The table uses names from this checkout. In 0.1.0 and 0.2.0-beta.1, the
+power sensor is called **Reported power** and the Preparing/Finishing option
+is unavailable.
 
 | Entity | OCPP | Matter EVSE |
 | --- | --- | --- |
@@ -91,7 +103,7 @@ disappears from Options. Select a replacement explicitly.
 | Charging power (optional) | Power.Active.Import in W | Selected power sensor in W |
 
 OCPP 1.6 chargers can send Preparing after a card is shown, without a cable.
-If yours sends it only with a car plugged in, turn on
+In a source build, if both states require a plugged-in car, turn on
 **Show the car as connected when the charger reports Preparing or Finishing**. It changes the display
 and never what manual control accepts.
 
@@ -101,8 +113,10 @@ stuck while the charger still reports Charging is not detected.
 
 OCPP source matching uses the connector identifiers from lbbrhzn/ocpp 0.15.
 A station limit cannot stand in for a session limit. Matter matching uses
-HA's EVSE translation keys. Disabled entities and sources on a different device
-are excluded. The integration follows entity renames using registry IDs.
+HA's EVSE translation keys for plug, charging, supply and limit, and the power
+device class for power. Verify that the power sensor measures this outlet.
+Disabled entities and sources on a different device are excluded. The
+integration follows entity renames using registry IDs.
 Missing sources are unavailable. Ambiguous values are unknown. Neither means zero.
 
 Compare the new device with the original entities while unplugged, plugged in,

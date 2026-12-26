@@ -2756,3 +2756,82 @@ def test_failed_limit_raises_once_and_is_logged(
         assert "TimeoutError: simulated HA service timeout" in caplog.text
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("ambiguous_limit", [False, True])
+def test_disabled_second_plug_prevents_guessing(
+    built_component: tuple[Path, Any], ambiguous_limit: bool
+) -> None:
+    from dataclasses import replace
+
+    hass = FakeHomeAssistant()
+    ents = _setup_matter_device(hass)
+    plug = ents["plug"]
+    hass.entity_registry.add(
+        replace(
+            plug,
+            id="second",
+            entity_id="binary_sensor.second",
+            unique_id="plug2",
+            disabled=True,
+        )
+    )
+    if ambiguous_limit:
+        hass.entity_registry.add(
+            replace(
+                ents["current_limit"],
+                id="meter",
+                domain="sensor",
+                entity_id="sensor.limit",
+                unique_id="meter",
+            )
+        )
+    flow = importlib.import_module("custom_components.chargeutils.config_flow")
+    setup = flow.ChargeutilsFlow()
+    setup.hass = hass
+    form = asyncio.run(setup.async_step_matter())
+    options = form["data_schema"].schema["plug"].config.options
+    assert [item["value"] for item in options] == [plug.entity_id]
+    result = asyncio.run(setup.async_step_matter({"plug": plug.entity_id}))
+    assert result["type"] == "form"
+    assert result["step_id"] == "measurements"
+    assert all(key.description is None for key in result["data_schema"].schema)
+
+
+@pytest.mark.parametrize("change", ["device", "replacement", "measurement"])
+def test_open_setup_pins_outlet_and_measurements(
+    built_component: tuple[Path, Any], change: str
+) -> None:
+    from dataclasses import replace
+
+    hass = FakeHomeAssistant()
+    ents = _setup_matter_device(hass)
+    plug = ents["plug"]
+    registry = hass.entity_registry
+    flow = importlib.import_module("custom_components.chargeutils.config_flow")
+    setup = flow.ChargeutilsFlow()
+    setup.hass = hass
+    if change == "measurement":
+        registry.add(
+            replace(plug, id="second", entity_id="binary_sensor.second", unique_id="p2")
+        )
+    asyncio.run(setup.async_step_matter())
+    if change == "device":
+        hass.device_registry.add(FakeDevice(id="other", name="Garage"))
+        for item in ents.values():
+            registry.add(replace(item, device_id="other"))
+    elif change == "replacement":
+        del registry.entities[plug.id]
+        registry.add(replace(plug, id="new", unique_id="replacement"))
+    result = asyncio.run(setup.async_step_matter({"plug": plug.entity_id}))
+    if change == "measurement":
+        assert result["step_id"] == "measurements"
+        supply = ents["supply"]
+        del registry.entities[supply.id]
+        registry.add(replace(supply, id="new", unique_id="replacement"))
+        result = asyncio.run(
+            setup.async_step_measurements(
+                {"charging": ents["charging"].entity_id, "supply": supply.entity_id}
+            )
+        )
+    assert result == {"type": "abort", "reason": "device_changed"}

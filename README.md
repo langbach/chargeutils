@@ -130,11 +130,11 @@ multi-outlet stations, safe dispatch and evidence from devices with limited tele
 
 ## How this code is written and checked
 
-Most of the code and documentation is written and checked by AI. One AI session
-writes a change and a separate one reviews it. Automated tests then run it
-against simulated chargers, and the Home Assistant parts inside a real Home
-Assistant Core. This finds many mistakes, but does not show how a physical
-charger behaves. No control command has been tested on one yet, so
+Most of the code and documentation is written and checked by AI. Changes are
+normally written in one AI session and reviewed in a separate one. The
+automated tests use simulated chargers and synthetic Home Assistant entities.
+CI also loads the packaged integration in Home Assistant Core. This finds many
+mistakes, but does not show how a physical charger responds to a command, so
 [reports from real chargers](docs/physical-test.md) are especially useful.
 
 ## Development
