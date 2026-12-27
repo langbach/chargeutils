@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 686" role="img" aria-label="Load balancing, price and departure functions send chargeutils one request. Chargeutils handles the differences between chargers and reports what happened. Reading through OCPP is tested on a real charger. Matter is only tested with simulated data. Zaptec cloud and Tesla cloud are not built yet; Tesla cloud controls the car, so it works for Tesla cars only." font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<title>Where chargeutils fits</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#1b2733"/></marker></defs>
+<rect width="960" height="686" rx="12" fill="#ffffff"/>
+<text x="32" y="72" font-size="17" fill="#1b2733" font-weight="700" text-anchor="start">Functions</text>
+<text x="32" y="94" font-size="14" fill="#5b6876" font-weight="400" text-anchor="start">Decide how much,</text>
+<text x="32" y="113" font-size="14" fill="#5b6876" font-weight="400" text-anchor="start">and when</text>
+<rect x="250" y="40" width="210" height="76" rx="8" fill="#ffffff" stroke="#b8c2cc" stroke-width="1.5"/>
+<text x="355.0" y="73" font-size="16" fill="#1b2733" font-weight="600" text-anchor="middle">Load balancing</text>
+<text x="355.0" y="96" font-size="13" fill="#5b6876" font-weight="400" text-anchor="middle">Protects the main fuse</text>
+<rect x="480" y="40" width="210" height="76" rx="8" fill="#ffffff" stroke="#b8c2cc" stroke-width="1.5"/>
+<text x="585.0" y="73" font-size="16" fill="#1b2733" font-weight="600" text-anchor="middle">Solar and price</text>
+<text x="585.0" y="96" font-size="13" fill="#5b6876" font-weight="400" text-anchor="middle">Uses the cheapest power</text>
+<rect x="710" y="40" width="210" height="76" rx="8" fill="#ffffff" stroke="#b8c2cc" stroke-width="1.5"/>
+<text x="815.0" y="73" font-size="16" fill="#1b2733" font-weight="600" text-anchor="middle">Ready by departure</text>
+<text x="815.0" y="96" font-size="13" fill="#5b6876" font-weight="400" text-anchor="middle">Meets the driver’s deadline</text>
+<path d="M355 116V136H815V116M585 116V136" fill="none" stroke="#b8c2cc" stroke-width="2"/>
+<line x1="420" y1="136" x2="420" y2="222" stroke="#1b2733" stroke-width="2" marker-end="url(#a)" stroke-dasharray="6 5"/>
+<text x="434" y="172" font-size="14" fill="#1b2733" font-weight="600" text-anchor="start">One request</text>
+<text x="434" y="192" font-size="13" fill="#5b6876" font-weight="400" text-anchor="start">“At most 10 A per phase”, 0 = pause</text>
+<line x1="750" y1="226" x2="750" y2="142" stroke="#1b2733" stroke-width="2" marker-end="url(#a)"/>
+<text x="764" y="172" font-size="14" fill="#1b2733" font-weight="600" text-anchor="start">One answer</text>
+<text x="764" y="192" font-size="13" fill="#5b6876" font-weight="400" text-anchor="start">What really happened</text>
+<text x="32" y="262" font-size="17" fill="#1b2733" font-weight="700" text-anchor="start">chargeutils</text>
+<text x="32" y="284" font-size="14" fill="#5b6876" font-weight="400" text-anchor="start">Makes it happen,</text>
+<text x="32" y="303" font-size="14" fill="#5b6876" font-weight="400" text-anchor="start">and checks it</text>
+<rect x="250" y="228" width="670" height="112" rx="8" fill="#e6f3f1" stroke="#0b6e69" stroke-width="2.5"/>
+<text x="585" y="262" font-size="18" fill="#0b6e69" font-weight="700" text-anchor="middle">The same behaviour across chargers</text>
+<rect x="264" y="282" width="154" height="40" rx="6" fill="#ffffff" stroke="#0b6e69" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="341.0" y="307" font-size="14" fill="#1b2733" font-weight="600" text-anchor="middle">Set limit</text>
+<rect x="427" y="282" width="154" height="40" rx="6" fill="#ffffff" stroke="#0b6e69" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="504.0" y="307" font-size="14" fill="#1b2733" font-weight="600" text-anchor="middle">Pause and resume</text>
+<rect x="590" y="282" width="154" height="40" rx="6" fill="#ffffff" stroke="#0b6e69" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="667.0" y="307" font-size="14" fill="#1b2733" font-weight="600" text-anchor="middle">Convert A to W</text>
+<rect x="753" y="282" width="154" height="40" rx="6" fill="#ffffff" stroke="#0b6e69" stroke-width="1.5"/>
+<text x="830.0" y="307" font-size="14" fill="#1b2733" font-weight="600" text-anchor="middle">Read and compare</text>
+<line x1="420" y1="340" x2="420" y2="396" stroke="#1b2733" stroke-width="2" marker-end="url(#a)" stroke-dasharray="6 5"/>
+<text x="434" y="374" font-size="13" fill="#5b6876" font-weight="400" text-anchor="start">Commands each one understands</text>
+<line x1="750" y1="402" x2="750" y2="346" stroke="#1b2733" stroke-width="2" marker-end="url(#a)"/>
+<text x="764" y="374" font-size="13" fill="#5b6876" font-weight="400" text-anchor="start">State and power</text>
+<path d="M328.5 432V402H841.5" fill="none" stroke="#b8c2cc" stroke-width="2"/><path d="M499.5 402V432M670.5 402V432M841.5 402V432" fill="none" stroke="#b8c2cc" stroke-width="2" stroke-dasharray="6 5"/>
+<text x="32" y="466" font-size="17" fill="#1b2733" font-weight="700" text-anchor="start">Connections</text>
+<text x="32" y="488" font-size="14" fill="#5b6876" font-weight="400" text-anchor="start">Carry the messages</text>
+<text x="32" y="507" font-size="14" fill="#5b6876" font-weight="400" text-anchor="start">(HA integrations)</text>
+<rect x="250" y="432" width="157" height="98" rx="8" fill="#ffffff" stroke="#b8c2cc" stroke-width="1.5"/>
+<text x="328.5" y="511" font-size="13" fill="#0b6e69" font-weight="600" text-anchor="middle">Reading tested</text>
+<text x="328.5" y="463" font-size="16" fill="#1b2733" font-weight="600" text-anchor="middle">OCPP</text>
+<text x="328.5" y="485" font-size="13" fill="#5b6876" font-weight="400" text-anchor="middle">OCPP chargers</text>
+<line x1="328.5" y1="530" x2="328.5" y2="562" stroke="#b8c2cc" stroke-width="2"/>
+<rect x="421" y="432" width="157" height="98" rx="8" fill="#ffffff" stroke="#b8c2cc" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="499.5" y="511" font-size="13" fill="#5b6876" font-weight="600" text-anchor="middle">Only simulated</text>
+<text x="499.5" y="463" font-size="16" fill="#1b2733" font-weight="600" text-anchor="middle">Matter</text>
+<text x="499.5" y="485" font-size="13" fill="#5b6876" font-weight="400" text-anchor="middle">Matter chargers</text>
+<line x1="499.5" y1="530" x2="499.5" y2="562" stroke="#b8c2cc" stroke-width="2" stroke-dasharray="6 5"/>
+<rect x="592" y="432" width="157" height="98" rx="8" fill="#ffffff" stroke="#b8c2cc" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="670.5" y="511" font-size="13" fill="#5b6876" font-weight="600" text-anchor="middle">Not built yet</text>
+<text x="670.5" y="463" font-size="16" fill="#1b2733" font-weight="600" text-anchor="middle">Zaptec cloud</text>
+<text x="670.5" y="485" font-size="13" fill="#5b6876" font-weight="400" text-anchor="middle">Zaptec chargers</text>
+<line x1="670.5" y1="530" x2="670.5" y2="562" stroke="#b8c2cc" stroke-width="2" stroke-dasharray="6 5"/>
+<rect x="763" y="432" width="157" height="98" rx="8" fill="#ffffff" stroke="#b8c2cc" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="841.5" y="511" font-size="13" fill="#5b6876" font-weight="600" text-anchor="middle">Not built yet</text>
+<text x="841.5" y="463" font-size="16" fill="#1b2733" font-weight="600" text-anchor="middle">Tesla cloud</text>
+<text x="841.5" y="485" font-size="13" fill="#5b6876" font-weight="400" text-anchor="middle">Tesla cars</text>
+<line x1="841.5" y1="530" x2="841.5" y2="562" stroke="#b8c2cc" stroke-width="2" stroke-dasharray="6 5"/>
+<text x="32" y="592" font-size="17" fill="#1b2733" font-weight="700" text-anchor="start">Hardware</text>
+<text x="32" y="614" font-size="14" fill="#5b6876" font-weight="400" text-anchor="start">Delivers the power</text>
+<rect x="250" y="562" width="670" height="56" rx="8" fill="#f4f6f8" stroke="#b8c2cc" stroke-width="1.5"/>
+<text x="585" y="596" font-size="16" fill="#1b2733" font-weight="600" text-anchor="middle">Your charger and your car</text>
+<line x1="250" y1="654" x2="290" y2="654" stroke="#1b2733" stroke-width="2"/>
+<text x="300" y="659" font-size="13" fill="#5b6876" font-weight="400" text-anchor="start">Tested on a real charger</text>
+<line x1="510" y1="654" x2="550" y2="654" stroke="#1b2733" stroke-width="2" stroke-dasharray="6 5"/>
+<text x="560" y="659" font-size="13" fill="#5b6876" font-weight="400" text-anchor="start">Not tested on a real charger, or not built yet</text>
+</svg>
