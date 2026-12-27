@@ -7,6 +7,13 @@ readings on one Home Assistant device per outlet. An OCPP charger can report
 a suspended session while a Matter EVSE reports a connected plug and no
 charging. Both can use the same dashboard layout and alert logic.
 
+![Load balancing, price and departure functions send chargeutils one request. Chargeutils turns it into commands for OCPP, Matter and other connections, and reports what happened.](docs/images/where-chargeutils-fits.svg)
+
+The functions decide how much the car may draw, and when. Chargeutils is meant
+to turn that into commands each charger understands and to report what happened.
+Today only reading through OCPP has been tested on a real charger. Tesla cloud
+would control the car, not the wall charger, so it would work for Tesla cars only.
+
 [Install 0.1.0 from a custom Marketplace repository](docs/installation.md)
 and keep your existing controller. The release only reads HA entities.
 It sends no start, stop or limit commands.
