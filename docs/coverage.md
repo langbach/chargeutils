@@ -12,8 +12,8 @@ Both floors must pass using the exact counts before rounding.
 
 The [coverage check](../scripts/check_coverage.py) lists the protected
 modules and functions. These cover contract validation, directional
-control, range checks, adapter permissions and dispatch, manual handover
-and the virtual outlet. Add new safety boundaries to that list when
+control, range checks, adapter permissions and dispatch, manual handover,
+tagged starts and the virtual outlet. Add new safety boundaries to that list when
 introducing them. A missing file, missing protected function or report
 without branch data fails the check.
 

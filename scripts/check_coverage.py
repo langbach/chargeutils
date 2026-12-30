@@ -32,13 +32,16 @@ CRITICAL = {
     },
     "component": {
         "virtual.py": (),
+        "tagged_start.py": (),
         "__init__.py": (
             "valid_guard_entity",
             "Outlet._resolve_guard",
             "Outlet._same_handover",
             "Outlet.arm",
             "Outlet.set_manual_armed",
+            "Outlet._request",
             "Outlet._request.on_send",
+            "Outlet._request.on_send.expire",
         ),
     },
 }
