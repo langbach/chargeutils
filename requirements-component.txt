@@ -1,2 +1,2 @@
 pytest-homeassistant-custom-component==0.13.375
-habluetooth==7.1.2
+habluetooth==10.0.1
