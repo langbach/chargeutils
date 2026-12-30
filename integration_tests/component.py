@@ -1184,7 +1184,12 @@ async def test_virtual_outlet(hass):
     ):
         with pytest.raises(vol.Invalid):
             await send("start", **({"direction": "charge", "target_w": 2000} | invalid))
-    limits = {"max_charge_w": 5000, "max_discharge_w": 2000}
+    limits = {
+        "max_charge_w": 5000,
+        "max_discharge_w": 2000,
+        "profile": "v2h",
+        "home_demand_w": 2000,
+    }
     for direction, watts, activity in (
         ("charge", 5000, "charging"),
         ("discharge", -2000, "discharging"),
@@ -1216,3 +1221,68 @@ async def test_virtual_outlet(hass):
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert not hass.services.has_service("chargeutils", "simulate_start")
     assert view(hass, ocpp) == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["g2v", "v2h", "v2g"])
+async def test_virtual_profiles(hass, profile):
+    from homeassistant.exceptions import HomeAssistantError
+
+    form = await begin(hass, "simulator")
+    entry = (await hass.config_entries.flow.async_configure(form["flow_id"], {}))[
+        "result"
+    ]
+    await hass.async_block_till_done()
+    activity = next(
+        e.entity_id
+        for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+        if e.translation_key == "charging_activity"
+    )
+
+    def attrs():
+        return hass.states.get(activity).attributes
+
+    async def send(action, **data):
+        await hass.services.async_call(
+            "chargeutils", "simulate_" + action, data, blocking=True
+        )
+
+    assert attrs()["profile"] == "g2v"
+    settings = dict(
+        profile=profile, home_demand_w=1000, max_charge_w=5000, max_discharge_w=2000
+    )
+    await send("configure", **settings, start_allowed="charge")
+    assert attrs()["profile"] == profile
+    assert (
+        attrs()["discharge_ceiling_w"] == {"g2v": 0, "v2h": 1000, "v2g": 2000}[profile]
+    )
+    await send("start", direction="charge", target_w=5000)
+    assert attrs()["grid_w"] == 6000
+    await send("stop", direction="charge")
+    if profile == "g2v":
+        with pytest.raises(HomeAssistantError):
+            await send("configure", **settings, start_allowed="discharge")
+    else:
+        await send("configure", **settings, start_allowed="discharge")
+    if profile != "v2g":
+        with pytest.raises(HomeAssistantError):
+            await send("start", direction="discharge", target_w=2000)
+        assert attrs()["last_request"]["outcome"] == "not_sent"
+        assert attrs()["last_request"]["reason"] == (
+            "unsupported" if profile == "g2v" else "out_of_range"
+        )
+        assert attrs()["grid_w"] == 1000
+    if profile != "g2v":
+        await send(
+            "start", direction="discharge", target_w=1000 if profile == "v2h" else 2000
+        )
+        assert attrs()["grid_w"] == (0 if profile == "v2h" else -1000)
+        assert attrs()["last_request"]["outcome"] == "accepted"
+        with pytest.raises(HomeAssistantError):
+            await send("configure", max_charge_w=0, max_discharge_w=0, profile="g2v")
+        assert attrs()["profile"] == profile
+        await send("set_target", direction="discharge", target_w=800)
+        assert attrs()["grid_w"] == 200
+        await send("stop", direction="discharge")
+    assert attrs()["grid_w"] == 1000
+    assert await hass.config_entries.async_unload(entry.entry_id)

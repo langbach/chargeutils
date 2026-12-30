@@ -159,6 +159,12 @@
         },
         "start_allowed": {
           "name": "Tillad én start"
+        },
+        "profile": {
+          "name": "Simuleret kapacitetsprofil"
+        },
+        "home_demand_w": {
+          "name": "Husets forbrug uden bilen"
         }
       }
     },

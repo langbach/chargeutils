@@ -8,10 +8,16 @@ from chargeutils.directional import (
     DirectionCapabilities,
     EnergyDirection,
     OutletPower,
+    PowerCapabilities,
     PowerEnvelope,
+    PowerProfile,
     PowerRequest,
 )
 from chargeutils.model import Action, Capabilities, Context, Reason, Snapshot, Target
+
+BIDIRECTIONAL = PowerCapabilities(
+    vehicle=PowerProfile.V2H, charger=PowerProfile.V2H, installation=PowerProfile.V2H
+)
 
 NOW = datetime(2026, 12, 30, tzinfo=UTC)
 AGE = timedelta(seconds=10)
@@ -27,6 +33,8 @@ CAP = DirectionCapabilities(
     bounded_start=True,
 )
 IDLE = OutletPower(
+    capabilities=BIDIRECTIONAL,
+    home_demand_w=2000,
     snapshot=Snapshot(CTX, Capabilities(), NOW, connected=True, power_w=0),
     charging_activity=ChargingActivity.IDLE,
     envelope=PowerEnvelope(max_charge_w=4000, max_discharge_w=2000),
@@ -186,3 +194,17 @@ def test_invalid_requests() -> None:
         replace(CAP, actions=frozenset({"start"}))  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         IDLE.envelope.ceiling("charge")  # type: ignore[arg-type]
+
+
+def test_core_rechecks_permissions_even_with_a_discharge_adapter() -> None:
+    idle = replace(IDLE, start_allowed=OUT)
+    assert (
+        check(START, replace(idle, capabilities=PowerCapabilities()))
+        is Reason.UNSUPPORTED
+    )
+    assert check(START, replace(idle, home_demand_w=None)) is Reason.OUT_OF_RANGE
+    for value in (True, -1):
+        with pytest.raises(ValueError):
+            replace(idle, home_demand_w=value)
+    with pytest.raises(ValueError):
+        replace(idle, capabilities=None)  # type: ignore[arg-type]

@@ -15,7 +15,13 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 from . import DOMAIN
-from .lib.directional import ChargingActivity, EnergyDirection, PowerEnvelope
+from .lib.directional import (
+    ChargingActivity,
+    EnergyDirection,
+    PowerCapabilities,
+    PowerEnvelope,
+    PowerProfile,
+)
 from .lib.model import Outcome
 from .lib.simulator import DirectionalSimulator
 
@@ -44,6 +50,7 @@ class VirtualOutlet(DataUpdateCoordinator):
         )
         self.entry = entry
         self.sim = DirectionalSimulator()
+        self.last_result = None
         self.async_set_updated_data(self.sim.read())
 
     def register(self):
@@ -56,6 +63,8 @@ class VirtualOutlet(DataUpdateCoordinator):
                         _watts, vol.Range(max=5000)
                     ),
                     vol.Optional("start_allowed"): _DIRECTION,
+                    vol.Optional("profile"): vol.In([p.value for p in PowerProfile]),
+                    vol.Optional("home_demand_w"): _watts,
                 },
             ),
             ("simulate_start", _TARGET),
@@ -76,15 +85,26 @@ class VirtualOutlet(DataUpdateCoordinator):
     async def handle(self, call):
         data = call.data
         if call.service == "simulate_configure":
-            self.sim.configure(
-                PowerEnvelope(
-                    max_charge_w=data["max_charge_w"],
-                    max_discharge_w=data["max_discharge_w"],
-                ),
-                start_allowed=EnergyDirection(data["start_allowed"])
-                if "start_allowed" in data
-                else None,
-            )
+            capabilities = None
+            if "profile" in data:
+                profile = PowerProfile(data["profile"])
+                capabilities = PowerCapabilities(
+                    vehicle=profile, charger=profile, installation=profile
+                )
+            try:
+                self.sim.configure(
+                    PowerEnvelope(
+                        max_charge_w=data["max_charge_w"],
+                        max_discharge_w=data["max_discharge_w"],
+                    ),
+                    start_allowed=EnergyDirection(data["start_allowed"])
+                    if "start_allowed" in data
+                    else None,
+                    capabilities=capabilities,
+                    home_demand_w=data.get("home_demand_w"),
+                )
+            except ValueError as exc:
+                raise HomeAssistantError(str(exc)) from exc
         else:
             state = self.sim.read()
             direction = EnergyDirection(data["direction"])
@@ -99,7 +119,15 @@ class VirtualOutlet(DataUpdateCoordinator):
             result = await self.sim.apply(request)
             # The long-lived HA entry has no consumer for the simulator test log.
             self.sim.sent.clear()
+            self.last_result = {
+                "action": call.service,
+                "direction": direction.value,
+                "target_w": request.target_w,
+                "outcome": result.outcome.value,
+                "reason": result.reason.value if result.reason else None,
+            }
             if result.outcome is not Outcome.ACCEPTED:
+                self.async_set_updated_data(self.sim.read())
                 raise HomeAssistantError(
                     f"Simulator: {result.reason or result.outcome}"
                 )
@@ -133,6 +161,11 @@ class VirtualActivity(VirtualSensor):
         state = self.coordinator.data
         return {
             "connected": state.snapshot.connected,
+            "profile": state.capabilities.effective.value,
+            "home_demand_w": state.home_demand_w,
+            "grid_w": self.coordinator.sim.grid_w,
+            "discharge_ceiling_w": state.discharge_ceiling_w,
+            "last_request": self.coordinator.last_result,
             "start_allowed": state.start_allowed,
             "max_charge_w": state.envelope.max_charge_w,
             "max_discharge_w": state.envelope.max_discharge_w,

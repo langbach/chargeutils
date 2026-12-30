@@ -15,13 +15,39 @@ both ceilings and the direction currently authorized to start. Power to
 vehicle is signed in watts. Keep these synthetic readings out of physical
 energy accounting and automations that control real loads.
 
+### Select a power profile
+
+The simulator starts in `g2v` with zero demand. While idle, use
+`chargeutils.simulate_configure` to select a profile and set
+`home_demand_w`, the static residual demand excluding this outlet.
+The HA preset sets vehicle, charger and installation to the same profile.
+Omitting either setting preserves it. Stop before changing either setting.
+A reload returns to the defaults.
+
+All profiles support charging. With 1,000 W of household demand, a 2,000 W
+discharge ceiling and explicit start permission where supported, these
+outcomes apply to separate start attempts from idle.
+
+| Profile | Discharge 1,000 W | Discharge 2,000 W |
+| --- | --- | --- |
+| `g2v` | Unsupported | Unsupported |
+| `v2h` | Grid flow 0 W | Rejected, exceeds household demand |
+| `v2g` | Grid flow 0 W | Grid flow −1,000 W (export) |
+
+The activity sensor exposes `profile`, `home_demand_w`, `grid_w` (positive
+import), `discharge_ceiling_w` and `last_request`. The latter reports the
+last start, target change or stop submitted to the simulator, with outcome
+and reason. A schema error never reaches the simulator.
+
+### Run a V2H session
+
 The following admin actions exist only while the simulator is loaded.
 They act exclusively on the single virtual outlet. They accept no entity,
 device or station target. Each row represents a separate call in order.
 
 | HA action | Data | Expected power |
 | --- | --- | ---: |
-| `chargeutils.simulate_configure` | `{max_charge_w: 5000, max_discharge_w: 2000, start_allowed: charge}` | 0 W |
+| `chargeutils.simulate_configure` | `{profile: v2h, home_demand_w: 2000, max_charge_w: 5000, max_discharge_w: 2000, start_allowed: charge}` | 0 W |
 | `chargeutils.simulate_start` | `{direction: charge, target_w: 5000}` | +5,000 W |
 | `chargeutils.simulate_set_target` | `{direction: charge, target_w: 1600}` | +1,600 W |
 | `chargeutils.simulate_stop` | `{direction: charge}` | 0 W |
@@ -42,7 +68,7 @@ and ends the simulated session. Entity identities survive a restart.
 Run the [directional example](../examples/directional.py) from the repository
 root after installing the package. It uses the Python-only
 `DirectionalSimulator` with the [directional contract](directional-power.md).
-The OCPP and Matter CLI profiles remain charge-only.
+The example selects V2H with a 2,000 W household load. The OCPP and Matter CLI profiles remain charge-only.
 
 ```sh
 python examples/directional.py

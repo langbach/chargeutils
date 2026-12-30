@@ -8,6 +8,37 @@ from .checks import _outside
 from .model import Action, Capabilities, Context, Reason, Snapshot, _aware, _positive
 
 
+class PowerProfile(StrEnum):
+    G2V = "g2v"
+    V2H = "v2h"
+    V2G = "v2g"
+
+
+@dataclass(frozen=True, kw_only=True)
+class PowerCapabilities:
+    """Maximum supported use at each boundary, independent of start permission."""
+
+    vehicle: PowerProfile = PowerProfile.G2V
+    charger: PowerProfile = PowerProfile.G2V
+    installation: PowerProfile = PowerProfile.G2V
+
+    def __post_init__(self) -> None:
+        if not all(
+            isinstance(p, PowerProfile)
+            for p in (self.vehicle, self.charger, self.installation)
+        ):
+            raise ValueError("Expected explicit power profiles")
+
+    @property
+    def effective(self) -> PowerProfile:
+        profiles = (self.vehicle, self.charger, self.installation)
+        if PowerProfile.G2V in profiles:
+            return PowerProfile.G2V
+        if PowerProfile.V2H in profiles:
+            return PowerProfile.V2H
+        return PowerProfile.V2G
+
+
 class ChargingActivity(StrEnum):
     IDLE = "idle"
     CHARGING = "charging"
@@ -65,10 +96,29 @@ class OutletPower:
     charge: DirectionCapabilities | None = None
     discharge: DirectionCapabilities | None = None
     start_allowed: EnergyDirection | None = None
+    capabilities: PowerCapabilities = PowerCapabilities()
+    # Instantaneous allowance supplied by the EMS, excluding this outlet.
+    home_demand_w: int | None = None
+
+    @property
+    def discharge_ceiling_w(self) -> int:
+        profile = self.capabilities.effective
+        if profile is PowerProfile.G2V or self.discharge is None:
+            return 0
+        ceiling = min(self.envelope.max_discharge_w, self.discharge.max_power_w or 0)
+        if profile is PowerProfile.V2H:
+            return min(ceiling, self.home_demand_w or 0)
+        return ceiling
 
     def __post_init__(self) -> None:
         _positive(self.revision)
         _aware(self.expires_at)
+        if not isinstance(self.capabilities, PowerCapabilities):
+            raise ValueError("Missing power capabilities")
+        if self.home_demand_w is not None and (
+            type(self.home_demand_w) is not int or self.home_demand_w < 0
+        ):
+            raise ValueError("Expected non-negative household demand in whole watts")
         if any(
             c is not None and not isinstance(c, DirectionCapabilities)
             for c in (self.charge, self.discharge)
@@ -180,6 +230,8 @@ class PowerRequest:
                 return Reason.STALE_CONTEXT
             # A zero budget or missing power reading must not suppress a protective stop.
             return None if self.context.session_id is not None else Reason.STALE_CONTEXT
+        if not importing and current.capabilities.effective is PowerProfile.G2V:
+            return Reason.UNSUPPORTED
         if state.connected is not True:
             return Reason.STALE_CONTEXT
         if state.power_w is not None and type(state.power_w) is not int:
@@ -217,6 +269,7 @@ class PowerRequest:
         if (
             watts is None
             or watts > current.envelope.ceiling(self.direction)
+            or (not importing and watts > current.discharge_ceiling_w)
             or _outside(watts, caps)
         ):
             return Reason.OUT_OF_RANGE

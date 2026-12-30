@@ -5,6 +5,43 @@ requests for one outlet. It does no I/O. Existing charge-only commands,
 current limits in mA and adapters remain unchanged. Never translate a
 directional request into a legacy charge-only command.
 
+## Phase 1 · immediate control
+
+The energy manager decides when to send a request and chooses the limits.
+CU validates each request immediately before dispatch. The expiry rejects
+a delayed request. It does not schedule a stop or expire a running session.
+Time windows, energy budgets and deadlines belong to a later phase.
+
+`PowerCapabilities` resolves the most restrictive profile of the vehicle,
+charger and installation. Each defaults to charge-only. For example, an
+export-capable vehicle and charger can be limited to home use.
+
+```python
+from chargeutils.directional import PowerCapabilities, PowerProfile
+
+capabilities = PowerCapabilities(
+    vehicle=PowerProfile.V2G,
+    charger=PowerProfile.V2G,
+    installation=PowerProfile.V2H,
+)
+assert capabilities.effective is PowerProfile.V2H
+```
+
+- G2V blocks discharge starts and target changes.
+- V2H additionally caps discharge by `home_demand_w`, the current non-negative
+  net household demand excluding this outlet. Use `None` if missing or stale.
+  Missing demand blocks new discharge and target changes.
+- V2G permits export subject to the supplied discharge ceiling. The EMS
+  accounts for other flows at the connection point when choosing that ceiling.
+
+Direction-specific adapter capabilities, exact watt steps, limits and
+permission still apply. A target above a ceiling is rejected without
+rounding. The EMS must monitor changing demand, update its assessment and
+send a new target or stop. A single check cannot enforce continuous zero
+export. Keep a guarded stop available for an existing session even if
+discharge permission is revoked. No physical adapter gains discharge
+support from selecting a [simulator profile](simulator.md#select-a-power-profile).
+
 ## One direction per request
 
 An energy manager chooses a direction and a positive whole-watt magnitude.
@@ -52,7 +89,7 @@ stop = active.stop(direction=direction)
   Zero blocks both in that direction. A change to zero sends nothing
   by itself. To end an active transfer, request a stop for its session.
   A stop remains possible at zero or with missing power telemetry.
-- Advance the revision whenever intent, permissions or limits change,
+- Advance the revision whenever intent, capabilities, demand, permissions or limits change,
   including revocation and re-grant. Change the connection epoch on
   replug and track session identity. Discard pending requests on loss of
   authority. Never replay a previous start after reconnecting.

@@ -12,7 +12,9 @@ from .directional import (
     DirectionCapabilities,
     EnergyDirection,
     OutletPower,
+    PowerCapabilities,
     PowerEnvelope,
+    PowerProfile,
     PowerRequest,
 )
 from .model import (
@@ -209,6 +211,7 @@ def _capabilities(minimum: int, maximum: int, step: int) -> DirectionCapabilitie
 
 
 _CLOSED = PowerEnvelope(max_charge_w=0, max_discharge_w=0)
+_CHARGE_ONLY = PowerCapabilities()
 
 
 class DirectionalSimulator(_Dispatch):
@@ -217,6 +220,8 @@ class DirectionalSimulator(_Dispatch):
     def __init__(
         self,
         *,
+        capabilities: PowerCapabilities = _CHARGE_ONLY,
+        home_demand_w: int = 0,
         clock: Callable[[], datetime] = utcnow,
         reply_delay: float = 0,
         reply: Outcome = Outcome.ACCEPTED,
@@ -230,15 +235,47 @@ class DirectionalSimulator(_Dispatch):
         self._envelope = _CLOSED
         self._permission: EnergyDirection | None = None
         self._latest = 0
+        self._capabilities = capabilities
+        self._home_demand_w = home_demand_w
+        self.read()  # Validate the initial assessment.
+
+    @property
+    def grid_w(self) -> int:
+        """Simulated connection point. Negative means export."""
+        return self._home_demand_w + self._power
 
     def configure(
-        self, envelope: PowerEnvelope, *, start_allowed: EnergyDirection | None = None
+        self,
+        envelope: PowerEnvelope,
+        *,
+        start_allowed: EnergyDirection | None = None,
+        capabilities: PowerCapabilities | None = None,
+        home_demand_w: int | None = None,
     ) -> None:
         """Replace policy atomically. Changing limits never actuates the outlet."""
         if not isinstance(envelope, PowerEnvelope) or (
             start_allowed is not None and not isinstance(start_allowed, EnergyDirection)
         ):
             raise ValueError("Invalid directional policy")
+        caps = self._capabilities if capabilities is None else capabilities
+        demand = self._home_demand_w if home_demand_w is None else home_demand_w
+        if (
+            not isinstance(caps, PowerCapabilities)
+            or type(demand) is not int
+            or demand < 0
+        ):
+            raise ValueError("Invalid simulation settings")
+        if self._power and (
+            caps != self._capabilities or demand != self._home_demand_w
+        ):
+            raise ValueError("Stop before changing the simulated installation or load")
+        if (
+            caps.effective is PowerProfile.G2V
+            and start_allowed is EnergyDirection.DISCHARGE
+        ):
+            raise ValueError("Charging-only profile")
+        self._capabilities = caps
+        self._home_demand_w = demand
         self._revision += 1
         self._envelope = envelope
         self._permission = start_allowed if not self._power else None
@@ -269,7 +306,11 @@ class DirectionalSimulator(_Dispatch):
             ),
             charging_activity=activity,
             charge=_capabilities(1400, 11000, 100),
-            discharge=_capabilities(400, 5000, 200),
+            capabilities=self._capabilities,
+            home_demand_w=self._home_demand_w,
+            discharge=None
+            if self._capabilities.effective is PowerProfile.G2V
+            else _capabilities(400, 5000, 200),
             start_allowed=self._permission,
             envelope=self._envelope,
             revision=self._revision,

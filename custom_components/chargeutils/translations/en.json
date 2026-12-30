@@ -159,6 +159,12 @@
         },
         "start_allowed": {
           "name": "Allow one start"
+        },
+        "profile": {
+          "name": "Simulated capability profile"
+        },
+        "home_demand_w": {
+          "name": "Household demand excluding the vehicle"
         }
       }
     },

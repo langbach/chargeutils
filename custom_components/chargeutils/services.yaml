@@ -20,6 +20,18 @@ start_transaction:
 
 simulate_configure:
   fields:
+    profile:
+      selector:
+        select:
+          options: [g2v, v2h, v2g]
+    home_demand_w:
+      selector:
+        number:
+          min: 0
+          max: 11000
+          step: 1
+          mode: box
+          unit_of_measurement: W
     max_charge_w:
       required: true
       selector:

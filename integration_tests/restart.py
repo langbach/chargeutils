@@ -89,6 +89,7 @@ async def run(path, first):
         power = simulated["signed_power"]
         assert hass.states.is_state(activity, "idle")
         assert hass.states.is_state(power, "0")
+        assert hass.states.get(activity).attributes["profile"] == "g2v"
         assert hass.states.get(activity).attributes["max_discharge_w"] == 0
         assert hass.states.get(activity).attributes["start_allowed"] is None
         identity = (
@@ -106,6 +107,7 @@ async def run(path, first):
                     "max_charge_w": 0,
                     "max_discharge_w": 2000,
                     "start_allowed": "discharge",
+                    "profile": "v2g",
                 },
                 blocking=True,
             )

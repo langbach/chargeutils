@@ -3,9 +3,19 @@ from datetime import UTC, datetime
 
 import pytest
 
-from chargeutils.directional import ChargingActivity, EnergyDirection, PowerEnvelope
+from chargeutils.directional import (
+    ChargingActivity,
+    EnergyDirection,
+    PowerCapabilities,
+    PowerEnvelope,
+    PowerProfile,
+)
 from chargeutils.model import Outcome, Reason
 from chargeutils.simulator import DirectionalSimulator
+
+BIDIRECTIONAL = PowerCapabilities(
+    vehicle=PowerProfile.V2H, charger=PowerProfile.V2H, installation=PowerProfile.V2H
+)
 
 IN = EnergyDirection.CHARGE
 OUT = EnergyDirection.DISCHARGE
@@ -16,7 +26,10 @@ ZERO = PowerEnvelope(max_charge_w=0, max_discharge_w=0)
 @pytest.mark.parametrize("first,second", [(IN, OUT), (OUT, IN)])
 def test_round_trip(first: EnergyDirection, second: EnergyDirection) -> None:
     async def run() -> None:
-        sim = DirectionalSimulator()
+        sim = DirectionalSimulator(
+            capabilities=BIDIRECTIONAL,
+            home_demand_w=2000,
+        )
         sessions = set()
         for direction in (first, second):
             importing = direction is IN
@@ -82,7 +95,9 @@ def test_round_trip(first: EnergyDirection, second: EnergyDirection) -> None:
 
 @pytest.mark.parametrize("reply", [Outcome.UNKNOWN, Outcome.REJECTED])
 def test_unconfirmed_start(reply: Outcome) -> None:
-    sim = DirectionalSimulator(reply=reply)
+    sim = DirectionalSimulator(
+        capabilities=BIDIRECTIONAL, home_demand_w=2000, reply=reply
+    )
     sim.configure(LIMITS, start_allowed=OUT)
     start = sim.read().start(direction=OUT, target_w=2000)
     result = asyncio.run(sim.apply(start))
@@ -95,7 +110,9 @@ def test_unconfirmed_start(reply: Outcome) -> None:
 def test_pending_start() -> None:
     async def run() -> None:
         now = datetime(2026, 1, 1, tzinfo=UTC)
-        sim = DirectionalSimulator(clock=lambda: now)
+        sim = DirectionalSimulator(
+            capabilities=BIDIRECTIONAL, home_demand_w=2000, clock=lambda: now
+        )
         for reason in (Reason.STALE_CONTEXT, Reason.SUPERSEDED, Reason.EXPIRED):
             sim.configure(LIMITS, start_allowed=OUT)
             sim.pause()
@@ -119,7 +136,10 @@ def test_pending_start() -> None:
 
 def test_latest_valid_request_wins() -> None:
     async def run() -> None:
-        sim = DirectionalSimulator()
+        sim = DirectionalSimulator(
+            capabilities=BIDIRECTIONAL,
+            home_demand_w=2000,
+        )
         sim.configure(LIMITS, start_allowed=OUT)
         sim.pause()
         state = sim.read()
@@ -138,19 +158,27 @@ def test_latest_valid_request_wins() -> None:
 
 
 def test_invalid_permission() -> None:
-    sim = DirectionalSimulator()
+    sim = DirectionalSimulator(
+        capabilities=BIDIRECTIONAL,
+        home_demand_w=2000,
+    )
     with pytest.raises(ValueError):
         sim.configure(LIMITS, start_allowed="charge")  # type: ignore[arg-type]
 
 
 def test_invalid_simulated_reply() -> None:
     with pytest.raises(ValueError):
-        DirectionalSimulator(reply=Outcome.NOT_SENT)
+        DirectionalSimulator(
+            capabilities=BIDIRECTIONAL, home_demand_w=2000, reply=Outcome.NOT_SENT
+        )
 
 
 def test_stop_supersedes_queued_discharge_limit() -> None:
     async def run() -> None:
-        sim = DirectionalSimulator()
+        sim = DirectionalSimulator(
+            capabilities=BIDIRECTIONAL,
+            home_demand_w=2000,
+        )
         sim.configure(LIMITS, start_allowed=OUT)
         start = sim.read().start(direction=OUT, target_w=2000)
         await sim.apply(start)
@@ -170,3 +198,86 @@ def test_stop_supersedes_queued_discharge_limit() -> None:
         assert sim.read().charging_activity is ChargingActivity.IDLE
 
     asyncio.run(run())
+
+
+def profile(p: PowerProfile) -> PowerCapabilities:
+    return PowerCapabilities(vehicle=p, charger=p, installation=p)
+
+
+@pytest.mark.parametrize("p", list(PowerProfile))
+def test_capability_profiles(p: PowerProfile) -> None:
+    async def run() -> None:
+        sim = DirectionalSimulator(capabilities=profile(p), home_demand_w=1000)
+        sim.configure(LIMITS, start_allowed=IN)
+        assert (
+            await sim.apply(sim.read().start(direction=IN, target_w=4000))
+        ).outcome is Outcome.ACCEPTED
+        assert sim.grid_w == 5000
+        assert (
+            await sim.apply(sim.read().stop(direction=IN))
+        ).outcome is Outcome.ACCEPTED
+        assert sim.grid_w == 1000
+        if p is PowerProfile.G2V:
+            assert sim.read().discharge is None
+            assert sim.read().discharge_ceiling_w == 0
+            with pytest.raises(ValueError):
+                sim.configure(LIMITS, start_allowed=OUT)
+            assert (
+                sim.validate(sim.read().start(direction=OUT, target_w=1000))
+                is Reason.UNSUPPORTED
+            )
+            return
+        sim.configure(LIMITS, start_allowed=OUT)
+        state = sim.read()
+        high = state.start(direction=OUT, target_w=2000)
+        if p is PowerProfile.V2H:
+            assert (await sim.apply(high)).reason is Reason.OUT_OF_RANGE
+            assert sim.grid_w == 1000
+        assert (
+            await sim.apply(state.start(direction=OUT, target_w=1000))
+        ).outcome is Outcome.ACCEPTED
+        assert sim.grid_w == 0
+        with pytest.raises(ValueError):
+            sim.configure(LIMITS, capabilities=profile(PowerProfile.G2V))
+        with pytest.raises(ValueError):
+            sim.configure(LIMITS, home_demand_w=0)
+        result = await sim.apply(sim.read().set_target(direction=OUT, target_w=2000))
+        if p is PowerProfile.V2H:
+            assert result.reason is Reason.OUT_OF_RANGE
+            assert sim.grid_w == 0
+        else:
+            assert result.outcome is Outcome.ACCEPTED
+            assert sim.grid_w == -1000
+        sim.configure(ZERO)
+        assert (
+            await sim.apply(sim.read().stop(direction=OUT))
+        ).outcome is Outcome.ACCEPTED
+        assert sim.grid_w == 1000
+
+    asyncio.run(run())
+
+
+def test_each_boundary_can_restrict_and_invalidate_a_start() -> None:
+    from dataclasses import replace
+
+    full = profile(PowerProfile.V2G)
+    sim = DirectionalSimulator()
+    assert sim.read().capabilities.effective is PowerProfile.G2V
+    for role in ("vehicle", "charger", "installation"):
+        sim.configure(LIMITS, capabilities=full, start_allowed=OUT)
+        pending = sim.read().start(direction=OUT, target_w=2000)
+        assert sim.validate(pending) is None
+        restricted = replace(full, **{role: PowerProfile.V2H})
+        sim.configure(LIMITS, capabilities=restricted, start_allowed=OUT)
+        assert sim.validate(pending) is Reason.SUPERSEDED
+        assert sim.read().discharge_ceiling_w == 0
+        assert (
+            sim.validate(sim.read().start(direction=OUT, target_w=400))
+            is Reason.OUT_OF_RANGE
+        )
+        sim.configure(LIMITS, capabilities=replace(full, **{role: PowerProfile.G2V}))
+        assert sim.read().discharge is None
+    with pytest.raises(ValueError):
+        sim.configure(LIMITS, home_demand_w=-1)
+    with pytest.raises(ValueError):
+        PowerCapabilities(vehicle="v2g")  # type: ignore[arg-type]
