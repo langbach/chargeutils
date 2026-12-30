@@ -5,6 +5,14 @@ three requirements files separate. Component fixtures and the standalone
 Core tests can require different Home Assistant versions. Review updates
 and merge manually after CI passes. No job deploys to a home installation.
 
+The component fixture package selects its own Core version. After installing
+it, run [the Bluetooth installer](../scripts/install_component_bluetooth.py)
+in that environment. It reads the exact `habluetooth` version from the
+installed Core package's `package_constraints.txt`. A missing or ambiguous
+pin fails the job. Review the fixture update and the resulting Bluetooth
+version together. An independent Bluetooth upgrade can break fixture
+setup even when pip reports no conflicts.
+
 Upstream compatibility runs on pull requests and from the Actions tab.
 On Mondays it tests the latest stable Core and the newest Core available
 to Python 3.14 including prereleases. These may coincide between betas.
