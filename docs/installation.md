@@ -143,8 +143,10 @@ Use separate Python 3.14 environments for the two commands below. Both build
 and load the archive with synthetic sources and require no physical charger.
 
 ```sh
-# HA 2026.10.4 with integration test fixtures
-python -m pip install . pytest-homeassistant-custom-component==0.13.375 habluetooth==7.1.2
+# HA version selected by the component test fixtures
+python -m pip install . -r requirements-component.txt
+python scripts/install_component_bluetooth.py
+python -m pip check
 python -m pytest --asyncio-mode=auto integration_tests/component.py integration_tests/examples.py
 
 # HA 2026.12.2 with a temporary configuration directory

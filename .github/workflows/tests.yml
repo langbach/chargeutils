@@ -20,7 +20,7 @@ jobs:
           python-version: "3.13"
       - run: python -m pip install -e '.[dev]'
       - run: python -m pip install -r requirements-coverage.txt
-      - run: python -m pytest scripts/test_coverage_gate.py
+      - run: python -m pytest scripts/test_coverage_gate.py scripts/test_component_bluetooth.py
       - run: python -m coverage run --branch -m pytest tests --junitxml=offline.xml
       - run: python -m coverage combine
       - run: python -m coverage xml --fail-under=0
@@ -64,6 +64,8 @@ jobs:
         with:
           python-version: "3.14"
       - run: python -m pip install . -r requirements-component.txt -r requirements-coverage.txt
+      - run: python scripts/install_component_bluetooth.py
+      - run: python -m pip check
       - name: Measure both installed component layouts
         env:
           COVERAGE_RCFILE: scripts/component-coverage.ini

@@ -12,6 +12,3 @@ updates:
     schedule:
       interval: weekly
     versioning-strategy: increase-if-necessary
-    groups:
-      component-tests:
-        patterns: ["pytest-homeassistant-custom-component", "habluetooth"]
