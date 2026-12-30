@@ -86,7 +86,8 @@ def test_bad_identity(change: dict[str, object]) -> None:
     assert not services.calls
 
 
-def test_recheck_after_queue_and_callback() -> None:
+@pytest.mark.parametrize("transaction", [42, 43])
+def test_recheck_after_queue_and_callback(transaction: int) -> None:
     async def run() -> None:
         ha, services, adapter = setup()
         ctx = adapter.read().snapshot.context
@@ -97,7 +98,7 @@ def test_recheck_after_queue_and_callback() -> None:
         await asyncio.sleep(0)
         switch = ha.states["switch.control"]
         ha.states["switch.control"] = replace(
-            switch, attributes=dict(switch.attributes, transaction_id=43)
+            switch, attributes=dict(switch.attributes, transaction_id=transaction)
         )
         services.gate.set()
         assert await first is Handoff.HA_COMPLETED
@@ -172,4 +173,17 @@ def test_stale_slider_and_generation_do_not_authorize_writes() -> None:
     for name in ("number.session", "switch.control"):
         ha.states[name].attributes["charger_generation"] = 4
     assert asyncio.run(adapter.request_power(ctx, 2000)) is Handoff.NOT_SENT
+    assert not services.calls
+
+
+def test_no_destination_even_if_resolution_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A resolved ceiling alone must never authorize an unbound number write."""
+    _, services, adapter = setup(session_watts=None, phases=1)
+    ctx = adapter.read().snapshot.context
+    monkeypatch.setattr(
+        adapter, "resolve_power_limit", lambda ceiling, reading: ceiling
+    )
+    assert asyncio.run(adapter.request_power(ctx, 2300)) is Handoff.NOT_SENT
     assert not services.calls

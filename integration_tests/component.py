@@ -1466,3 +1466,54 @@ async def test_manual_request_interrupted_at_dispatch(hass, monkeypatch, change)
             await outlet.async_request_switch(Action.START)
     assert outlet._window is None
     assert outlet._cancel_expiry is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"session_min_w": 0},
+        {"session_max_w": 0},
+        {"session_min_w": 8001},
+        {"profile_type": "A"},
+        {"charge_control": None},
+    ],
+)
+async def test_invalid_session_watt_options(hass, change):
+    # Start without a saved switch that HA could reinsert as a form default.
+    outlet, _ = await tagged_outlet(hass)
+    hass.config_entries.async_update_entry(outlet.entry, options={})
+    await hass.async_block_till_done()
+    entry = outlet.entry
+    flow = hass.config_entries.options
+    form = await flow.async_init(entry.entry_id)
+    values = {
+        "manual_enabled": True,
+        "manual_guard": "input_boolean.handover",
+        "charge_control": "switch.control",
+        "profile_type": "W",
+        "session_min_w": 1200,
+        "session_max_w": 8000,
+        **change,
+    }
+    result = await flow.async_configure(
+        form["flow_id"],
+        {key: value for key, value in values.items() if value is not None},
+    )
+    assert result["errors"] == {"base": "invalid_session_watts"}
+    assert "session_watts" not in entry.options
+    assert entry.runtime_data.session_watts is None
+
+
+async def test_inconsistent_saved_watt_profile(hass):
+    outlet, _ = await tagged_outlet(hass)
+    saved = MockConfigEntry(
+        domain="chargeutils",
+        data=dict(outlet.entry.data),
+        options={
+            **outlet.entry.options,
+            "profile_type": "A",
+            "session_watts": {"min": 1200, "max": 8000},
+        },
+    )
+    with pytest.raises(ValueError, match="Invalid OCPP session watt configuration"):
+        type(outlet)(hass, saved)
