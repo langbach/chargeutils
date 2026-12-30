@@ -1519,8 +1519,14 @@ async def test_inconsistent_saved_watt_profile(hass):
         type(outlet)(hass, saved)
 
 
-async def test_watt_bounds_survive_guard_correction(hass):
-    outlet, _ = await tagged_outlet(hass)
+@pytest.mark.parametrize("first_setup", [True, False])
+async def test_watt_bounds_survive_guard_correction(hass, first_setup):
+    outlet, _ = await tagged_outlet(
+        hass, options={"profile_type": "W", "session_min_w": 900, "session_max_w": 9000}
+    )
+    if first_setup:
+        hass.config_entries.async_update_entry(outlet.entry, options={})
+        await hass.async_block_till_done()
     flow = hass.config_entries.options
     form = await flow.async_init(outlet.entry.entry_id)
     values = {
@@ -1533,8 +1539,10 @@ async def test_watt_bounds_survive_guard_correction(hass):
     retry = await flow.async_configure(form["flow_id"], values)
     assert retry["errors"] == {"manual_guard": "missing_guard"}
     assert "session_watts" not in retry["data_schema"].schema
+    defaults = retry["data_schema"]({})
+    assert {key: defaults.get(key) for key in values} == values
     result = await flow.async_configure(
-        retry["flow_id"], {**values, "manual_guard": "input_boolean.handover"}
+        retry["flow_id"], {"manual_guard": "input_boolean.handover"}
     )
     assert result["type"] == "create_entry"
     await hass.async_block_till_done()

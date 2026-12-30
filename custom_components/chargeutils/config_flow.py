@@ -359,12 +359,15 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                     data["start_supported"] = user_input.get("start_supported") is True
                 return self.async_create_entry(title="", data=data)
 
+        submitted = user_input or {}
         schema = {
             vol.Optional(key, default=value): bool for key, value in display.items()
         }
         schema |= {
             vol.Required(
-                "manual_enabled", default=current.get("manual_enabled") is True
+                "manual_enabled",
+                default=submitted.get("manual_enabled", current.get("manual_enabled"))
+                is True,
             ): bool,
             # A default would be filled in again when the field is left empty.
             vol.Optional(
@@ -383,6 +386,7 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                     if default_uid and (item := registry.async_get(default_uid))
                     else None
                 )
+                default_entity = submitted.get(key, default_entity)
                 field_key = (
                     vol.Optional(key, default=default_entity)
                     if default_entity in allowed
@@ -394,25 +398,28 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
         schema[
             vol.Optional(
                 "profile_type",
-                default=current.get("profile_type") or "unknown",
+                default=submitted.get(
+                    "profile_type", current.get("profile_type") or "unknown"
+                ),
             )
         ] = vol.In(PROFILE_OPTIONS)
         schema[
             vol.Optional(
                 "phases",
-                default=(
+                default=submitted.get(
+                    "phases",
                     str(current["phases"])
                     if current.get("phases") in (1, 3)
-                    else "unknown"
+                    else "unknown",
                 ),
             )
         ] = vol.In(PHASE_OPTIONS)
         if backend == "ocpp":
             bounds = current.get("session_watts", {})
             for key in ("min", "max"):
-                schema[vol.Optional(f"session_{key}_w", default=bounds.get(key, 0))] = (
-                    int
-                )
+                field = f"session_{key}_w"
+                default = submitted.get(field, bounds.get(key, 0))
+                schema[vol.Optional(field, default=default)] = int
         if backend == "matter":
             schema[
                 vol.Optional(
