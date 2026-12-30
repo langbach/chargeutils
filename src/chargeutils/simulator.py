@@ -314,7 +314,7 @@ class DirectionalSimulator(_Dispatch):
             start_allowed=self._permission,
             envelope=self._envelope,
             revision=self._revision,
-            expires_at=now + timedelta(seconds=60),
+            expires_at=now.astimezone(UTC) + timedelta(seconds=60),
         )
 
     def validate(self, request: PowerRequest) -> Reason | None:

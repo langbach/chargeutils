@@ -1286,3 +1286,60 @@ async def test_virtual_profiles(hass, profile):
         await send("stop", direction="discharge")
     assert attrs()["grid_w"] == 1000
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.asyncio
+async def test_latest_submission_survives_late_success(hass, monkeypatch):
+    import asyncio
+
+    from homeassistant.exceptions import HomeAssistantError
+
+    form = await begin(hass, "simulator")
+    entry = (await hass.config_entries.flow.async_configure(form["flow_id"], {}))[
+        "result"
+    ]
+    await hass.async_block_till_done()
+    activity = next(
+        e.entity_id
+        for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+        if e.translation_key == "charging_activity"
+    )
+    sim = entry.runtime_data.sim
+    apply = sim.apply
+    sent = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed(request):
+        result = await apply(request)
+        if request.target_w == 5000:
+            sent.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(sim, "apply", delayed)
+
+    async def send(action, **data):
+        await hass.services.async_call(
+            "chargeutils", "simulate_" + action, data, blocking=True
+        )
+
+    await send(
+        "configure", max_charge_w=5000, max_discharge_w=0, start_allowed="charge"
+    )
+    first = asyncio.create_task(send("start", direction="charge", target_w=5000))
+    try:
+        await asyncio.wait_for(sent.wait(), timeout=5)
+        with pytest.raises(HomeAssistantError):
+            await send("start", direction="charge", target_w=1600)
+    finally:
+        release.set()
+        await first
+    assert hass.states.get(activity).attributes["last_request"] == {
+        "action": "simulate_start",
+        "direction": "charge",
+        "target_w": 1600,
+        "outcome": "not_sent",
+        "reason": "unguarded",
+    }
+    assert view(hass, entry)["signed_power"] == "5000"
+    assert await hass.config_entries.async_unload(entry.entry_id)

@@ -50,6 +50,7 @@ class VirtualOutlet(DataUpdateCoordinator):
         )
         self.entry = entry
         self.sim = DirectionalSimulator()
+        self._latest_request = None
         self.last_result = None
         self.async_set_updated_data(self.sim.read())
 
@@ -116,16 +117,19 @@ class VirtualOutlet(DataUpdateCoordinator):
                 request = state.set_target(
                     direction=direction, target_w=data["target_w"]
                 )
+            self._latest_request = request
             result = await self.sim.apply(request)
             # The long-lived HA entry has no consumer for the simulator test log.
             self.sim.sent.clear()
-            self.last_result = {
-                "action": call.service,
-                "direction": direction.value,
-                "target_w": request.target_w,
-                "outcome": result.outcome.value,
-                "reason": result.reason.value if result.reason else None,
-            }
+            # A later submission can be refused before an older send completes.
+            if self._latest_request is request:
+                self.last_result = {
+                    "action": call.service,
+                    "direction": direction.value,
+                    "target_w": request.target_w,
+                    "outcome": result.outcome.value,
+                    "reason": result.reason.value if result.reason else None,
+                }
             if result.outcome is not Outcome.ACCEPTED:
                 self.async_set_updated_data(self.sim.read())
                 raise HomeAssistantError(

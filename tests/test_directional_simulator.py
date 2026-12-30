@@ -281,3 +281,21 @@ def test_each_boundary_can_restrict_and_invalidate_a_start() -> None:
         sim.configure(LIMITS, home_demand_w=-1)
     with pytest.raises(ValueError):
         PowerCapabilities(vehicle="v2g")  # type: ignore[arg-type]
+
+
+def test_clock_change_preserves_sixty_second_lifetime() -> None:
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo("Europe/Copenhagen")
+    now = datetime(2026, 10, 25, 2, 59, 30, tzinfo=zone)
+    sim = DirectionalSimulator(clock=lambda: now)
+    sim.configure(LIMITS, start_allowed=IN)
+    start = sim.read().start(direction=IN, target_w=4000)
+    assert start.expires_at.astimezone(UTC) - now.astimezone(UTC) == timedelta(
+        seconds=60
+    )
+    now = now.replace(minute=0, second=29, fold=1)
+    assert sim.validate(start) is None
+    now = now.replace(second=30)
+    assert sim.validate(start) is Reason.EXPIRED

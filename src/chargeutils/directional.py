@@ -1,7 +1,7 @@
 """Directional outlet requests and pure checks. No transport or automatic resume."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 
 from .checks import _outside
@@ -208,11 +208,15 @@ class PowerRequest:
             return Reason.STALE_CONTEXT
         if self.revision != current.revision:
             return Reason.SUPERSEDED
-        if now >= min(self.expires_at, current.expires_at):
+        # Compare instants even when a local clock repeats an hour.
+        now = now.astimezone(UTC)
+        if now >= min(
+            self.expires_at.astimezone(UTC), current.expires_at.astimezone(UTC)
+        ):
             return Reason.EXPIRED
         if (
             max_age <= timedelta(0)
-            or not timedelta(0) <= now - state.observed_at < max_age
+            or not timedelta(0) <= now - state.observed_at.astimezone(UTC) < max_age
         ):
             return Reason.STALE_CONTEXT
         importing = self.direction is EnergyDirection.CHARGE

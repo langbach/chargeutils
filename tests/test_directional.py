@@ -208,3 +208,28 @@ def test_core_rechecks_permissions_even_with_a_discharge_adapter() -> None:
             replace(idle, home_demand_w=value)
     with pytest.raises(ValueError):
         replace(idle, capabilities=None)  # type: ignore[arg-type]
+
+
+def test_repeated_hour_checks_both_deadlines_and_observation_age() -> None:
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo("Europe/Copenhagen")
+    now = datetime(2026, 10, 25, 2, 30, tzinfo=zone, fold=1)
+    earlier = now.replace(fold=0)
+    expired = earlier.replace(minute=59)
+    state = replace(
+        IDLE,
+        start_allowed=OUT,
+        expires_at=now.replace(hour=3),
+        snapshot=replace(IDLE.snapshot, observed_at=now),
+    )
+    request = state.start(direction=OUT, target_w=2000)
+
+    def verify(r: PowerRequest, s: OutletPower) -> Reason | None:
+        return r.blocked_by(s, now=now, max_age=AGE)
+
+    assert verify(request, state) is None
+    assert verify(replace(request, expires_at=expired), state) is Reason.EXPIRED
+    assert verify(request, replace(state, expires_at=expired)) is Reason.EXPIRED
+    stale = replace(state, snapshot=replace(state.snapshot, observed_at=earlier))
+    assert verify(request, stale) is Reason.STALE_CONTEXT
