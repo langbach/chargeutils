@@ -1343,3 +1343,82 @@ async def test_latest_submission_survives_late_success(hass, monkeypatch):
     }
     assert view(hass, entry)["signed_power"] == "5000"
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost", ["switch", "device", "entry", "handover"])
+async def test_tagged_request_loses_authority(hass, monkeypatch, lost):
+    from homeassistant.exceptions import HomeAssistantError
+
+    outlet, start = await tagged_outlet(hass)
+    outlet.set_manual_armed(True)
+    calls = []
+
+    async def record(call):
+        calls.append(call)
+
+    hass.services.async_register("ocpp", "start_transaction", record)
+    with monkeypatch.context() as patch:
+        if lost == "switch":
+            patch.delitem(outlet.ids, "charge_control")
+        elif lost == "device":
+            devices = dr.async_get(hass)
+            original = type(devices).async_get
+            device_id = er.async_get(hass).async_get("switch.control").device_id
+            patch.setattr(
+                type(devices),
+                "async_get",
+                lambda self, key: None if key == device_id else original(self, key),
+            )
+        elif lost == "entry":
+            entries = hass.config_entries
+            original = type(entries).async_get_entry
+            patch.setattr(
+                type(entries),
+                "async_get_entry",
+                lambda self, key: (
+                    None if key == outlet.entry.entry_id else original(self, key)
+                ),
+            )
+        else:
+            patch.setattr(outlet, "_same_handover", lambda: False)
+        with pytest.raises(HomeAssistantError):
+            await start("test-tag")
+    assert not calls
+    if lost == "handover":
+        assert not outlet.manual_armed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["cancel_before", "cancel_after", "replaced"])
+async def test_manual_request_interrupted_at_dispatch(hass, monkeypatch, change):
+    import asyncio
+
+    outlet, _ = await tagged_outlet(hass)
+    from custom_components.chargeutils.lib.home_assistant import Handoff
+    from custom_components.chargeutils.lib.model import Action
+
+    outlet.set_manual_armed(True)
+    adapter = outlet.adapter
+
+    async def interrupt(context, **kwargs):
+        if change == "cancel_before":
+            raise asyncio.CancelledError
+        kwargs["on_send"](adapter.read(), None, outlet._clock())
+        assert outlet._window is not None
+        if change == "cancel_after":
+            raise asyncio.CancelledError
+        outlet._invalidate_window()
+        outlet._last_dispatch = None
+        return Handoff.HA_COMPLETED
+
+    monkeypatch.setattr(adapter, "dispatch", interrupt)
+    if change == "replaced":
+        result = await outlet.async_request_switch(Action.START)
+        assert result.state == "context_changed"
+        assert outlet.last_record is not result
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await outlet.async_request_switch(Action.START)
+    assert outlet._window is None
+    assert outlet._cancel_expiry is None
