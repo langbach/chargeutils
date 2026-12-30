@@ -310,6 +310,25 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
             raw_phases = user_input.get("phases", "unknown")
             if raw_phases not in PHASE_OPTIONS:
                 errors["base"] = "invalid_phases"
+            if backend == "ocpp":
+                low = user_input.get("session_min_w", 0)
+                high = user_input.get("session_max_w", 0)
+                if (
+                    type(low) is not int
+                    or type(high) is not int
+                    or (
+                        (low or high)
+                        and (
+                            not 0 < low <= high
+                            or raw_profile != "W"
+                            or "charge_control" not in control_sources
+                            or "session_power" in control_sources
+                        )
+                    )
+                ):
+                    errors["base"] = "invalid_session_watts"
+                elif high:
+                    display["session_watts"] = {"min": low, "max": high}
             if not errors:
                 data = {
                     "manual_enabled": True,
@@ -372,6 +391,12 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                 ),
             )
         ] = vol.In(PHASE_OPTIONS)
+        if backend == "ocpp":
+            bounds = current.get("session_watts", {})
+            for key in ("min", "max"):
+                schema[vol.Optional(f"session_{key}_w", default=bounds.get(key, 0))] = (
+                    int
+                )
         if backend == "matter":
             schema[
                 vol.Optional(

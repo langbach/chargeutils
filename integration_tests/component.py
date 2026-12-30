@@ -513,6 +513,50 @@ async def tagged_outlet(
     return entry.runtime_data, start
 
 
+@pytest.mark.parametrize("flat_ids", [None, {"garage"}])
+async def test_exact_session_watts(hass, flat_ids):
+    """Use the packaged component, local bounds and the registered OCPP switch."""
+    outlet, _ = await tagged_outlet(
+        hass,
+        flat_ids=flat_ids,
+        options={"profile_type": "W", "session_min_w": 1200, "session_max_w": 8000},
+    )
+    calls = []
+
+    async def record(call):
+        calls.append(dict(call.data))
+
+    hass.services.async_register("ocpp", "set_session_limit", record)
+    hass.states.async_set("sensor.status", "Charging")
+    attrs = dict(devid="garage", conn_id=1, transaction_id=77, charger_generation=1)
+    hass.states.async_set("switch.control", "on", attrs)
+    await hass.async_block_till_done()
+    assert outlet.phases is None
+    assert (await outlet.async_request_power(7001)).state == "not_sent"
+    outlet.arm()
+    assert (await outlet.async_request_power(8001)).state == "not_sent"
+    assert (await outlet.async_request_power(1199)).state == "not_sent"
+    assert not calls
+    registry = er.async_get(hass)
+    number = next(
+        item.entity_id
+        for item in er.async_entries_for_config_entry(registry, outlet.entry.entry_id)
+        if item.translation_key == "power_limit_request"
+    )
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": number, "value": 7001}, blocking=True
+    )
+    assert calls == [{"devid": "garage", "conn_id": 1, "limit_watts": 7001}]
+    assert outlet.last_record.sent_watts == 7001
+    assert outlet.data.confirmed_power_limit_w is None
+    hass.states.async_set("switch.control", "on", dict(attrs, conn_id=2))
+    await hass.async_block_till_done()
+    outlet.arm()
+    assert (await outlet.async_request_power(5000)).state == "not_sent"
+    assert len(calls) == 1
+    await hass.config_entries.async_unload(outlet.entry.entry_id)
+
+
 @pytest.mark.asyncio
 async def test_tagged_start(hass):
     """Keep tag selection per call and preserve the ordinary button path."""

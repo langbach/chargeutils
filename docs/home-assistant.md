@@ -96,7 +96,7 @@ async def request_ten_amps(adapter):
   profile declaration. The display unit alone cannot enable current writes.
   Missing, conflicting or W-only profiles block current writes.
 - `request_power(context, ceiling_w)` and `request_power_for_amps(context, amps)`
-  provide an explicit W path (`W = A × phases × 230`) that floors to whole-amp
+  on the legacy number path use nominal `W = A × phases × 230` and floor to whole-amp
   steps without ever exceeding the requested ceiling. OCPP requires a session
   W number with explicit `TxProfile` metadata. Matter has no OCPP profile
   metadata. Only map a Matter number if you have independently verified its
@@ -118,6 +118,38 @@ async def request_ten_amps(adapter):
   The common `Charger.apply` path always returns `NOT_SENT`. Automated watt
   budgets require a backend capable of checking the session, revision and
   deadline at actual transmission.
+
+### Native OCPP session watts
+
+For installations with [ocpp.set_session_limit](https://github.com/lbbrhzn/ocpp/pull/2367),
+the existing power request number can send an exact positive integer watt
+limit to the current transaction. The option is off by default.
+
+1. Select the matching OCPP Charge Control switch, the independent permission
+   switch and profile W. Leave the session power number unbound.
+2. Enter both local watt bounds in the outlet options. Use the supported range
+   for this installation. Two zeros disable this route. Never use a station
+   maximum as a session entity. A previously saved power number prevents
+   switching to this route even when temporarily unavailable.
+3. The normal manual control and handover checks still apply. The adapter
+   requires the registered switch to report an active transaction and generation.
+   Missing service, mismatched address, unsupported units or an out-of-range
+   target cannot trigger a fallback. No start, pause or automatic retry is made.
+
+The Python equivalent is `OcppAdapter(..., profile_type="W",
+session_watts=SessionWatts(min_w, max_w, matches))`. The caller must check
+the reported charger name and connector against an independent binding in
+`matches(name, connector)`. Call `request_power(context, watts)`. Only
+`devid`, `conn_id` and `limit_watts` go to the OCPP action. The caller
+owns any conversion from amps, using local voltage, phase count and limits.
+The amp conversion helper is disabled on this route.
+
+HA service completion does not confirm the car's power draw. The OCPP
+current slider can retain an earlier value and is excluded as evidence for
+this route. Check the transaction schedule and independent meter readings.
+The action selects its transaction at service handling time. A change between
+the final CU check and service handling can still redirect a request. CU
+does not enable unattended control.
 
 ### Mapping limits
 
