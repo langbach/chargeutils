@@ -28,7 +28,7 @@ jobs:
       - name: Enforce library, safety and changed-code coverage
         run: python scripts/check_coverage.py library dist/library.json --base "${{ github.event.pull_request.base.sha }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: library-test-results
@@ -76,7 +76,7 @@ jobs:
           python -m coverage json -o dist/component.json
       - name: Enforce component, safety and changed-code coverage
         run: python scripts/check_coverage.py component dist/component.json --base "${{ github.event.pull_request.base.sha }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: component-coverage
