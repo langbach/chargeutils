@@ -513,6 +513,50 @@ async def tagged_outlet(
     return entry.runtime_data, start
 
 
+@pytest.mark.parametrize("flat_ids", [None, {"garage"}])
+async def test_exact_session_watts(hass, flat_ids):
+    """Use the packaged component, local bounds and the registered OCPP switch."""
+    outlet, _ = await tagged_outlet(
+        hass,
+        flat_ids=flat_ids,
+        options={"profile_type": "W", "session_min_w": 1200, "session_max_w": 8000},
+    )
+    calls = []
+
+    async def record(call):
+        calls.append(dict(call.data))
+
+    hass.services.async_register("ocpp", "set_session_limit", record)
+    hass.states.async_set("sensor.status", "Charging")
+    attrs = dict(devid="garage", conn_id=1, transaction_id=77, charger_generation=1)
+    hass.states.async_set("switch.control", "on", attrs)
+    await hass.async_block_till_done()
+    assert outlet.phases is None
+    assert (await outlet.async_request_power(7001)).state == "not_sent"
+    outlet.arm()
+    assert (await outlet.async_request_power(8001)).state == "not_sent"
+    assert (await outlet.async_request_power(1199)).state == "not_sent"
+    assert not calls
+    registry = er.async_get(hass)
+    number = next(
+        item.entity_id
+        for item in er.async_entries_for_config_entry(registry, outlet.entry.entry_id)
+        if item.translation_key == "power_limit_request"
+    )
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": number, "value": 7001}, blocking=True
+    )
+    assert calls == [{"devid": "garage", "conn_id": 1, "limit_watts": 7001}]
+    assert outlet.last_record.sent_watts == 7001
+    assert outlet.data.confirmed_power_limit_w is None
+    hass.states.async_set("switch.control", "on", dict(attrs, conn_id=2))
+    await hass.async_block_till_done()
+    outlet.arm()
+    assert (await outlet.async_request_power(5000)).state == "not_sent"
+    assert len(calls) == 1
+    await hass.config_entries.async_unload(outlet.entry.entry_id)
+
+
 @pytest.mark.asyncio
 async def test_tagged_start(hass):
     """Keep tag selection per call and preserve the ordinary button path."""
@@ -1135,3 +1179,371 @@ async def test_preparing_can_mean_connected(hass):
     assert await shown("Preparing") == ("on", "off")
     await configure({"manual_enabled": False, "preparing_connected": False})
     assert await shown("Preparing") == ("unknown", "off")
+
+
+@pytest.mark.asyncio
+async def test_virtual_outlet(hass):
+    from homeassistant.exceptions import HomeAssistantError
+
+    assert not hass.services.has_service("chargeutils", "simulate_start")
+    add_sources(
+        hass,
+        "ocpp",
+        "Garage",
+        [
+            ("sensor.status", "Charging", {}),
+            ("sensor.power", "1.2", {"unit_of_measurement": "kW"}),
+        ],
+    )
+    physical = await begin(hass, "ocpp")
+    ocpp = (
+        await hass.config_entries.flow.async_configure(
+            physical["flow_id"], {"status": "sensor.status"}
+        )
+    )["result"]
+    await hass.async_block_till_done()
+    original = view(hass, ocpp)
+    assert original["power"] == "1200"
+    form = await begin(hass, "simulator")
+    assert form["type"] == "form"
+    result = await hass.config_entries.flow.async_configure(form["flow_id"], {})
+    entry = result["result"]
+    await hass.async_block_till_done()
+    assert view(hass, entry) == {"charging_activity": "idle", "signed_power": "0"}
+    assert (await begin(hass, "simulator"))["reason"] == "already_configured"
+
+    async def send(action, **data):
+        await hass.services.async_call(
+            "chargeutils", "simulate_" + action, data, blocking=True
+        )
+        await hass.async_block_till_done()
+
+    for invalid in (
+        {"target_w": -2000},
+        {"target_w": 0},
+        {"target_w": 1600.5},
+        {"target_w": True},
+        {"direction": "reverse"},
+        {"entity_id": "sensor.status"},
+    ):
+        with pytest.raises(vol.Invalid):
+            await send("start", **({"direction": "charge", "target_w": 2000} | invalid))
+    limits = {
+        "max_charge_w": 5000,
+        "max_discharge_w": 2000,
+        "profile": "v2h",
+        "home_demand_w": 2000,
+    }
+    for direction, watts, activity in (
+        ("charge", 5000, "charging"),
+        ("discharge", -2000, "discharging"),
+    ):
+        with pytest.raises(HomeAssistantError):
+            await send("start", direction=direction, target_w=abs(watts))
+        await send("configure", **limits, start_allowed=direction)
+        await send("start", direction=direction, target_w=abs(watts))
+        assert view(hass, entry) == {
+            "charging_activity": activity,
+            "signed_power": str(watts),
+        }
+        other = "charge" if direction == "discharge" else "discharge"
+        with pytest.raises(HomeAssistantError):
+            await send("set_target", direction=other, target_w=1600)
+        await send("set_target", direction=direction, target_w=1600)
+        assert view(hass, entry)["signed_power"] == ("1600" if watts > 0 else "-1600")
+        await send("configure", max_charge_w=0, max_discharge_w=0)
+        await send("stop", direction=direction)
+        assert view(hass, entry) == {"charging_activity": "idle", "signed_power": "0"}
+
+    await send("configure", **limits, start_allowed="discharge")
+    await send("start", direction="discharge", target_w=2000)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert view(hass, entry) == {"charging_activity": "idle", "signed_power": "0"}
+    with pytest.raises(HomeAssistantError):
+        await send("start", direction="discharge", target_w=2000)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert not hass.services.has_service("chargeutils", "simulate_start")
+    assert view(hass, ocpp) == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["g2v", "v2h", "v2g"])
+async def test_virtual_profiles(hass, profile):
+    from homeassistant.exceptions import HomeAssistantError
+
+    form = await begin(hass, "simulator")
+    entry = (await hass.config_entries.flow.async_configure(form["flow_id"], {}))[
+        "result"
+    ]
+    await hass.async_block_till_done()
+    activity = next(
+        e.entity_id
+        for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+        if e.translation_key == "charging_activity"
+    )
+
+    def attrs():
+        return hass.states.get(activity).attributes
+
+    async def send(action, **data):
+        await hass.services.async_call(
+            "chargeutils", "simulate_" + action, data, blocking=True
+        )
+
+    assert attrs()["profile"] == "g2v"
+    settings = dict(
+        profile=profile, home_demand_w=1000, max_charge_w=5000, max_discharge_w=2000
+    )
+    await send("configure", **settings, start_allowed="charge")
+    assert attrs()["profile"] == profile
+    assert (
+        attrs()["discharge_ceiling_w"] == {"g2v": 0, "v2h": 1000, "v2g": 2000}[profile]
+    )
+    await send("start", direction="charge", target_w=5000)
+    assert attrs()["grid_w"] == 6000
+    await send("stop", direction="charge")
+    if profile == "g2v":
+        with pytest.raises(HomeAssistantError):
+            await send("configure", **settings, start_allowed="discharge")
+    else:
+        await send("configure", **settings, start_allowed="discharge")
+    if profile != "v2g":
+        with pytest.raises(HomeAssistantError):
+            await send("start", direction="discharge", target_w=2000)
+        assert attrs()["last_request"]["outcome"] == "not_sent"
+        assert attrs()["last_request"]["reason"] == (
+            "unsupported" if profile == "g2v" else "out_of_range"
+        )
+        assert attrs()["grid_w"] == 1000
+    if profile != "g2v":
+        await send(
+            "start", direction="discharge", target_w=1000 if profile == "v2h" else 2000
+        )
+        assert attrs()["grid_w"] == (0 if profile == "v2h" else -1000)
+        assert attrs()["last_request"]["outcome"] == "accepted"
+        with pytest.raises(HomeAssistantError):
+            await send("configure", max_charge_w=0, max_discharge_w=0, profile="g2v")
+        assert attrs()["profile"] == profile
+        await send("set_target", direction="discharge", target_w=800)
+        assert attrs()["grid_w"] == 200
+        await send("stop", direction="discharge")
+    assert attrs()["grid_w"] == 1000
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.asyncio
+async def test_latest_submission_survives_late_success(hass, monkeypatch):
+    import asyncio
+
+    from homeassistant.exceptions import HomeAssistantError
+
+    form = await begin(hass, "simulator")
+    entry = (await hass.config_entries.flow.async_configure(form["flow_id"], {}))[
+        "result"
+    ]
+    await hass.async_block_till_done()
+    activity = next(
+        e.entity_id
+        for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+        if e.translation_key == "charging_activity"
+    )
+    sim = entry.runtime_data.sim
+    apply = sim.apply
+    sent = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed(request):
+        result = await apply(request)
+        if request.target_w == 5000:
+            sent.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(sim, "apply", delayed)
+
+    async def send(action, **data):
+        await hass.services.async_call(
+            "chargeutils", "simulate_" + action, data, blocking=True
+        )
+
+    await send(
+        "configure", max_charge_w=5000, max_discharge_w=0, start_allowed="charge"
+    )
+    first = asyncio.create_task(send("start", direction="charge", target_w=5000))
+    try:
+        await asyncio.wait_for(sent.wait(), timeout=5)
+        with pytest.raises(HomeAssistantError):
+            await send("start", direction="charge", target_w=1600)
+    finally:
+        release.set()
+        await first
+    assert hass.states.get(activity).attributes["last_request"] == {
+        "action": "simulate_start",
+        "direction": "charge",
+        "target_w": 1600,
+        "outcome": "not_sent",
+        "reason": "unguarded",
+    }
+    assert view(hass, entry)["signed_power"] == "5000"
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost", ["switch", "device", "entry", "handover"])
+async def test_tagged_request_loses_authority(hass, monkeypatch, lost):
+    from homeassistant.exceptions import HomeAssistantError
+
+    outlet, start = await tagged_outlet(hass)
+    outlet.set_manual_armed(True)
+    calls = []
+
+    async def record(call):
+        calls.append(call)
+
+    hass.services.async_register("ocpp", "start_transaction", record)
+    with monkeypatch.context() as patch:
+        if lost == "switch":
+            patch.delitem(outlet.ids, "charge_control")
+        elif lost == "device":
+            devices = dr.async_get(hass)
+            original = type(devices).async_get
+            device_id = er.async_get(hass).async_get("switch.control").device_id
+            patch.setattr(
+                type(devices),
+                "async_get",
+                lambda self, key: None if key == device_id else original(self, key),
+            )
+        elif lost == "entry":
+            entries = hass.config_entries
+            original = type(entries).async_get_entry
+            patch.setattr(
+                type(entries),
+                "async_get_entry",
+                lambda self, key: (
+                    None if key == outlet.entry.entry_id else original(self, key)
+                ),
+            )
+        else:
+            patch.setattr(outlet, "_same_handover", lambda: False)
+        with pytest.raises(HomeAssistantError):
+            await start("test-tag")
+    assert not calls
+    if lost == "handover":
+        assert not outlet.manual_armed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["cancel_before", "cancel_after", "replaced"])
+async def test_manual_request_interrupted_at_dispatch(hass, monkeypatch, change):
+    import asyncio
+
+    outlet, _ = await tagged_outlet(hass)
+    from custom_components.chargeutils.lib.home_assistant import Handoff
+    from custom_components.chargeutils.lib.model import Action
+
+    outlet.set_manual_armed(True)
+    adapter = outlet.adapter
+
+    async def interrupt(context, **kwargs):
+        if change == "cancel_before":
+            raise asyncio.CancelledError
+        kwargs["on_send"](adapter.read(), None, outlet._clock())
+        assert outlet._window is not None
+        if change == "cancel_after":
+            raise asyncio.CancelledError
+        outlet._invalidate_window()
+        outlet._last_dispatch = None
+        return Handoff.HA_COMPLETED
+
+    monkeypatch.setattr(adapter, "dispatch", interrupt)
+    if change == "replaced":
+        result = await outlet.async_request_switch(Action.START)
+        assert result.state == "context_changed"
+        assert outlet.last_record is not result
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await outlet.async_request_switch(Action.START)
+    assert outlet._window is None
+    assert outlet._cancel_expiry is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"session_min_w": 0},
+        {"session_max_w": 0},
+        {"session_min_w": 8001},
+        {"profile_type": "A"},
+        {"charge_control": None},
+    ],
+)
+async def test_invalid_session_watt_options(hass, change):
+    # Start without a saved switch that HA could reinsert as a form default.
+    outlet, _ = await tagged_outlet(hass)
+    hass.config_entries.async_update_entry(outlet.entry, options={})
+    await hass.async_block_till_done()
+    entry = outlet.entry
+    flow = hass.config_entries.options
+    form = await flow.async_init(entry.entry_id)
+    values = {
+        "manual_enabled": True,
+        "manual_guard": "input_boolean.handover",
+        "charge_control": "switch.control",
+        "profile_type": "W",
+        "session_min_w": 1200,
+        "session_max_w": 8000,
+        **change,
+    }
+    result = await flow.async_configure(
+        form["flow_id"],
+        {key: value for key, value in values.items() if value is not None},
+    )
+    assert result["errors"] == {"base": "invalid_session_watts"}
+    assert "session_watts" not in entry.options
+    assert entry.runtime_data.session_watts is None
+
+
+async def test_inconsistent_saved_watt_profile(hass):
+    outlet, _ = await tagged_outlet(hass)
+    saved = MockConfigEntry(
+        domain="chargeutils",
+        data=dict(outlet.entry.data),
+        options={
+            **outlet.entry.options,
+            "profile_type": "A",
+            "session_watts": {"min": 1200, "max": 8000},
+        },
+    )
+    with pytest.raises(ValueError, match="Invalid OCPP session watt configuration"):
+        type(outlet)(hass, saved)
+
+
+@pytest.mark.parametrize("first_setup", [True, False])
+async def test_watt_bounds_survive_guard_correction(hass, first_setup):
+    outlet, _ = await tagged_outlet(
+        hass, options={"profile_type": "W", "session_min_w": 900, "session_max_w": 9000}
+    )
+    if first_setup:
+        hass.config_entries.async_update_entry(outlet.entry, options={})
+        await hass.async_block_till_done()
+    flow = hass.config_entries.options
+    form = await flow.async_init(outlet.entry.entry_id)
+    values = {
+        "manual_enabled": True,
+        "charge_control": "switch.control",
+        "profile_type": "W",
+        "session_min_w": 1200,
+        "session_max_w": 8000,
+    }
+    retry = await flow.async_configure(form["flow_id"], values)
+    assert retry["errors"] == {"manual_guard": "missing_guard"}
+    assert "session_watts" not in retry["data_schema"].schema
+    defaults = retry["data_schema"]({})
+    assert {key: defaults.get(key) for key in values} == values
+    result = await flow.async_configure(
+        retry["flow_id"], {"manual_guard": "input_boolean.handover"}
+    )
+    assert result["type"] == "create_entry"
+    await hass.async_block_till_done()
+    assert outlet.entry.options["session_watts"] == {"min": 1200, "max": 8000}

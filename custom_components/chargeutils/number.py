@@ -56,7 +56,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
 
 
 class PowerLimitRequest(OutletEntity, NumberEntity):
-    """Explicit watt ceiling request (W = A * phases * 230, never exceeds ceiling)."""
+    """Explicit watt ceiling request for one outlet."""
 
     _attr_device_class = NumberDeviceClass.POWER
     _attr_native_unit_of_measurement = UnitOfPower.WATT

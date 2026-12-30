@@ -25,6 +25,7 @@ from .lib.home_assistant import (
     MatterAdapter,
     OcppAdapter,
     ProfileType,
+    SessionWatts,
     first_limit_pending,
 )
 from .lib.model import Action, Target
@@ -169,6 +170,23 @@ class Outlet(DataUpdateCoordinator):
             )
         except ValueError:
             self.profile_type = None
+        self.session_watts = None
+        if (
+            self.manual_configured
+            and self.spec.primary == "status"
+            and "session_watts" in opts
+        ):
+            limits = opts["session_watts"]
+            if (
+                self.profile_type is not ProfileType.WATTS
+                or "session_power" in self.all_sources
+                or "charge_control" not in self.control_sources
+                or not isinstance(limits, dict)
+            ):
+                raise ValueError("Invalid OCPP session watt configuration")
+            self.session_watts = SessionWatts(
+                limits.get("min"), limits.get("max"), self._matches_control
+            )
         self.start_supported: bool = (
             self.manual_configured and opts.get("start_supported") is True
         )
@@ -285,6 +303,21 @@ class Outlet(DataUpdateCoordinator):
                     combined[role] = uid
         return combined
 
+    def _matches_control(self, cpid, port):
+        from .tagged_start import matches_control
+
+        registry = er.async_get(self.hass)
+        switch_id = self.ids.get("charge_control")
+        control = registry.async_get(switch_id) if switch_id else None
+        return bool(
+            control
+            and not control.disabled
+            and control.platform == "ocpp"
+            and control.device_id == self.entry.data["device"]
+            and control.id == self.control_sources.get("charge_control")
+            and matches_control(self.hass, control, cpid, port)
+        )
+
     def _resolve_guard(self, registry) -> str | None:
         if not self.manual_configured or not valid_guard_entity(self.guard_entity_id):
             return None
@@ -365,6 +398,9 @@ class Outlet(DataUpdateCoordinator):
                     on_session_closed=self._mark_closed,
                     on_disconnect=self._close_observed_sessions,
                     power_limit_required="session_power" in self.all_sources,
+                    session_watts=self.session_watts
+                    if "charge_control" in ids
+                    else None,
                     clock=lambda: self._clock(),
                     **{
                         k: v
@@ -624,7 +660,7 @@ class Outlet(DataUpdateCoordinator):
                 return "unsupported"
             return "context_changed"
         if ceiling_w is not None:
-            if self.phases not in (1, 3):
+            if self.session_watts is None and self.phases not in (1, 3):
                 return "unknown_phases"
             if self.profile_type is None or reading.profile_type is None:
                 return "unknown_profile_type"
@@ -855,6 +891,13 @@ async def async_setup(hass, config):
 
 
 async def async_setup_entry(hass, entry):
+    if entry.data["backend"] == "simulator":
+        from .virtual import VirtualOutlet
+
+        outlet = entry.runtime_data = VirtualOutlet(hass, entry)
+        await hass.config_entries.async_forward_entry_setups(entry, [Platform.SENSOR])
+        outlet.register()
+        return True
     outlet = entry.runtime_data = Outlet(hass, entry)
     await outlet.restore_sessions()
     outlet.bind()
@@ -868,6 +911,10 @@ async def async_setup_entry(hass, entry):
 
 
 async def async_unload_entry(hass, entry):
+    if entry.data["backend"] == "simulator":
+        return await hass.config_entries.async_unload_platforms(
+            entry, [Platform.SENSOR]
+        )
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
         entry.runtime_data.close()

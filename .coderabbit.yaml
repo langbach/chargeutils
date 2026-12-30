@@ -1,0 +1,5 @@
+reviews:
+  auto_approvals:
+    enabled: true
+    max_merge_risk: low
+    approve_on_skipped_review: false
