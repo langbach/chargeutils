@@ -58,9 +58,20 @@ async def run(path, first):
             )
             assert result["type"] == "create_entry", result
             entry = result["result"]
+            menu = await flow.async_init("chargeutils", context={"source": "user"})
+            form = await flow.async_configure(
+                menu["flow_id"], {"next_step_id": "simulator"}
+            )
+            virtual = (await flow.async_configure(form["flow_id"], {}))["result"]
         else:
-            (entry,) = hass.config_entries.async_entries("chargeutils")
+            entries = {
+                item.data["backend"]: item
+                for item in hass.config_entries.async_entries("chargeutils")
+            }
+            entry = entries["ocpp"]
             assert await hass.config_entries.async_setup(entry.entry_id)
+            virtual = entries["simulator"]
+            assert virtual.state is config_entries.ConfigEntryState.LOADED
         await hass.async_block_till_done()
         sensors = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
         assert len(sensors) == 2
@@ -68,13 +79,49 @@ async def run(path, first):
         hass.states.async_set("sensor.garage", "Charging")
         await hass.async_block_till_done()
         assert all(hass.states.get(x.entity_id).state == "on" for x in sensors)
-        identity = (entry.entry_id, sorted(x.entity_id for x in sensors))
+        simulated = {
+            item.translation_key: item.entity_id
+            for item in er.async_entries_for_config_entry(
+                er.async_get(hass), virtual.entry_id
+            )
+        }
+        activity = simulated["charging_activity"]
+        power = simulated["signed_power"]
+        assert hass.states.is_state(activity, "idle")
+        assert hass.states.is_state(power, "0")
+        assert hass.states.get(activity).attributes["max_discharge_w"] == 0
+        assert hass.states.get(activity).attributes["start_allowed"] is None
+        identity = (
+            entry.entry_id,
+            sorted(x.entity_id for x in sensors),
+            virtual.entry_id,
+            simulated,
+        )
         if first:
             entry.runtime_data._remember("42")
+            await hass.services.async_call(
+                "chargeutils",
+                "simulate_configure",
+                {
+                    "max_charge_w": 0,
+                    "max_discharge_w": 2000,
+                    "start_allowed": "discharge",
+                },
+                blocking=True,
+            )
+            await hass.services.async_call(
+                "chargeutils",
+                "simulate_start",
+                {"direction": "discharge", "target_w": 2000},
+                blocking=True,
+            )
+            assert hass.states.is_state(activity, "discharging")
+            assert hass.states.is_state(power, "-2000")
         else:
             assert "42" in entry.runtime_data._seen_sessions
             assert not entry.runtime_data.manual_armed
         assert await hass.config_entries.async_unload(entry.entry_id)
+        assert await hass.config_entries.async_unload(virtual.entry_id)
         return identity
     finally:
         await hass.async_stop(force=True)

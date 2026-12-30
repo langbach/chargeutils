@@ -5,6 +5,38 @@ There is no network access or persistent state. Use a single Python
 `Simulator` instance for a sequence of state changes. Independent invocations
 of `apply` cannot detect a replay across processes.
 
+## Virtual outlet in Home Assistant
+
+In a development build of the custom integration, add **Chargeutils →
+Bidirectional simulator**. Confirm once. One **Chargeutils Simulator**
+device appears with two sensors. The activity enum reports `idle`,
+`charging` or `discharging`. Its attributes include connection, session ID,
+both ceilings and the direction currently authorized to start. Power to
+vehicle is signed in watts. Keep these synthetic readings out of physical
+energy accounting and automations that control real loads.
+
+The following admin actions exist only while the simulator is loaded.
+They act exclusively on the single virtual outlet. They accept no entity,
+device or station target. Each row represents a separate call in order.
+
+| HA action | Data | Expected power |
+| --- | --- | ---: |
+| `chargeutils.simulate_configure` | `{max_charge_w: 5000, max_discharge_w: 2000, start_allowed: charge}` | 0 W |
+| `chargeutils.simulate_start` | `{direction: charge, target_w: 5000}` | +5,000 W |
+| `chargeutils.simulate_set_target` | `{direction: charge, target_w: 1600}` | +1,600 W |
+| `chargeutils.simulate_stop` | `{direction: charge}` | 0 W |
+| `chargeutils.simulate_configure` | `{max_charge_w: 5000, max_discharge_w: 2000, start_allowed: discharge}` | 0 W |
+| `chargeutils.simulate_start` | `{direction: discharge, target_w: 2000}` | −2,000 W |
+| `chargeutils.simulate_set_target` | `{direction: discharge, target_w: 1600}` | −1,600 W |
+| `chargeutils.simulate_stop` | `{direction: discharge}` | 0 W |
+
+A planner should check for idle before requesting the next direction.
+Omit `start_allowed` when replacing the ceilings to revoke permission.
+Changing the ceilings alone never starts or stops a transfer. Each HA call
+creates a fresh request. The caller must discard stale plans before calling.
+Restarting HA or reloading the entry resets both ceilings, clears permission
+and ends the simulated session. Entity identities survive a restart.
+
 ## Charge and discharge on one outlet
 
 Run the [directional example](../examples/directional.py) from the repository

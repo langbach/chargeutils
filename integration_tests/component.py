@@ -1135,3 +1135,84 @@ async def test_preparing_can_mean_connected(hass):
     assert await shown("Preparing") == ("on", "off")
     await configure({"manual_enabled": False, "preparing_connected": False})
     assert await shown("Preparing") == ("unknown", "off")
+
+
+@pytest.mark.asyncio
+async def test_virtual_outlet(hass):
+    from homeassistant.exceptions import HomeAssistantError
+
+    assert not hass.services.has_service("chargeutils", "simulate_start")
+    add_sources(
+        hass,
+        "ocpp",
+        "Garage",
+        [
+            ("sensor.status", "Charging", {}),
+            ("sensor.power", "1.2", {"unit_of_measurement": "kW"}),
+        ],
+    )
+    physical = await begin(hass, "ocpp")
+    ocpp = (
+        await hass.config_entries.flow.async_configure(
+            physical["flow_id"], {"status": "sensor.status"}
+        )
+    )["result"]
+    await hass.async_block_till_done()
+    original = view(hass, ocpp)
+    assert original["power"] == "1200"
+    form = await begin(hass, "simulator")
+    assert form["type"] == "form"
+    result = await hass.config_entries.flow.async_configure(form["flow_id"], {})
+    entry = result["result"]
+    await hass.async_block_till_done()
+    assert view(hass, entry) == {"charging_activity": "idle", "signed_power": "0"}
+    assert (await begin(hass, "simulator"))["reason"] == "already_configured"
+
+    async def send(action, **data):
+        await hass.services.async_call(
+            "chargeutils", "simulate_" + action, data, blocking=True
+        )
+        await hass.async_block_till_done()
+
+    for invalid in (
+        {"target_w": -2000},
+        {"target_w": 0},
+        {"target_w": 1600.5},
+        {"target_w": True},
+        {"direction": "reverse"},
+        {"entity_id": "sensor.status"},
+    ):
+        with pytest.raises(vol.Invalid):
+            await send("start", **({"direction": "charge", "target_w": 2000} | invalid))
+    limits = {"max_charge_w": 5000, "max_discharge_w": 2000}
+    for direction, watts, activity in (
+        ("charge", 5000, "charging"),
+        ("discharge", -2000, "discharging"),
+    ):
+        with pytest.raises(HomeAssistantError):
+            await send("start", direction=direction, target_w=abs(watts))
+        await send("configure", **limits, start_allowed=direction)
+        await send("start", direction=direction, target_w=abs(watts))
+        assert view(hass, entry) == {
+            "charging_activity": activity,
+            "signed_power": str(watts),
+        }
+        other = "charge" if direction == "discharge" else "discharge"
+        with pytest.raises(HomeAssistantError):
+            await send("set_target", direction=other, target_w=1600)
+        await send("set_target", direction=direction, target_w=1600)
+        assert view(hass, entry)["signed_power"] == ("1600" if watts > 0 else "-1600")
+        await send("configure", max_charge_w=0, max_discharge_w=0)
+        await send("stop", direction=direction)
+        assert view(hass, entry) == {"charging_activity": "idle", "signed_power": "0"}
+
+    await send("configure", **limits, start_allowed="discharge")
+    await send("start", direction="discharge", target_w=2000)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert view(hass, entry) == {"charging_activity": "idle", "signed_power": "0"}
+    with pytest.raises(HomeAssistantError):
+        await send("start", direction="discharge", target_w=2000)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert not hass.services.has_service("chargeutils", "simulate_start")
+    assert view(hass, ocpp) == original
