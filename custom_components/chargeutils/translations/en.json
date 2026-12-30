@@ -3,10 +3,11 @@
     "step": {
       "user": {
         "title": "Choose charger integration",
-        "description": "Choose the integration that already connects your charger to Home Assistant.",
+        "description": "Choose an existing charger integration or a virtual outlet.",
         "menu_options": {
           "ocpp": "OCPP",
-          "matter": "Matter EVSE"
+          "matter": "Matter EVSE",
+          "simulator": "Bidirectional simulator"
         }
       },
       "ocpp": {
@@ -31,6 +32,10 @@
           "power": "Outlet power (W or kW)",
           "current_limit": "Current limit (A or mA)"
         }
+      },
+      "simulator": {
+        "title": "Add virtual outlet",
+        "description": "Simulate charging and discharging without a physical charger. Reloading resets the outlet."
       }
     },
     "error": {
@@ -78,7 +83,8 @@
       "invalid_phases": "Choose 1, 3 or unknown."
     },
     "abort": {
-      "device_changed": "Source changed. Reconfigure the outlet first."
+      "device_changed": "Source changed. Reconfigure the outlet first.",
+      "simulation_only": "Use simulator actions to change limits and permissions."
     }
   },
   "entity": {
@@ -105,6 +111,17 @@
       },
       "last_request": {
         "name": "Last request"
+      },
+      "charging_activity": {
+        "name": "Charging activity",
+        "state": {
+          "idle": "Idle",
+          "charging": "Charging",
+          "discharging": "Discharging"
+        }
+      },
+      "signed_power": {
+        "name": "Power to vehicle"
       }
     },
     "switch": {
@@ -126,6 +143,62 @@
       },
       "current_limit_request": {
         "name": "Set current limit (A)"
+      }
+    }
+  },
+  "services": {
+    "simulate_configure": {
+      "name": "Set simulator limits",
+      "description": "Replace both ceilings and optionally allow one start while idle.",
+      "fields": {
+        "max_charge_w": {
+          "name": "Charge ceiling"
+        },
+        "max_discharge_w": {
+          "name": "Discharge ceiling"
+        },
+        "start_allowed": {
+          "name": "Allow one start"
+        },
+        "profile": {
+          "name": "Simulated capability profile"
+        },
+        "home_demand_w": {
+          "name": "Household demand excluding the vehicle"
+        }
+      }
+    },
+    "simulate_start": {
+      "name": "Start simulated transfer",
+      "description": "Start in the permitted direction.",
+      "fields": {
+        "direction": {
+          "name": "Direction"
+        },
+        "target_w": {
+          "name": "Target power"
+        }
+      }
+    },
+    "simulate_set_target": {
+      "name": "Change simulated power",
+      "description": "Change the active transfer without reversing it.",
+      "fields": {
+        "direction": {
+          "name": "Direction"
+        },
+        "target_w": {
+          "name": "Target power"
+        }
+      }
+    },
+    "simulate_stop": {
+      "name": "Stop simulated transfer",
+      "description": "End the simulated session.",
+      "fields": {
+        "direction": {
+          "name": "Direction"
+        }
       }
     }
   }

@@ -146,6 +146,8 @@ mistakes, but does not show how a physical charger responds to a command, so
 
 ## Development
 
+See [coverage and control safety](docs/coverage.md) for the CI thresholds and mutation tests.
+
 ```sh
 python -m pip install -e '.[dev]'
 python -m pytest

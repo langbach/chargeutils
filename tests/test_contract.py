@@ -257,3 +257,15 @@ def test_bad_limit_value(invalid: int) -> None:
             meaning=LimitMeaning.USER_MAXIMUM,
             source="site",
         )
+
+
+def test_budget_needs_a_guarded_limit_and_positive_evidence_window() -> None:
+    budget = Budget(CTX, 2, 6900, LIMIT.expires_at)
+    for caps, reason in (
+        (Capabilities(), Reason.UNSUPPORTED),
+        (replace(CAPS, guarded_send=False), Reason.UNGUARDED),
+    ):
+        result = propose_limit(budget, replace(STATE, capabilities=caps), now=NOW)
+        assert result == DeclinedBudget(budget, reason)
+    with pytest.raises(ValueError, match="positive freshness"):
+        observe_limit(ACCEPTED, STATE, now=NOW, max_age=timedelta(0))

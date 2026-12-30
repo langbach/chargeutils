@@ -5,6 +5,97 @@ There is no network access or persistent state. Use a single Python
 `Simulator` instance for a sequence of state changes. Independent invocations
 of `apply` cannot detect a replay across processes.
 
+## Virtual outlet in Home Assistant
+
+In a development build of the custom integration, add **Chargeutils →
+Bidirectional simulator**. Confirm once. One **Chargeutils Simulator**
+device appears with two sensors. The activity enum reports `idle`,
+`charging` or `discharging`. Its attributes include connection, session ID,
+both ceilings and the direction currently authorized to start. Power to
+vehicle is signed in watts. Keep these synthetic readings out of physical
+energy accounting and automations that control real loads.
+
+### Select a power profile
+
+The simulator starts in `g2v` with zero demand. While idle, use
+`chargeutils.simulate_configure` to select a profile and set
+`home_demand_w`, the static residual demand excluding this outlet.
+The HA preset sets vehicle, charger and installation to the same profile.
+Omitting either setting preserves it. Stop before changing either setting.
+A reload returns to the defaults.
+
+All profiles support charging. With 1,000 W of household demand, a 2,000 W
+discharge ceiling and explicit start permission where supported, these
+outcomes apply to separate start attempts from idle.
+
+| Profile | Discharge 1,000 W | Discharge 2,000 W |
+| --- | --- | --- |
+| `g2v` | Unsupported | Unsupported |
+| `v2h` | Grid flow 0 W | Rejected, exceeds household demand |
+| `v2g` | Grid flow 0 W | Grid flow −1,000 W (export) |
+
+The activity sensor exposes `profile`, `home_demand_w`, `grid_w` (positive
+import), `discharge_ceiling_w` and `last_request`. The latter reports the
+last start, target change or stop submitted to the simulator, with outcome
+and reason. A schema error never reaches the simulator.
+
+### Run a V2H session
+
+The following admin actions exist only while the simulator is loaded.
+They act exclusively on the single virtual outlet. They accept no entity,
+device or station target. Each row represents a separate call in order.
+
+| HA action | Data | Expected power |
+| --- | --- | ---: |
+| `chargeutils.simulate_configure` | `{profile: v2h, home_demand_w: 2000, max_charge_w: 5000, max_discharge_w: 2000, start_allowed: charge}` | 0 W |
+| `chargeutils.simulate_start` | `{direction: charge, target_w: 5000}` | +5,000 W |
+| `chargeutils.simulate_set_target` | `{direction: charge, target_w: 1600}` | +1,600 W |
+| `chargeutils.simulate_stop` | `{direction: charge}` | 0 W |
+| `chargeutils.simulate_configure` | `{max_charge_w: 5000, max_discharge_w: 2000, start_allowed: discharge}` | 0 W |
+| `chargeutils.simulate_start` | `{direction: discharge, target_w: 2000}` | −2,000 W |
+| `chargeutils.simulate_set_target` | `{direction: discharge, target_w: 1600}` | −1,600 W |
+| `chargeutils.simulate_stop` | `{direction: discharge}` | 0 W |
+
+A planner should check for idle before requesting the next direction.
+Omit `start_allowed` when replacing the ceilings to revoke permission.
+Changing the ceilings alone never starts or stops a transfer. Each HA call
+creates a fresh request. The caller must discard stale plans before calling.
+Restarting HA or reloading the entry resets both ceilings, clears permission
+and ends the simulated session. Entity identities survive a restart.
+
+## Charge and discharge on one outlet
+
+Run the [directional example](../examples/directional.py) from the repository
+root after installing the package. It uses the Python-only
+`DirectionalSimulator` with the [directional contract](directional-power.md).
+The example selects V2H with a 2,000 W household load. The OCPP and Matter CLI profiles remain charge-only.
+
+```sh
+python examples/directional.py
+```
+
+| Operation | Charging session | Discharging session |
+| --- | ---: | ---: |
+| Start | +5,000 W | −2,000 W |
+| Change target | +1,600 W | −1,600 W |
+| Stop | 0 W | 0 W |
+
+This synthetic outlet follows targets immediately. It models neither battery
+capacity nor a wire protocol. Its charge range is 1,400–11,000 W in 100 W
+steps. Discharge supports 400–5,000 W in 200 W steps. Both ceilings start
+at zero. Use `configure` to replace both ceilings and optionally grant one
+start direction while idle. Lowering a ceiling never sends a command.
+Stop the active session explicitly, observe idle and grant fresh permission
+before reversing. Reconnecting with `change_session()` resets both ceilings
+and clears permission.
+
+Read with `sim.read()` before preparing each request. Requests expire after
+60 seconds. While dispatch is paused, the latest eligible request wins.
+Every policy update and every send consumes the previous revision, including
+a rejected send. An unknown reply simulates a lost response after execution.
+Read the outlet again to see what happened. Dispatch pause and resume only
+control the test queue.
+
 ## Compare two capability profiles
 
 The initial state is a charging car drawing 11,040 W. Both profiles accept
