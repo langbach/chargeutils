@@ -1517,3 +1517,25 @@ async def test_inconsistent_saved_watt_profile(hass):
     )
     with pytest.raises(ValueError, match="Invalid OCPP session watt configuration"):
         type(outlet)(hass, saved)
+
+
+async def test_watt_bounds_survive_guard_correction(hass):
+    outlet, _ = await tagged_outlet(hass)
+    flow = hass.config_entries.options
+    form = await flow.async_init(outlet.entry.entry_id)
+    values = {
+        "manual_enabled": True,
+        "charge_control": "switch.control",
+        "profile_type": "W",
+        "session_min_w": 1200,
+        "session_max_w": 8000,
+    }
+    retry = await flow.async_configure(form["flow_id"], values)
+    assert retry["errors"] == {"manual_guard": "missing_guard"}
+    assert "session_watts" not in retry["data_schema"].schema
+    result = await flow.async_configure(
+        retry["flow_id"], {**values, "manual_guard": "input_boolean.handover"}
+    )
+    assert result["type"] == "create_entry"
+    await hass.async_block_till_done()
+    assert outlet.entry.options["session_watts"] == {"min": 1200, "max": 8000}

@@ -1451,8 +1451,6 @@ class OcppAdapter(Adapter):
         # Preparing can advance before or after the transaction arrives.
         # Preserve the epoch only on this forward status transition.
         connection: object = "preparing" if state == "preparing" else connected
-        if connected and self._identity == (session, generation, "preparing"):
-            self._identity = (session, generation, connected)
         # A conflicting pair must never collapse to the same identity as idle.
         if meta_conflict:
             connection = (
@@ -1541,16 +1539,24 @@ class OcppAdapter(Adapter):
         if session is not None and (meta_conflict or (connected and not bound)):
             connection = ("untrusted", connection)
         native_watts = None
+        address = None
         if self._session_watts is not None:
             address = self._session_address()
-            connection = (connection, address)
             if bound and address and switch_tx == session and switch_gen == valid_gen:
                 native_watts = PowerRange(
                     self._session_watts.minimum_w, self._session_watts.maximum_w, 1
                 )
             # OCPP's current slider need not reflect an action's TxProfile.
             current_bound = False
-        context = self._context(session, generation, connection)
+        # A forward transition must keep the same transaction, generation and outlet.
+        if connection is True and self._identity == (
+            session,
+            generation,
+            "preparing",
+            address,
+        ):
+            self._identity = (session, generation, connection, address)
+        context = self._context(session, generation, connection, address)
         return self._reading(
             context,
             connected,

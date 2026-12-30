@@ -323,6 +323,7 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
             raw_phases = user_input.get("phases", "unknown")
             if raw_phases not in PHASE_OPTIONS:
                 errors["base"] = "invalid_phases"
+            session_watts = None
             if backend == "ocpp":
                 low = user_input.get("session_min_w", 0)
                 high = user_input.get("session_max_w", 0)
@@ -341,7 +342,7 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                 ):
                     errors["base"] = "invalid_session_watts"
                 elif high:
-                    display["session_watts"] = {"min": low, "max": high}
+                    session_watts = {"min": low, "max": high}
             if not errors:
                 data = {
                     "manual_enabled": True,
@@ -352,6 +353,8 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                     "phases": None if raw_phases == "unknown" else int(raw_phases),
                     **display,
                 }
+                if session_watts is not None:
+                    data["session_watts"] = session_watts
                 if backend == "matter":
                     data["start_supported"] = user_input.get("start_supported") is True
                 return self.async_create_entry(title="", data=data)

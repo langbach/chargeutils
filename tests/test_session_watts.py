@@ -187,3 +187,20 @@ def test_no_destination_even_if_resolution_succeeds(
     )
     assert asyncio.run(adapter.request_power(ctx, 2300)) is Handoff.NOT_SENT
     assert not services.calls
+
+
+@pytest.mark.parametrize("port", [2, 3])
+def test_preparing_transition_preserves_only_the_same_outlet(port: int) -> None:
+    binding = replace(
+        BINDING, matches=lambda station, port: station == "garage" and port in (2, 3)
+    )
+    ha, services, adapter = setup(session_watts=binding)
+    ha.states["sensor.status"].state = "Preparing"
+    ctx = adapter.read().snapshot.context
+    assert ctx.session_id == "42"
+    ha.states["sensor.status"].state = "Charging"
+    ha.states["switch.control"].attributes["conn_id"] = port
+    assert (adapter.read().snapshot.context == ctx) is (port == 2)
+    if port != 2:
+        assert asyncio.run(adapter.request_power(ctx, 2000)) is Handoff.NOT_SENT
+        assert not services.calls
