@@ -24,6 +24,8 @@ chargeutils = ["py.typed"]
 [tool.mypy]
 strict = true
 python_version = "3.11"
+# Imported as part of EVSE Load Balancer's chargers package.
+exclude = '^examples/evse_load_balancer[.]py$'
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
