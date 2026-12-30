@@ -29,6 +29,7 @@ SOURCES = {
             "status": ("sensor",),
             "session_current": ("number",),
             "power": ("sensor",),
+            "export_power": ("sensor",),
         },
         flags={"connected": "status", "charging": "status"},
         currents={"session_current": "current_limit"},
@@ -86,6 +87,7 @@ def matches(item: RegistrySource, role: str, primary: RegistrySource) -> bool:
             "session_current": (f"number.{prefix}.session_current_limit",),
             "session_power": (f"number.{prefix}.session_power_limit",),
             "power": (f"{prefix}.power_active_import.sensor",),
+            "export_power": (f"{prefix}.power_active_export.sensor",),
             "charge_control": (
                 f"switch.{prefix}.charge_control",
                 f"{prefix}.charge_control.switch",

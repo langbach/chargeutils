@@ -29,6 +29,7 @@
           "charging": "Opladning i gang",
           "supply": "Opladning tilladt",
           "session_current": "Bekræftet strømgrænse for sessionen",
+          "export_power": "Afladningseffekt på stikket (W eller kW)",
           "power": "Effekt på stikket (W eller kW)",
           "current_limit": "Strømgrænse (A eller mA)"
         }

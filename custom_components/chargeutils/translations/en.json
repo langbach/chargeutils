@@ -29,6 +29,7 @@
           "charging": "Charging",
           "supply": "Charging enabled",
           "session_current": "Confirmed session current limit",
+          "export_power": "Outlet export power (W or kW)",
           "power": "Outlet power (W or kW)",
           "current_limit": "Current limit (A or mA)"
         }
