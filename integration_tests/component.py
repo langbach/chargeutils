@@ -513,6 +513,50 @@ async def tagged_outlet(
     return entry.runtime_data, start
 
 
+@pytest.mark.parametrize("flat_ids", [None, {"garage"}])
+async def test_exact_session_watts(hass, flat_ids):
+    """Use the packaged component, local bounds and the registered OCPP switch."""
+    outlet, _ = await tagged_outlet(
+        hass,
+        flat_ids=flat_ids,
+        options={"profile_type": "W", "session_min_w": 1200, "session_max_w": 8000},
+    )
+    calls = []
+
+    async def record(call):
+        calls.append(dict(call.data))
+
+    hass.services.async_register("ocpp", "set_session_limit", record)
+    hass.states.async_set("sensor.status", "Charging")
+    attrs = dict(devid="garage", conn_id=1, transaction_id=77, charger_generation=1)
+    hass.states.async_set("switch.control", "on", attrs)
+    await hass.async_block_till_done()
+    assert outlet.phases is None
+    assert (await outlet.async_request_power(7001)).state == "not_sent"
+    outlet.arm()
+    assert (await outlet.async_request_power(8001)).state == "not_sent"
+    assert (await outlet.async_request_power(1199)).state == "not_sent"
+    assert not calls
+    registry = er.async_get(hass)
+    number = next(
+        item.entity_id
+        for item in er.async_entries_for_config_entry(registry, outlet.entry.entry_id)
+        if item.translation_key == "power_limit_request"
+    )
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": number, "value": 7001}, blocking=True
+    )
+    assert calls == [{"devid": "garage", "conn_id": 1, "limit_watts": 7001}]
+    assert outlet.last_record.sent_watts == 7001
+    assert outlet.data.confirmed_power_limit_w is None
+    hass.states.async_set("switch.control", "on", dict(attrs, conn_id=2))
+    await hass.async_block_till_done()
+    outlet.arm()
+    assert (await outlet.async_request_power(5000)).state == "not_sent"
+    assert len(calls) == 1
+    await hass.config_entries.async_unload(outlet.entry.entry_id)
+
+
 @pytest.mark.asyncio
 async def test_tagged_start(hass):
     """Keep tag selection per call and preserve the ordinary button path."""
@@ -1422,3 +1466,84 @@ async def test_manual_request_interrupted_at_dispatch(hass, monkeypatch, change)
             await outlet.async_request_switch(Action.START)
     assert outlet._window is None
     assert outlet._cancel_expiry is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"session_min_w": 0},
+        {"session_max_w": 0},
+        {"session_min_w": 8001},
+        {"profile_type": "A"},
+        {"charge_control": None},
+    ],
+)
+async def test_invalid_session_watt_options(hass, change):
+    # Start without a saved switch that HA could reinsert as a form default.
+    outlet, _ = await tagged_outlet(hass)
+    hass.config_entries.async_update_entry(outlet.entry, options={})
+    await hass.async_block_till_done()
+    entry = outlet.entry
+    flow = hass.config_entries.options
+    form = await flow.async_init(entry.entry_id)
+    values = {
+        "manual_enabled": True,
+        "manual_guard": "input_boolean.handover",
+        "charge_control": "switch.control",
+        "profile_type": "W",
+        "session_min_w": 1200,
+        "session_max_w": 8000,
+        **change,
+    }
+    result = await flow.async_configure(
+        form["flow_id"],
+        {key: value for key, value in values.items() if value is not None},
+    )
+    assert result["errors"] == {"base": "invalid_session_watts"}
+    assert "session_watts" not in entry.options
+    assert entry.runtime_data.session_watts is None
+
+
+async def test_inconsistent_saved_watt_profile(hass):
+    outlet, _ = await tagged_outlet(hass)
+    saved = MockConfigEntry(
+        domain="chargeutils",
+        data=dict(outlet.entry.data),
+        options={
+            **outlet.entry.options,
+            "profile_type": "A",
+            "session_watts": {"min": 1200, "max": 8000},
+        },
+    )
+    with pytest.raises(ValueError, match="Invalid OCPP session watt configuration"):
+        type(outlet)(hass, saved)
+
+
+@pytest.mark.parametrize("first_setup", [True, False])
+async def test_watt_bounds_survive_guard_correction(hass, first_setup):
+    outlet, _ = await tagged_outlet(
+        hass, options={"profile_type": "W", "session_min_w": 900, "session_max_w": 9000}
+    )
+    if first_setup:
+        hass.config_entries.async_update_entry(outlet.entry, options={})
+        await hass.async_block_till_done()
+    flow = hass.config_entries.options
+    form = await flow.async_init(outlet.entry.entry_id)
+    values = {
+        "manual_enabled": True,
+        "charge_control": "switch.control",
+        "profile_type": "W",
+        "session_min_w": 1200,
+        "session_max_w": 8000,
+    }
+    retry = await flow.async_configure(form["flow_id"], values)
+    assert retry["errors"] == {"manual_guard": "missing_guard"}
+    assert "session_watts" not in retry["data_schema"].schema
+    defaults = retry["data_schema"]({})
+    assert {key: defaults.get(key) for key in values} == values
+    result = await flow.async_configure(
+        retry["flow_id"], {"manual_guard": "input_boolean.handover"}
+    )
+    assert result["type"] == "create_entry"
+    await hass.async_block_till_done()
+    assert outlet.entry.options["session_watts"] == {"min": 1200, "max": 8000}

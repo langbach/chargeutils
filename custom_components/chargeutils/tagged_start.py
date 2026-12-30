@@ -29,9 +29,14 @@ def _target(hass, outlet, button):
     if not control or not address:
         return None
     cpid, port, _ = address
+    return address if matches_control(hass, control, cpid, port) else None
+
+
+def matches_control(hass, control, cpid, port):
+    """Match the OCPP address against both registered identities."""
     device = dr.async_get(hass).async_get(control.device_id)
     if not device:
-        return None
+        return False
     registered = {
         identity for domain, identity in device.identifiers if domain == "ocpp"
     }
@@ -47,7 +52,7 @@ def _target(hass, outlet, button):
         )
     else:
         matched = False
-    return address if matched else None
+    return matched
 
 
 def register(hass):

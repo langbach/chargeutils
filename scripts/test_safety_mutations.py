@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SUITES = {
     "checks": ["contract"],
     "directional": ["directional", "directional_simulator"],
-    "home_assistant": ["dispatch_safety", "manual_guard", "watt_path"],
+    "home_assistant": ["dispatch_safety", "manual_guard", "watt_path", "session_watts"],
 }
 # Exact anchors deliberately fail on drift. Review the fault when moving a guard.
 FAULTS = {
@@ -66,7 +66,18 @@ FAULTS = {
             "if permission != self._permission():\n                return Handoff.NOT_SENT\n            if starting:",
             "if False:\n                return Handoff.NOT_SENT\n            if starting:",
         ),
-        ("stale watts", "if watts is None or self._power_limit is None:", "if False:"),
+        (
+            "stale watts",
+            "if watts is None:\n                    return Handoff.NOT_SENT\n                if native",
+            "if False:\n                    return Handoff.NOT_SENT\n                if native",
+        ),
+        ("ignore watt bounds", "limits and limits.permits(ceiling_w)", "limits"),
+        ("wrong outlet", "or binding.matches(cpid, port) is not True", "or False"),
+        (
+            "replaced control",
+            "if destination is None or self._get(self._switch) is not control:",
+            "if destination is None:",
+        ),
         (
             "stale current",
             "if not limits or ma is None or not limits.permits(ma):",

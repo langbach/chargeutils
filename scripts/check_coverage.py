@@ -16,6 +16,8 @@ CRITICAL = {
         "home_assistant.py": (
             "CurrentRange.permits",
             "PowerRange.permits",
+            "SessionWatts.__post_init__",
+            "OcppAdapter._session_address",
             "amps_to_watts",
             "watt_limit_for_ceiling",
             "Adapter.set_manual",
@@ -36,6 +38,7 @@ CRITICAL = {
         "__init__.py": (
             "valid_guard_entity",
             "Outlet._resolve_guard",
+            "Outlet._matches_control",
             "Outlet._same_handover",
             "Outlet.arm",
             "Outlet.set_manual_armed",

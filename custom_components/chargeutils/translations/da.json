@@ -59,6 +59,8 @@
           "manual_enabled": "Tillad styring af dette ladestik",
           "manual_guard": "Tilladelseskontakt (skal være tændt, før Chargeutils må styre)",
           "charge_control": "Kontakt, der starter og stopper opladning",
+          "session_min_w": "OCPP-handling, mindste effekt (W)",
+          "session_max_w": "OCPP-handling, højeste effekt (W)",
           "session_power": "Effektgrænse for den aktuelle opladning (W)",
           "power_limit": "Effektgrænse (W)",
           "profile_type": "Laderen modtager grænser i",
@@ -68,6 +70,8 @@
         "data_description": {
           "preparing_connected": "Slå til, hvis din lader kun melder dette, når kablet sidder i bilen. Det ændrer kun visningen.",
           "manual_guard": "Vælg en registreret til/fra-hjælper, binær sensor eller kontakt, som er uafhængig af laderen og Chargeutils. Når den slukker eller bliver utilgængelig, blokerer Chargeutils nye kommandoer. Det stopper ikke en igangværende opladning.",
+          "session_min_w": "Angiv begge grænser for at bruge ocpp.set_session_limit uden omregning. To nuller slår funktionen fra.",
+          "session_max_w": "Brug lokale grænser for stikket. Vælg W og ladekontakten. Lad feltet for en separat effektgrænse stå tomt.",
           "session_power": "Vælg ikke laderens samlede maksimum.",
           "profile_type": "W er watt, og A er ampere. Vælg unknown, hvis du ikke ved det.",
           "phases": "Vælg kun 1 eller 3, hvis bilen altid lader med det antal. Vælg ellers unknown.",
@@ -80,6 +84,7 @@
       "invalid_guard": "Vælg en aktiv, registreret input_boolean, binary_sensor eller switch, der er uafhængig af laderen og Chargeutils. Brug et nyt entitets-id ved udskiftning.",
       "invalid_source": "Vælg en aktiv entitet på enheden.",
       "invalid_profile": "Vælg W, A eller ukendt.",
+      "invalid_session_watts": "Vælg W og ladekontakten uden en separat effektenhed. Angiv positive grænser i stigende rækkefølge eller to nuller.",
       "invalid_phases": "Vælg 1, 3 eller ukendt."
     },
     "abort": {

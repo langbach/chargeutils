@@ -323,6 +323,26 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
             raw_phases = user_input.get("phases", "unknown")
             if raw_phases not in PHASE_OPTIONS:
                 errors["base"] = "invalid_phases"
+            session_watts = None
+            if backend == "ocpp":
+                low = user_input.get("session_min_w", 0)
+                high = user_input.get("session_max_w", 0)
+                if (
+                    type(low) is not int
+                    or type(high) is not int
+                    or (
+                        (low or high)
+                        and (
+                            not 0 < low <= high
+                            or raw_profile != "W"
+                            or "charge_control" not in control_sources
+                            or "session_power" in control_sources
+                        )
+                    )
+                ):
+                    errors["base"] = "invalid_session_watts"
+                elif high:
+                    session_watts = {"min": low, "max": high}
             if not errors:
                 data = {
                     "manual_enabled": True,
@@ -333,16 +353,21 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                     "phases": None if raw_phases == "unknown" else int(raw_phases),
                     **display,
                 }
+                if session_watts is not None:
+                    data["session_watts"] = session_watts
                 if backend == "matter":
                     data["start_supported"] = user_input.get("start_supported") is True
                 return self.async_create_entry(title="", data=data)
 
+        submitted = user_input or {}
         schema = {
             vol.Optional(key, default=value): bool for key, value in display.items()
         }
         schema |= {
             vol.Required(
-                "manual_enabled", default=current.get("manual_enabled") is True
+                "manual_enabled",
+                default=submitted.get("manual_enabled", current.get("manual_enabled"))
+                is True,
             ): bool,
             # A default would be filled in again when the field is left empty.
             vol.Optional(
@@ -361,6 +386,7 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                     if default_uid and (item := registry.async_get(default_uid))
                     else None
                 )
+                default_entity = submitted.get(key, default_entity)
                 field_key = (
                     vol.Optional(key, default=default_entity)
                     if default_entity in allowed
@@ -372,19 +398,28 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
         schema[
             vol.Optional(
                 "profile_type",
-                default=current.get("profile_type") or "unknown",
+                default=submitted.get(
+                    "profile_type", current.get("profile_type") or "unknown"
+                ),
             )
         ] = vol.In(PROFILE_OPTIONS)
         schema[
             vol.Optional(
                 "phases",
-                default=(
+                default=submitted.get(
+                    "phases",
                     str(current["phases"])
                     if current.get("phases") in (1, 3)
-                    else "unknown"
+                    else "unknown",
                 ),
             )
         ] = vol.In(PHASE_OPTIONS)
+        if backend == "ocpp":
+            bounds = current.get("session_watts", {})
+            for key in ("min", "max"):
+                field = f"session_{key}_w"
+                default = submitted.get(field, bounds.get(key, 0))
+                schema[vol.Optional(field, default=default)] = int
         if backend == "matter":
             schema[
                 vol.Optional(
