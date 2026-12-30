@@ -891,6 +891,13 @@ async def async_setup(hass, config):
 
 
 async def async_setup_entry(hass, entry):
+    if entry.data["backend"] == "simulator":
+        from .virtual import VirtualOutlet
+
+        outlet = entry.runtime_data = VirtualOutlet(hass, entry)
+        await hass.config_entries.async_forward_entry_setups(entry, [Platform.SENSOR])
+        outlet.register()
+        return True
     outlet = entry.runtime_data = Outlet(hass, entry)
     await outlet.restore_sessions()
     outlet.bind()
@@ -904,6 +911,10 @@ async def async_setup_entry(hass, entry):
 
 
 async def async_unload_entry(hass, entry):
+    if entry.data["backend"] == "simulator":
+        return await hass.config_entries.async_unload_platforms(
+            entry, [Platform.SENSOR]
+        )
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
         entry.runtime_data.close()

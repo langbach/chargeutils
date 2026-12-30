@@ -76,7 +76,18 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return ChargeutilsOptionsFlow()
 
     async def async_step_user(self, user_input=None):
-        return self.async_show_menu(step_id="user", menu_options=list(SOURCES))
+        return self.async_show_menu(
+            step_id="user", menu_options=[*SOURCES, "simulator"]
+        )
+
+    async def async_step_simulator(self, user_input=None):
+        await self.async_set_unique_id("directional_simulator")
+        self._abort_if_unique_id_configured()
+        if user_input is None:
+            return self.async_show_form(step_id="simulator", data_schema=vol.Schema({}))
+        return self.async_create_entry(
+            title="Chargeutils Simulator", data={"backend": "simulator"}
+        )
 
     async def async_step_ocpp(self, user_input=None):
         return await self._outlet("ocpp", user_input)
@@ -210,6 +221,8 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
     async def async_step_init(self, user_input=None):
         entry = self.config_entry
         backend = entry.data["backend"]
+        if backend == "simulator":
+            return self.async_abort(reason="simulation_only")
         device_id = entry.data["device"]
         sources = entry.data["sources"]
         primary_role = SOURCES[backend].primary
