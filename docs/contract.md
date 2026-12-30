@@ -1,5 +1,7 @@
 # Charging contract · draft 1
 
+See [Directional outlet power](directional-power.md) for the experimental Python API for charging and discharging.
+
 ## Ownership and scope
 
 A station has one or more outlets. A target with `outlet=None` explicitly

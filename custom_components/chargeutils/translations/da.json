@@ -3,10 +3,11 @@
     "step": {
       "user": {
         "title": "Vælg ladeintegration",
-        "description": "Vælg den integration, der allerede forbinder din ladeboks med Home Assistant.",
+        "description": "Vælg en eksisterende ladeintegration eller et virtuelt udtag.",
         "menu_options": {
           "ocpp": "OCPP",
-          "matter": "Matter EVSE"
+          "matter": "Matter EVSE",
+          "simulator": "Simulator til op- og afladning"
         }
       },
       "ocpp": {
@@ -31,6 +32,10 @@
           "power": "Effekt på stikket (W eller kW)",
           "current_limit": "Strømgrænse (A eller mA)"
         }
+      },
+      "simulator": {
+        "title": "Tilføj virtuelt udtag",
+        "description": "Simuler op- og afladning uden en fysisk lader. Udtaget nulstilles ved genindlæsning."
       }
     },
     "error": {
@@ -78,7 +83,8 @@
       "invalid_phases": "Vælg 1, 3 eller ukendt."
     },
     "abort": {
-      "device_changed": "Kilden er ændret. Konfigurér stikket igen først."
+      "device_changed": "Kilden er ændret. Konfigurér stikket igen først.",
+      "simulation_only": "Brug simulatorhandlingerne til at ændre grænser og tilladelser."
     }
   },
   "entity": {
@@ -105,6 +111,17 @@
       },
       "last_request": {
         "name": "Seneste anmodning"
+      },
+      "charging_activity": {
+        "name": "Ladeaktivitet",
+        "state": {
+          "idle": "Hvile",
+          "charging": "Oplader",
+          "discharging": "Aflader"
+        }
+      },
+      "signed_power": {
+        "name": "Effekt til bilen"
       }
     },
     "switch": {
@@ -126,6 +143,62 @@
       },
       "current_limit_request": {
         "name": "Sæt strømgrænse (A)"
+      }
+    }
+  },
+  "services": {
+    "simulate_configure": {
+      "name": "Angiv simulatorens grænser",
+      "description": "Erstat begge effektgrænser og tillad eventuelt én start i hvile.",
+      "fields": {
+        "max_charge_w": {
+          "name": "Maksimal ladeeffekt"
+        },
+        "max_discharge_w": {
+          "name": "Maksimal afladeeffekt"
+        },
+        "start_allowed": {
+          "name": "Tillad én start"
+        },
+        "profile": {
+          "name": "Simuleret kapacitetsprofil"
+        },
+        "home_demand_w": {
+          "name": "Husets forbrug uden bilen"
+        }
+      }
+    },
+    "simulate_start": {
+      "name": "Start simuleret energioverførsel",
+      "description": "Start i den tilladte retning.",
+      "fields": {
+        "direction": {
+          "name": "Retning"
+        },
+        "target_w": {
+          "name": "Ønsket effekt"
+        }
+      }
+    },
+    "simulate_set_target": {
+      "name": "Skift simuleret effekt",
+      "description": "Reguler effekten i den aktive retning.",
+      "fields": {
+        "direction": {
+          "name": "Retning"
+        },
+        "target_w": {
+          "name": "Ønsket effekt"
+        }
+      }
+    },
+    "simulate_stop": {
+      "name": "Stop simuleret energioverførsel",
+      "description": "Afslut den simulerede session.",
+      "fields": {
+        "direction": {
+          "name": "Retning"
+        }
       }
     }
   }

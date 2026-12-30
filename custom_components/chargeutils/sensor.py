@@ -7,6 +7,13 @@ from . import OutletEntity
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
+    if entry.data["backend"] == "simulator":
+        from .virtual import VirtualActivity, VirtualPower
+
+        async_add_entities(
+            [VirtualActivity(entry.runtime_data), VirtualPower(entry.runtime_data)]
+        )
+        return
     outlet = entry.runtime_data
     entities = []
     if "power" in outlet.sources:
