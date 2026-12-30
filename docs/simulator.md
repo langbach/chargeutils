@@ -5,6 +5,39 @@ There is no network access or persistent state. Use a single Python
 `Simulator` instance for a sequence of state changes. Independent invocations
 of `apply` cannot detect a replay across processes.
 
+## Charge and discharge on one outlet
+
+Run the [directional example](../examples/directional.py) from the repository
+root after installing the package. It uses the Python-only
+`DirectionalSimulator` with the [directional contract](directional-power.md).
+The OCPP and Matter CLI profiles remain charge-only.
+
+```sh
+python examples/directional.py
+```
+
+| Operation | Charging session | Discharging session |
+| --- | ---: | ---: |
+| Start | +5,000 W | −2,000 W |
+| Change target | +1,600 W | −1,600 W |
+| Stop | 0 W | 0 W |
+
+This synthetic outlet follows targets immediately. It models neither battery
+capacity nor a wire protocol. Its charge range is 1,400–11,000 W in 100 W
+steps. Discharge supports 400–5,000 W in 200 W steps. Both ceilings start
+at zero. Use `configure` to replace both ceilings and optionally grant one
+start direction while idle. Lowering a ceiling never sends a command.
+Stop the active session explicitly, observe idle and grant fresh permission
+before reversing. Reconnecting with `change_session()` resets both ceilings
+and clears permission.
+
+Read with `sim.read()` before preparing each request. Requests expire after
+60 seconds. While dispatch is paused, the latest eligible request wins.
+Every policy update and every send consumes the previous revision, including
+a rejected send. An unknown reply simulates a lost response after execution.
+Read the outlet again to see what happened. Dispatch pause and resume only
+control the test queue.
+
 ## Compare two capability profiles
 
 The initial state is a charging car drawing 11,040 W. Both profiles accept
