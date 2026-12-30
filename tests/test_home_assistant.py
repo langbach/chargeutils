@@ -22,6 +22,7 @@ from chargeutils.model import (
     Reason,
     Target,
 )
+from chargeutils.verify import Request, assess, sample_from_reading
 
 
 @dataclass
@@ -244,7 +245,8 @@ def test_matter_start_opt_in() -> None:
     assert ha.services.calls == [("switch", "turn_on", {"entity_id": "switch.control"})]
 
 
-def test_power_needs_source_time_in_current_context() -> None:
+@pytest.mark.parametrize("key", ["source_timestamp", "measured_at"])
+def test_power_needs_source_time_in_current_context(key: str) -> None:
     ha = FakeHA()
     adapter = ocpp(ha)
     ha.states["sensor.power"] = FakeState("6.9", {"unit_of_measurement": "kW"})
@@ -252,7 +254,7 @@ def test_power_needs_source_time_in_current_context() -> None:
     assert adapter.read().snapshot.power_w is None
     attrs = ha.states["sensor.power"].attributes
     stamp = datetime.now(UTC)
-    attrs["source_timestamp"] = stamp.isoformat()
+    attrs[key] = stamp.isoformat()
     state = adapter.read().snapshot
     assert state.observed_at == stamp and state.power_w == 6900
     ha.states["number.session"].attributes["transaction_id"] = 52
@@ -395,12 +397,13 @@ def test_restored_matter_limit_is_not_a_live_user_maximum() -> None:
     assert not ha.services.calls
 
 
-def test_multiple_limits_preserve_target_units_and_source_time() -> None:
+@pytest.mark.parametrize("key", ["source_timestamp", "measured_at"])
+def test_multiple_limits_preserve_target_units_and_source_time(key: str) -> None:
     ha = FakeHA()
     station = Target("garage", None)
     observed = datetime.now(UTC) - timedelta(minutes=2)
     ha.states["sensor.station_limit"] = FakeState(
-        "6.9", {"unit_of_measurement": "kW", "source_timestamp": observed.isoformat()}
+        "6.9", {"unit_of_measurement": "kW", key: observed.isoformat()}
     )
     adapter = OcppAdapter(
         ha,
@@ -545,11 +548,12 @@ def test_round2_undated_snapshot() -> None:
     assert judge(req, [snapshot], now=req.deadline) is Verdict.UNKNOWN
 
 
-def test_future_current_limit_requires_a_new_timestamp() -> None:
+@pytest.mark.parametrize("key", ["source_timestamp", "measured_at"])
+def test_future_current_limit_requires_a_new_timestamp(key: str) -> None:
     ha = FakeHA()
     now = datetime(2026, 1, 1, tzinfo=UTC)
     attrs = ha.states["sensor.current"].attributes
-    attrs["source_timestamp"] = (now + timedelta(seconds=1)).isoformat()
+    attrs[key] = (now + timedelta(seconds=1)).isoformat()
     adapter = MatterAdapter(
         ha,
         TARGET,
@@ -562,7 +566,7 @@ def test_future_current_limit_requires_a_new_timestamp() -> None:
     assert adapter.read().snapshot.limits[0].observed_at is None
     now += timedelta(seconds=2)
     assert adapter.read().snapshot.limits[0].observed_at is None
-    attrs["source_timestamp"] = now.isoformat()
+    attrs[key] = now.isoformat()
     assert adapter.read().snapshot.limits[0].observed_at == now
 
 
@@ -611,3 +615,65 @@ def test_fractional_setpoint_range_is_not_rounded(step: str) -> None:
         "16000", {"min": 6000, "max": 16000, "step": step, "unit_of_measurement": "mA"}
     )
     assert matter(ha, current="number.limit").read().adjustable_current is None
+
+
+def test_measurement_times_must_agree_on_the_instant() -> None:
+    ha = FakeHA()
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    adapter = OcppAdapter(
+        ha, TARGET, status="sensor.status", power="sensor.power", clock=lambda: now
+    )
+    attrs: dict[str, object] = {
+        "unit_of_measurement": "kW",
+        "source_timestamp": now.isoformat(),
+        "measured_at": "2026-01-01T01:00:00+01:00",
+    }
+    ha.states["sensor.power"] = FakeState("1.2", attrs)
+    assert adapter.read().snapshot.power_w == 1200
+    attrs["measured_at"] = (now - timedelta(seconds=1)).isoformat()
+    reading = adapter.read()
+    assert reading.power_source_at is None
+    assert reading.snapshot.power_w is None
+    assert reading.reported_power_w == 1200
+
+
+@pytest.mark.parametrize("bad", [None, True, "bad", "2026-01-01T00:00:00"])
+def test_invalid_measurement_time_cannot_fall_back_to_ha(bad: object) -> None:
+    ha = FakeHA()
+    attrs = ha.states["sensor.status"].attributes
+    attrs["measured_at"] = bad
+    adapter = ocpp(ha)
+    for other in (False, True):
+        if other:
+            attrs["source_timestamp"] = datetime.now(UTC).isoformat()
+        reading = adapter.read()
+        assert reading.status_source_at is None
+        assert reading.status_changed_at is None
+        assert reading.status_updated_at is None
+
+
+@pytest.mark.parametrize(("offset", "expected"), [(-1, None), (0, None), (1, 6700)])
+def test_only_power_measured_after_dispatch_is_evidence(
+    offset: int, expected: int | None
+) -> None:
+    ha = FakeHA()
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    adapter = OcppAdapter(
+        ha, TARGET, status="sensor.status", power="sensor.power", clock=lambda: now
+    )
+    context = adapter.read().snapshot.context
+    sent = now + timedelta(seconds=10)
+    request = Request(context, sent, sent + timedelta(seconds=90), watts=6900)
+    now = sent + timedelta(seconds=2)
+    ha.states["sensor.power"] = FakeState(
+        "6.7",
+        {
+            "unit_of_measurement": "kW",
+            "measured_at": (sent + timedelta(seconds=offset)).isoformat(),
+        },
+        now,
+    )
+    sample = sample_from_reading(adapter.read())
+    assert sample.snapshot.power_w == 6700
+    assert assess(request, [sample], now=now).measured_power_w == expected
+    assert not ha.services.calls

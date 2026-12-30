@@ -32,7 +32,7 @@ hand-over. Read the whole protocol and decide your own limits before you start.
   (`ProtocolStatus`, always `not_observed` for plain HA service calls), offered
   limit (`offered_limit_ma` / `offered_limit_w`), and measured power
   (`measured_power_w` / `power_evidence`, requiring a post-send
-  `source_timestamp`). Re-reading the same old value or stale timestamp cannot
+  `source_timestamp` or `measured_at`). Re-reading the same old value or stale timestamp cannot
   confirm a request. A bare HA snapshot cannot confirm status or current.
   Use `sample_from_reading(adapter.read(), for_action=True)` for Start/Stop
   and omit `for_action` for limits. Once the adapter sees a future timestamp,
@@ -87,7 +87,7 @@ ceiling for your installation before starting.
 | --- | --- | --- | --- |
 | 1 | Hand-over off (or `Manual control` switch off). Request a W ceiling (e.g. arithmetic example `6,900 W`). | The action fails with `Request not sent` (`not_sent`), zero service calls in the HA log. | Any call is sent. |
 | 2 | Hand-over on, `Manual control` on, W-only profile, session running. Attempt an A request (if tested via Python) or inspect UI. | A request refused (`not_sent`); no A write entity in UI. | Any value in A is sent. |
-| 3 | Hand-over on, `Manual control` on, session running, verified W session entity. Request your chosen W ceiling (e.g. arithmetic example `7,000 W` → floors to `6,900 W` on 3 phases). | `ha_reply=ha_completed`, `protocol_acceptance=not_observed`. Verdict `confirmed` within 90 s if the entity supplies a fresh `source_timestamp` with `confirmed_power`. Without that timestamp, expect `unknown` and check the limit on the charger. | `not_confirmed`, `context_changed`, or sent W > requested ceiling. |
+| 3 | Hand-over on, `Manual control` on, session running, verified W session entity. Request your chosen W ceiling (e.g. arithmetic example `7,000 W` → floors to `6,900 W` on 3 phases). | `ha_reply=ha_completed`, `protocol_acceptance=not_observed`. Verdict `confirmed` within 90 s if the entity supplies a fresh `source_timestamp` or `measured_at` with `confirmed_power`. Without that timestamp, expect `unknown` and check the limit on the charger. | `not_confirmed`, `context_changed`, or sent W > requested ceiling. |
 | 4 | Compare fresh measured power (with source time) over two minutes against the sent W limit. | `power_evidence=within_limit` and within your tolerance. | `power_evidence=above_limit`, or any phase above the limit you wrote down. Restore the previous limit at once. |
 | 5 | Stop, then start. | Verify the stop independently on the charger. Without an explicit end event, expect `unknown` or `context_changed`. Start binds the new session ID unambiguously (`bound_session_id` populated) and reports `confirmed` (a new session may take 45–90 s). | A pause alone confirms a stop, or an old transaction confirms a start. |
 | 6 | Withdraw hand-over (or turn `Manual control` off) while a request waits. | The waiting request is refused (`not_sent`). | A call is sent after withdrawal. |

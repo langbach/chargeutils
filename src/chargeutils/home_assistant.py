@@ -261,22 +261,37 @@ def _power_range(state: State | None) -> PowerRange | None:
     return PowerRange(low, high, step, "W")
 
 
+_SOURCE_KEYS = ("source_timestamp", "measured_at")
+
+
+def _has_source_time(state: State) -> bool:
+    return any(key in state.attributes for key in _SOURCE_KEYS)
+
+
 def _source_time(state: State | None) -> datetime | None:
+    """Accept either spelling, but require all supplied timestamps to agree."""
     if state is None:
         return None
-    source = state.attributes.get("source_timestamp")
-    if not isinstance(source, str):
-        return None
-    try:
-        timestamp = datetime.fromisoformat(source)
-    except ValueError:
-        return None
-    return timestamp if timestamp.utcoffset() is not None else None
+    stamp = None
+    for key in _SOURCE_KEYS:
+        if key not in state.attributes:
+            continue
+        source = state.attributes[key]
+        if not isinstance(source, str):
+            return None
+        try:
+            candidate = datetime.fromisoformat(source)
+        except ValueError:
+            return None
+        if candidate.utcoffset() is None or (stamp is not None and candidate != stamp):
+            return None
+        stamp = candidate
+    return stamp
 
 
 def _changed_at(state: State | None) -> datetime | None:
     """Only for values carried by the state itself, never a confirmed_* attribute."""
-    if state is None or _value(state) is None or "source_timestamp" in state.attributes:
+    if state is None or _value(state) is None or _has_source_time(state):
         return None
     changed = state.last_changed
     return changed if changed.utcoffset() is not None else None
@@ -284,6 +299,8 @@ def _changed_at(state: State | None) -> datetime | None:
 
 def _state_updated_at(state: State | None) -> datetime | None:
     if state is None:
+        return None
+    if _has_source_time(state) and _source_time(state) is None:
         return None
     updated = getattr(state, "last_updated", None)
     if isinstance(updated, datetime) and updated.utcoffset() is not None:
@@ -432,14 +449,8 @@ class LimitSensor:
 
 
 def _limit_time(state: State, now: datetime) -> datetime | None:
-    raw = state.attributes.get("source_timestamp")
-    if not isinstance(raw, str):
-        return None
-    try:
-        stamp = datetime.fromisoformat(raw)
-    except ValueError:
-        return None
-    return stamp if stamp.utcoffset() is not None and stamp <= now else None
+    stamp = _source_time(state)
+    return stamp if stamp is not None and stamp <= now else None
 
 
 def _sensor_limit(
@@ -729,8 +740,8 @@ class Adapter:
             # OCPP keeps the last charging power after a stop. Its last_reported
             # moves with every ping, so only a change can date the reading.
             if reported and idle_since is not None:
-                measured_at = stamp or power.last_changed
-                if measured_at < idle_since:
+                measured_at = stamp if _has_source_time(power) else power.last_changed
+                if measured_at is None or measured_at < idle_since:
                     reported = None
             if reported is not None and stamp is not None and stamp >= self._since:
                 power_source_at = stamp
@@ -1381,7 +1392,7 @@ class OcppAdapter(Adapter):
             )
         stamps = [
             self._source_stamp(channel, item, self._clock())
-            if "source_timestamp" in item.attributes
+            if _has_source_time(item)
             else _state_updated_at(item)
             for channel, item, present in (
                 ("current", number, cur_session == session),

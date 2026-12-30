@@ -58,11 +58,12 @@ an adapter invalidates earlier contexts.
 
 A display-only power reading in W or kW appears as `reported_power_w`,
 rounded up to a whole watt. Limits and setpoints are never rounded.
-The stricter `snapshot.power_w` requires an ISO 8601 `source_timestamp`
-attribute with a UTC offset, observed since the adapter established its current
-context and no later than the read. This is an optional convention for a
-host-provided sensor. Most standard sensors lack it. HA state update times
-cannot establish the age of the underlying sample.
+The stricter `snapshot.power_w` requires an ISO 8601 `source_timestamp` or
+`measured_at` attribute with a UTC offset. The sample must fall within the
+current context and no later than the read. If both attributes are present,
+they must describe the same instant. An invalid or conflicting timestamp
+leaves the measurement time unknown. HA state updates cannot date the sample.
+Only a measurement taken after dispatch can show the effect of a command.
 
 ## Manual service calls
 
@@ -126,7 +127,7 @@ uses a connector's Session Current Limit. The adapter reads `confirmed_current`
 instead of the optimistic slider position. It requires a transaction and
 charger generation on that number. The session power number must supply
 its own transaction, generation and explicit `TxProfile` purpose. Each OCPP
-confirmation attribute needs a fresh `source_timestamp` to count as evidence.
+confirmation attribute needs a fresh `source_timestamp` or `measured_at` to count as evidence.
 A meter needs its own source time. For a state value such as Matter current
 or charging status, a change from the baseline can use `last_changed` when
 there is no source timestamp. An attribute-only update cannot establish this.
