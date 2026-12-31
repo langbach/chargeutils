@@ -171,6 +171,24 @@ class PowerRange:
         )
 
 
+@dataclass(frozen=True)
+class SessionWatts:
+    """Explicit local bounds and independent outlet check for ocpp.set_session_limit."""
+
+    minimum_w: int
+    maximum_w: int
+    matches: Callable[[str, int], bool]
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.minimum_w) is not int
+            or type(self.maximum_w) is not int
+            or not 0 < self.minimum_w <= self.maximum_w
+            or not callable(self.matches)
+        ):
+            raise ValueError("Expected positive local watt bounds and an outlet check")
+
+
 def amps_to_watts(amps: int, *, phases: int | None) -> int | None:
     """Convert whole amperes to watts (W = A * phases * 230). Refuses unknown phases."""
     if (
@@ -534,6 +552,7 @@ class Adapter:
         self._power = power
         self._phases = phases
         self._profile_type = parsed_profile
+        self._session_watts: SessionWatts | None = None
         self._permission_epoch = 0
         self._guard_since: datetime | None = None
         self._manual = False
@@ -655,6 +674,7 @@ class Adapter:
         power_limit: State | None = None,
         power_limit_value: object = None,
         power_adjustable: bool = False,
+        native_watts: PowerRange | None = None,
         status_state: State | None = None,
         charger_generation: int | None = None,
         state_limits: bool = False,
@@ -727,6 +747,12 @@ class Adapter:
             and not _invalid_purpose(power_limit)
         )
         power_limits = _power_range(power_limit) if watt_allowed else None
+        if (
+            native_watts
+            and effective_profile is ProfileType.WATTS
+            and not profile_conflict
+        ):
+            power_limits = native_watts
         power = self._get(self._power)
         stamp = self._source_stamp("meter", power, now)
         watts = None
@@ -866,8 +892,11 @@ class Adapter:
     def resolve_power_limit(
         self, ceiling_w: int, reading: Reading | None = None
     ) -> int | None:
-        """Return the W = A * phases * 230 setpoint for ceiling_w, or None if refused."""
+        """Native session watts are exact. Only the legacy number path quantizes."""
         current_reading = reading if reading is not None else self.read()
+        if self._session_watts is not None:
+            limits = current_reading.adjustable_power
+            return ceiling_w if limits and limits.permits(ceiling_w) else None
         if (
             self._phases not in (1, 3)
             or self._profile_type is not ProfileType.WATTS
@@ -886,13 +915,15 @@ class Adapter:
         return await self.dispatch(context, ma=milliamps)
 
     async def request_power(self, context: Context, ceiling_w: int) -> Handoff:
-        """Explicit W path (W = A * phases * 230 <= ceiling_w). Never sends amps."""
+        """Request a watt ceiling. Never send amps."""
         return await self.dispatch(context, ceiling_w=ceiling_w)
 
     async def request_power_for_amps(
         self, context: Context, amps: int, *, ceiling_w: int | None = None
     ) -> Handoff:
         """Convert whole amps to W = A * phases * 230 and send over the W path."""
+        if self._session_watts is not None:
+            return Handoff.NOT_SENT
         watts = amps_to_watts(amps, phases=self._phases)
         if watts is None:
             return Handoff.NOT_SENT
@@ -950,6 +981,11 @@ class Adapter:
         on_send: Callable[[Reading, int | None, datetime], None] | None = None,
     ) -> Handoff:
         """Register the actual setpoint and baseline synchronously under the lock."""
+        if ma is not None and ceiling_w is not None:
+            _LOGGER.error(
+                "Conflicting limit units. Specify watts or milliamps, never both. Nothing sent."
+            )
+            return Handoff.NOT_SENT
         if sum(x is not None for x in (action, ma, ceiling_w)) != 1:
             return Handoff.NOT_SENT
         permission = self._permission()
@@ -979,6 +1015,8 @@ class Adapter:
         # A request without an eligible target must never wait for a profile
         # to become writable. Recheck all mutable constraints after queueing.
         initial = self.read()
+        native = self._session_watts is not None and ceiling_w is not None
+        control = self._get(self._switch) if native else None
         if initial.snapshot.context != context:
             return Handoff.NOT_SENT
         if (
@@ -1009,10 +1047,23 @@ class Adapter:
             data: dict[str, object]
             if ceiling_w is not None:
                 watts = self.resolve_power_limit(ceiling_w, reading)
-                if watts is None or self._power_limit is None:
+                if watts is None:
                     return Handoff.NOT_SENT
-                domain, service = "number", "set_value"
-                data = {"entity_id": self._power_limit, "value": watts}
+                if native and isinstance(self, OcppAdapter):
+                    destination = self._session_address()
+                    if destination is None or self._get(self._switch) is not control:
+                        return Handoff.NOT_SENT
+                    domain, service = "ocpp", "set_session_limit"
+                    data = {
+                        "devid": destination[0],
+                        "conn_id": destination[1],
+                        "limit_watts": watts,
+                    }
+                elif self._power_limit is not None:
+                    domain, service = "number", "set_value"
+                    data = {"entity_id": self._power_limit, "value": watts}
+                else:
+                    return Handoff.NOT_SENT
             elif action is None:
                 limits = reading.adjustable_current
                 if not limits or ma is None or not limits.permits(ma):
@@ -1046,6 +1097,7 @@ class Adapter:
                 live = self.read()
                 if (
                     (address is not None and self._start_address() != address)
+                    or (native and self._get(self._switch) is not control)
                     or live.snapshot.context != context
                     or live.adjustable_current != reading.adjustable_current
                     or live.adjustable_power != reading.adjustable_power
@@ -1072,7 +1124,7 @@ class Adapter:
                     domain,
                     service,
                     type(err).__name__
-                    if action is Action.START
+                    if action is Action.START or native
                     else f"{type(err).__name__}: {err}",
                 )
                 return Handoff.UNKNOWN
@@ -1143,6 +1195,7 @@ class OcppAdapter(Adapter):
         status: str,
         session_current: str | None = None,
         session_power: str | None = None,
+        session_watts: SessionWatts | None = None,
         charge_control: str | None = None,
         power: str | None = None,
         limit_sensors: tuple[LimitSensor, ...] = (),
@@ -1179,6 +1232,16 @@ class OcppAdapter(Adapter):
         if any(binding.entity_id == status for binding in self._limit_sensors):
             raise ValueError("Connector status cannot be a limit source")
         self._status = status
+        if session_watts is not None and (
+            not isinstance(session_watts, SessionWatts)
+            or not charge_control
+            or self._profile_type is not ProfileType.WATTS
+            or self._power_limit_required
+        ):
+            raise ValueError(
+                "Native watts require charge control, W and no power number"
+            )
+        self._session_watts = session_watts
         self._observed_sessions: set[str] = set()
         self._closed = set(closed_sessions)
         self._on_closed = on_session_closed
@@ -1190,6 +1253,27 @@ class OcppAdapter(Adapter):
         self._live: tuple[str, int] | None = None
         self._paused: str | None = None
         self._interrupted = False
+
+    def _session_address(self) -> tuple[str, int] | None:
+        control = self._get(self._switch)
+        binding = self._session_watts
+        if binding is None or control is None or control.state != "on":
+            return None
+        attrs = control.attributes
+        cpid, port = attrs.get("devid"), attrs.get("conn_id")
+        available = getattr(self._hass.services, "has_service", None)
+        if (
+            not isinstance(cpid, str)
+            or not cpid
+            or cpid.strip() != cpid
+            or type(port) is not int
+            or port < 1
+            or not callable(available)
+            or not available("ocpp", "set_session_limit")
+            or binding.matches(cpid, port) is not True
+        ):
+            return None
+        return cpid, port
 
     def observe_status(self, state: str, previous: str | None = None) -> None:
         """Observe queued transitions even if the latest live state is newer."""
@@ -1378,8 +1462,6 @@ class OcppAdapter(Adapter):
         # Preparing can advance before or after the transaction arrives.
         # Preserve the epoch only on this forward status transition.
         connection: object = "preparing" if state == "preparing" else connected
-        if connected and self._identity == (session, generation, "preparing"):
-            self._identity = (session, generation, connected)
         # A conflicting pair must never collapse to the same identity as idle.
         if meta_conflict:
             connection = (
@@ -1467,7 +1549,25 @@ class OcppAdapter(Adapter):
         self._bound_targets = targets
         if session is not None and (meta_conflict or (connected and not bound)):
             connection = ("untrusted", connection)
-        context = self._context(session, generation, connection)
+        native_watts = None
+        address = None
+        if self._session_watts is not None:
+            address = self._session_address()
+            if bound and address and switch_tx == session and switch_gen == valid_gen:
+                native_watts = PowerRange(
+                    self._session_watts.minimum_w, self._session_watts.maximum_w, 1
+                )
+            # OCPP's current slider need not reflect an action's TxProfile.
+            current_bound = False
+        # A forward transition must keep the same transaction, generation and outlet.
+        if connection is True and self._identity == (
+            session,
+            generation,
+            "preparing",
+            address,
+        ):
+            self._identity = (session, generation, connection, address)
+        context = self._context(session, generation, connection, address)
         return self._reading(
             context,
             connected,
@@ -1488,6 +1588,7 @@ class OcppAdapter(Adapter):
             power_limit=power_num,
             power_limit_value=pwr_attrs.get("confirmed_power") if power_bound else None,
             power_adjustable=power_bound,
+            native_watts=native_watts,
             status_state=status,
             charger_generation=valid_gen,
             transaction_at=transaction_at,

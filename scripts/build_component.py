@@ -25,6 +25,9 @@ def _bundle(destination: Path | BytesIO) -> None:
         for name in (
             "__init__.py",
             "home_assistant.py",
+            "checks.py",
+            "directional.py",
+            "simulator.py",
             "model.py",
             "sources.py",
             "verify.py",

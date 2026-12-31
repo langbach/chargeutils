@@ -518,6 +518,7 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
     coord_mod.CoordinatorEntity = CoordinatorEntity  # type: ignore[attr-defined]
 
     class SensorDeviceClass(StrEnum):
+        ENUM = "enum"
         POWER = "power"
         CURRENT = "current"
 
@@ -873,7 +874,13 @@ def test_fresh_install_is_read_only_for_both_adapters(
         hass.config_entries.entries[ocpp_entry.entry_id] = ocpp_entry
         assert await component.async_setup_entry(hass, ocpp_entry)
         entities = _all_entities(hass, ocpp_entry)
-        assert set(entities) == {"connected", "charging", "power", "current_limit"}
+        assert set(entities) == {
+            "connected",
+            "charging_activity",
+            "charging",
+            "power",
+            "current_limit",
+        }
         assert not ocpp_entry.runtime_data.manual_configured
         assert not ocpp_entry.runtime_data.manual_armed
         assert not ocpp_entry.runtime_data.adapter.allow_manual
@@ -896,7 +903,13 @@ def test_fresh_install_is_read_only_for_both_adapters(
         hass.config_entries.entries[matter_entry.entry_id] = matter_entry
         assert await component.async_setup_entry(hass, matter_entry)
         mentities = _all_entities(hass, matter_entry)
-        assert set(mentities) == {"connected", "charging", "enabled", "current_limit"}
+        assert set(mentities) == {
+            "connected",
+            "charging_activity",
+            "charging",
+            "enabled",
+            "current_limit",
+        }
         assert not matter_entry.runtime_data.manual_configured
         assert not matter_entry.runtime_data.adapter.allow_manual
         assert not hass.services.calls
@@ -1014,7 +1027,7 @@ def test_options_flow_validation_and_per_outlet_isolation(
 
         # Outlet B stays strictly read-only.
         b_ents = _all_entities(hass, entry_b)
-        assert set(b_ents) == {"connected", "charging"}
+        assert set(b_ents) == {"connected", "charging_activity", "charging"}
         assert not entry_b.runtime_data.manual_configured
         assert not hass.services.calls
 
@@ -1167,7 +1180,13 @@ def test_ocpp_watt_manual_control_lifecycle_disabling_reload_and_restart(
         entry.options = {"manual_enabled": False}
         await hass.config_entries.async_reload(entry.entry_id)
         e_disabled = _all_entities(hass, entry)
-        assert set(e_disabled) == {"connected", "charging", "power", "current_limit"}
+        assert set(e_disabled) == {
+            "connected",
+            "charging_activity",
+            "charging",
+            "power",
+            "current_limit",
+        }
         assert not entry.runtime_data.manual_configured
 
         # 7. Simulated HA restart: fresh HA instance with persisted options + guard ON

@@ -4,11 +4,21 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import UnitOfElectricCurrent, UnitOfPower
 
 from . import OutletEntity
+from .activity import OutletActivity
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
+    if entry.data["backend"] == "simulator":
+        from .virtual import VirtualActivity, VirtualPower
+
+        async_add_entities(
+            [VirtualActivity(entry.runtime_data), VirtualPower(entry.runtime_data)]
+        )
+        return
     outlet = entry.runtime_data
-    entities = []
+    entities = [
+        OutletActivity(outlet, "charging_activity", outlet.spec.flags["charging"])
+    ]
     if "power" in outlet.sources:
         entities.append(ReportedPower(outlet, "power", "power"))
     for role, key in outlet.spec.currents.items():

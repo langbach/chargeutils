@@ -3,10 +3,11 @@
     "step": {
       "user": {
         "title": "Vælg ladeintegration",
-        "description": "Vælg den integration, der allerede forbinder din ladeboks med Home Assistant.",
+        "description": "Vælg en eksisterende ladeintegration eller et virtuelt udtag.",
         "menu_options": {
           "ocpp": "OCPP",
-          "matter": "Matter EVSE"
+          "matter": "Matter EVSE",
+          "simulator": "Simulator til op- og afladning"
         }
       },
       "ocpp": {
@@ -28,9 +29,14 @@
           "charging": "Opladning i gang",
           "supply": "Opladning tilladt",
           "session_current": "Bekræftet strømgrænse for sessionen",
+          "export_power": "Afladningseffekt på stikket (W eller kW)",
           "power": "Effekt på stikket (W eller kW)",
           "current_limit": "Strømgrænse (A eller mA)"
         }
+      },
+      "simulator": {
+        "title": "Tilføj virtuelt udtag",
+        "description": "Simuler op- og afladning uden en fysisk lader. Udtaget nulstilles ved genindlæsning."
       }
     },
     "error": {
@@ -54,6 +60,8 @@
           "manual_enabled": "Tillad styring af dette ladestik",
           "manual_guard": "Tilladelseskontakt (skal være tændt, før Chargeutils må styre)",
           "charge_control": "Kontakt, der starter og stopper opladning",
+          "session_min_w": "OCPP-handling, mindste effekt (W)",
+          "session_max_w": "OCPP-handling, højeste effekt (W)",
           "session_power": "Effektgrænse for den aktuelle opladning (W)",
           "power_limit": "Effektgrænse (W)",
           "profile_type": "Laderen modtager grænser i",
@@ -63,6 +71,8 @@
         "data_description": {
           "preparing_connected": "Slå til, hvis din lader kun melder dette, når kablet sidder i bilen. Det ændrer kun visningen.",
           "manual_guard": "Vælg en registreret til/fra-hjælper, binær sensor eller kontakt, som er uafhængig af laderen og Chargeutils. Når den slukker eller bliver utilgængelig, blokerer Chargeutils nye kommandoer. Det stopper ikke en igangværende opladning.",
+          "session_min_w": "Angiv begge grænser for at bruge ocpp.set_session_limit uden omregning. To nuller slår funktionen fra.",
+          "session_max_w": "Brug lokale grænser for stikket. Vælg W og ladekontakten. Lad feltet for en separat effektgrænse stå tomt.",
           "session_power": "Vælg ikke laderens samlede maksimum.",
           "profile_type": "W er watt, og A er ampere. Vælg unknown, hvis du ikke ved det.",
           "phases": "Vælg kun 1 eller 3, hvis bilen altid lader med det antal. Vælg ellers unknown.",
@@ -75,10 +85,12 @@
       "invalid_guard": "Vælg en aktiv, registreret input_boolean, binary_sensor eller switch, der er uafhængig af laderen og Chargeutils. Brug et nyt entitets-id ved udskiftning.",
       "invalid_source": "Vælg en aktiv entitet på enheden.",
       "invalid_profile": "Vælg W, A eller ukendt.",
+      "invalid_session_watts": "Vælg W og ladekontakten uden en separat effektenhed. Angiv positive grænser i stigende rækkefølge eller to nuller.",
       "invalid_phases": "Vælg 1, 3 eller ukendt."
     },
     "abort": {
-      "device_changed": "Kilden er ændret. Konfigurér stikket igen først."
+      "device_changed": "Kilden er ændret. Konfigurér stikket igen først.",
+      "simulation_only": "Brug simulatorhandlingerne til at ændre grænser og tilladelser."
     }
   },
   "entity": {
@@ -105,6 +117,17 @@
       },
       "last_request": {
         "name": "Seneste anmodning"
+      },
+      "charging_activity": {
+        "name": "Ladeaktivitet",
+        "state": {
+          "idle": "Hvile",
+          "charging": "Oplader",
+          "discharging": "Aflader"
+        }
+      },
+      "signed_power": {
+        "name": "Effekt til bilen"
       }
     },
     "switch": {
@@ -126,6 +149,62 @@
       },
       "current_limit_request": {
         "name": "Sæt strømgrænse (A)"
+      }
+    }
+  },
+  "services": {
+    "simulate_configure": {
+      "name": "Angiv simulatorens grænser",
+      "description": "Erstat begge effektgrænser og tillad eventuelt én start i hvile.",
+      "fields": {
+        "max_charge_w": {
+          "name": "Maksimal ladeeffekt"
+        },
+        "max_discharge_w": {
+          "name": "Maksimal afladeeffekt"
+        },
+        "start_allowed": {
+          "name": "Tillad én start"
+        },
+        "profile": {
+          "name": "Simuleret kapacitetsprofil"
+        },
+        "home_demand_w": {
+          "name": "Husets forbrug uden bilen"
+        }
+      }
+    },
+    "simulate_start": {
+      "name": "Start simuleret energioverførsel",
+      "description": "Start i den tilladte retning.",
+      "fields": {
+        "direction": {
+          "name": "Retning"
+        },
+        "target_w": {
+          "name": "Ønsket effekt"
+        }
+      }
+    },
+    "simulate_set_target": {
+      "name": "Skift simuleret effekt",
+      "description": "Reguler effekten i den aktive retning.",
+      "fields": {
+        "direction": {
+          "name": "Retning"
+        },
+        "target_w": {
+          "name": "Ønsket effekt"
+        }
+      }
+    },
+    "simulate_stop": {
+      "name": "Stop simuleret energioverførsel",
+      "description": "Afslut den simulerede session.",
+      "fields": {
+        "direction": {
+          "name": "Retning"
+        }
       }
     }
   }

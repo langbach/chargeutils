@@ -18,7 +18,7 @@ hand-over. Read the whole protocol and decide your own limits before you start.
   check runs again under the per-adapter lock, so disarming or withdrawing
   hand-over while a request waits stops the second request. Dispatch checks
   the live guard again after the synchronous `on_send` callback.
-- **Explicit Watt path (`W = A × phases × 230`).** On a W-only charger
+- **Legacy watt number path (`W = A × phases × 230`).** On a W-only charger
   (`profile_type="W"`), `request_current` is refused (zero service calls; a
   value in A is never sent) and the component omits the current-limit write
   entity. A selected watt source that disappears from the registry still
@@ -63,7 +63,7 @@ hand-over. Read the whole protocol and decide your own limits before you start.
 4. **Mapping and session target.** Know which unit your charger accepts. If it
    accepts power limits in **W only**, never send it a value in **A**. Never
    use the station maximum (`number.ocpp.<id>.maximum_current`,
-   `ChargePointMaxProfile`, `TxDefaultProfile`) as a session limit. The watt
+   `ChargePointMaxProfile`, `TxDefaultProfile`) as a session limit. The legacy watt
    path needs a session-scoped W `number` entity
    (`number.ocpp.<id>.session_power_limit`, `unit_of_measurement: W`,
    `transaction_id`, `charger_generation`, `confirmed_power`,
@@ -72,7 +72,7 @@ hand-over. Read the whole protocol and decide your own limits before you start.
    with that release. Keep `profile_type="W"` so the A path stays blocked.
 5. **Known phase count and profile type.** Set the fixed phase count (`1` or
    `3`) and the profile type in the outlet's Options before arming `Manual
-   control`. Leaving either as `unknown` blocks all W limits.
+   control` for the legacy watt number. The separate [native session action](home-assistant.md#native-ocpp-session-watts) requires W and local watt bounds, with no phase conversion. The number-based test below covers the legacy route only.
 6. **Limits of the installation.** Write down the highest current each phase
    may carry, from the installation and its protective devices. Decide how you
    will measure it. Chargeutils does not measure or protect the phases.

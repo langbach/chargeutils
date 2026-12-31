@@ -2,10 +2,22 @@
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from uuid import uuid4
 
 from .checks import blocked_by
+from .directional import (
+    ChargingActivity,
+    DirectionCapabilities,
+    EnergyDirection,
+    OutletPower,
+    PowerCapabilities,
+    PowerEnvelope,
+    PowerProfile,
+    PowerRequest,
+)
 from .model import (
     Action,
     Capabilities,
@@ -28,7 +40,30 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-class Simulator:
+class _Dispatch:
+    """Single-loop transport controls shared by simulated outlets."""
+
+    def __init__(
+        self, clock: Callable[[], datetime], reply_delay: float, reply: Outcome
+    ) -> None:
+        reply = Outcome(reply)
+        if reply_delay < 0 or reply is Outcome.NOT_SENT:
+            raise ValueError("Invalid simulated response")
+        self.clock = clock
+        self.reply_delay = reply_delay
+        self.reply = reply
+        self._gate = asyncio.Event()
+        self._gate.set()
+        self._lock = asyncio.Lock()
+
+    def pause(self) -> None:
+        self._gate.clear()
+
+    def resume(self) -> None:
+        self._gate.set()
+
+
+class Simulator(_Dispatch):
     """Synthetic AC charger. Profiles describe example capabilities, not wire protocols."""
 
     def __init__(
@@ -39,21 +74,13 @@ class Simulator:
         reply_delay: float = 0,
         reply: Outcome = Outcome.ACCEPTED,
     ) -> None:
-        reply = Outcome(reply)
-        if reply_delay < 0 or reply is Outcome.NOT_SENT:
-            raise ValueError("Invalid simulated response")
+        super().__init__(clock, reply_delay, reply)
         self.profile = Profile(profile)
-        self.clock = clock
-        self.reply_delay = reply_delay
-        self.reply = reply
         self.target = Target(f"sim-{profile}", "1")
         self._generation = 1
         self._enabled = True
         self._limit = 11040
         self._latest: dict[bool, int] = {}
-        self._gate = asyncio.Event()
-        self._gate.set()
-        self._lock = asyncio.Lock()
         self.sent: list[Command] = []
 
     @property
@@ -68,12 +95,6 @@ class Simulator:
         self._latest.clear()
         self._limit = 11040
         self._enabled = True
-
-    def pause(self) -> None:
-        self._gate.clear()
-
-    def resume(self) -> None:
-        self._gate.set()
 
     def _read(self) -> Snapshot:
         return Snapshot(
@@ -169,3 +190,170 @@ async def replay(sim: Simulator, *, reconnect: bool = False) -> tuple[Result, Re
     await asyncio.sleep(0)
     sim.resume()
     return await older, await newer
+
+
+@dataclass(frozen=True)
+class PowerResult:
+    request: PowerRequest
+    outcome: Outcome
+    sent_at: datetime | None = None
+    reason: Reason | None = None
+
+
+def _capabilities(minimum: int, maximum: int, step: int) -> DirectionCapabilities:
+    return DirectionCapabilities(
+        actions=frozenset({Action.START, Action.LIMIT, Action.STOP}),
+        guarded_send=True,
+        bounded_start=True,
+        min_power_w=minimum,
+        max_power_w=maximum,
+        power_step_w=step,
+    )
+
+
+_CLOSED = PowerEnvelope(max_charge_w=0, max_discharge_w=0)
+_CHARGE_ONLY = PowerCapabilities()
+
+
+class DirectionalSimulator(_Dispatch):
+    """One synthetic bidirectional outlet. Each send consumes a revision."""
+
+    def __init__(
+        self,
+        *,
+        capabilities: PowerCapabilities = _CHARGE_ONLY,
+        home_demand_w: int = 0,
+        clock: Callable[[], datetime] = utcnow,
+        reply_delay: float = 0,
+        reply: Outcome = Outcome.ACCEPTED,
+    ) -> None:
+        super().__init__(clock, reply_delay, reply)
+        self.target = Target("sim-bidirectional", "1")
+        self.sent: list[PowerRequest] = []
+        self._epoch = uuid4().hex
+        self._revision = 1
+        self._power = 0
+        self._envelope = _CLOSED
+        self._permission: EnergyDirection | None = None
+        self._latest = 0
+        self._capabilities = capabilities
+        self._home_demand_w = home_demand_w
+        self.read()  # Validate the initial assessment.
+
+    @property
+    def grid_w(self) -> int:
+        """Simulated connection point. Negative means export."""
+        return self._home_demand_w + self._power
+
+    def configure(
+        self,
+        envelope: PowerEnvelope,
+        *,
+        start_allowed: EnergyDirection | None = None,
+        capabilities: PowerCapabilities | None = None,
+        home_demand_w: int | None = None,
+    ) -> None:
+        """Replace policy atomically. Changing limits never actuates the outlet."""
+        if not isinstance(envelope, PowerEnvelope) or (
+            start_allowed is not None and not isinstance(start_allowed, EnergyDirection)
+        ):
+            raise ValueError("Invalid directional policy")
+        caps = self._capabilities if capabilities is None else capabilities
+        demand = self._home_demand_w if home_demand_w is None else home_demand_w
+        if (
+            not isinstance(caps, PowerCapabilities)
+            or type(demand) is not int
+            or demand < 0
+        ):
+            raise ValueError("Invalid simulation settings")
+        if self._power and (
+            caps != self._capabilities or demand != self._home_demand_w
+        ):
+            raise ValueError("Stop before changing the simulated installation or load")
+        if (
+            caps.effective is PowerProfile.G2V
+            and start_allowed is EnergyDirection.DISCHARGE
+        ):
+            raise ValueError("Charging-only profile")
+        self._capabilities = caps
+        self._home_demand_w = demand
+        self._revision += 1
+        self._envelope = envelope
+        self._permission = start_allowed if not self._power else None
+
+    def change_session(self) -> None:
+        """Reconnect idle, without inheriting limits or permission."""
+        self._epoch = uuid4().hex
+        self._power = 0
+        self.configure(_CLOSED)
+
+    def read(self) -> OutletPower:
+        now = self.clock()
+        activity = ChargingActivity.IDLE
+        if self._power > 0:
+            activity = ChargingActivity.CHARGING
+        elif self._power < 0:
+            activity = ChargingActivity.DISCHARGING
+        epoch = self._epoch
+        return OutletPower(
+            snapshot=Snapshot(
+                Context(self.target, epoch, epoch if self._power else None),
+                Capabilities(),
+                now,
+                connected=True,
+                enabled=bool(self._power),
+                charging=self._power > 0,
+                power_w=self._power,
+            ),
+            charging_activity=activity,
+            charge=_capabilities(1400, 11000, 100),
+            capabilities=self._capabilities,
+            home_demand_w=self._home_demand_w,
+            discharge=None
+            if self._capabilities.effective is PowerProfile.G2V
+            else _capabilities(400, 5000, 200),
+            start_allowed=self._permission,
+            envelope=self._envelope,
+            revision=self._revision,
+            expires_at=now.astimezone(UTC) + timedelta(seconds=60),
+        )
+
+    def validate(self, request: PowerRequest) -> Reason | None:
+        return self._check(request, self.read())
+
+    @staticmethod
+    def _check(request: PowerRequest, state: OutletPower) -> Reason | None:
+        return request.blocked_by(
+            state, now=state.snapshot.observed_at, max_age=timedelta(seconds=10)
+        )
+
+    async def apply(self, request: PowerRequest) -> PowerResult:
+        reason = self.validate(request)
+        if reason:
+            return PowerResult(request, Outcome.NOT_SENT, reason=reason)
+        self._latest += 1
+        ticket = self._latest
+        async with self._lock:
+            await self._gate.wait()
+            state = self.read()
+            now = state.snapshot.observed_at
+            reason = self._check(request, state)
+            if reason or ticket != self._latest:
+                return PowerResult(
+                    request, Outcome.NOT_SENT, reason=reason or Reason.SUPERSEDED
+                )
+            self.sent.append(request)
+            self._revision += 1
+            self._permission = None
+            reply = self.reply
+            if reply is not Outcome.REJECTED:
+                if request.requested_action in (Action.START, Action.STOP):
+                    self._epoch = uuid4().hex
+                magnitude = request.target_w or 0
+                self._power = (
+                    magnitude
+                    if request.direction is EnergyDirection.CHARGE
+                    else -magnitude
+                )
+            await asyncio.sleep(self.reply_delay)
+            return PowerResult(request, reply, sent_at=now)

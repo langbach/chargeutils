@@ -51,7 +51,7 @@ an adapter invalidates earlier contexts.
 
 | Role | OCPP | Matter EVSE |
 | --- | --- | --- |
-| Vehicle and charging state | Connector status. Suspended means connected and idle. Preparing alone cannot prove connection. | Plug and charging binary sensors |
+| Vehicle and charging state | Connector status. Suspended means connected without a positive charging flag. Preparing alone cannot prove connection. | Plug and charging binary sensors |
 | Permission | Unknown. A transaction control switch does not establish permission. | Supply enabled binary sensor |
 | Current | Confirmed session value with transaction ID and charger generation | User maximum current sensor, or an explicitly mapped writable number if available |
 | Session identity | Reported transaction ID and observed generation | No inferred transaction ID. Plug transitions change the local context. |
@@ -64,6 +64,31 @@ current context and no later than the read. If both attributes are present,
 they must describe the same instant. An invalid or conflicting timestamp
 leaves the measurement time unknown. HA state updates cannot date the sample.
 Only a measurement taken after dispatch can show the effect of a command.
+
+## Physical outlet activity
+
+Use the read-only HA enum `charging_activity` for direction. The existing
+`charging` binary sensor retains its original source flag and entity ID.
+Do not infer idle from that flag being off or use it to override the enum.
+
+- A disconnected outlet with no contrary evidence is `idle`. With a car
+  connected, zero import and zero export together establish idle.
+- A positive charging flag or positive import indicates `charging` when
+  consistent with the other observations. Matter has no dedicated export
+  signal in this mapping. Its charging flag being off while plugged in
+  leaves the direction unknown.
+- Positive OCPP Power.Active.Export on the same connector establishes
+  `discharging` in the absence of contradictory charging or import evidence.
+  Enable the export source before adding the outlet. Existing entries keep
+  their saved source bindings. Negative import values are not export evidence.
+- Missing or conflicting evidence yields `unknown`. Loss of the primary
+  source or required charging signal yields `unavailable`. Meter values
+  before the latest connector status change are discarded. Meters expire
+  after 60 seconds using an offset-aware `source_timestamp` or, for display
+  only, HA's last value change. Explicitly timestamped status flags also
+  expire. Untimestamped flags represent the current HA state.
+
+These observations never enable start, discharge or automatic control.
 
 ## Manual service calls
 
@@ -97,7 +122,7 @@ async def request_ten_amps(adapter):
   profile declaration. The display unit alone cannot enable current writes.
   Missing, conflicting or W-only profiles block current writes.
 - `request_power(context, ceiling_w)` and `request_power_for_amps(context, amps)`
-  provide an explicit W path (`W = A × phases × 230`) that floors to whole-amp
+  on the legacy number path use nominal `W = A × phases × 230` and floor to whole-amp
   steps without ever exceeding the requested ceiling. OCPP requires a session
   W number with explicit `TxProfile` metadata. Matter has no OCPP profile
   metadata. Only map a Matter number if you have independently verified its
@@ -119,6 +144,38 @@ async def request_ten_amps(adapter):
   The common `Charger.apply` path always returns `NOT_SENT`. Automated watt
   budgets require a backend capable of checking the session, revision and
   deadline at actual transmission.
+
+### Native OCPP session watts
+
+For installations with [ocpp.set_session_limit](https://github.com/lbbrhzn/ocpp/pull/2367),
+the existing power request number can send an exact positive integer watt
+limit to the current transaction. The option is off by default.
+
+1. Select the matching OCPP Charge Control switch, the independent permission
+   switch and profile W. Leave the session power number unbound.
+2. Enter both local watt bounds in the outlet options. Use the supported range
+   for this installation. Two zeros disable this route. Never use a station
+   maximum as a session entity. A previously saved power number prevents
+   switching to this route even when temporarily unavailable.
+3. The normal manual control and handover checks still apply. The adapter
+   requires the registered switch to report an active transaction and generation.
+   Missing service, mismatched address, unsupported units or an out-of-range
+   target cannot trigger a fallback. No start, pause or automatic retry is made.
+
+The Python equivalent is `OcppAdapter(..., profile_type="W",
+session_watts=SessionWatts(min_w, max_w, matches))`. The caller must check
+the reported charger name and connector against an independent binding in
+`matches(name, connector)`. Call `request_power(context, watts)`. Only
+`devid`, `conn_id` and `limit_watts` go to the OCPP action. The caller
+owns any conversion from amps, using local voltage, phase count and limits.
+The amp conversion helper is disabled on this route.
+
+HA service completion does not confirm the car's power draw. The OCPP
+current slider can retain an earlier value and is excluded as evidence for
+this route. Check the transaction schedule and independent meter readings.
+The action selects its transaction at service handling time. A change between
+the final CU check and service handling can still redirect a request. CU
+does not enable unattended control.
 
 ### Mapping limits
 
