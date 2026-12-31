@@ -584,6 +584,7 @@ class Adapter:
         self._start_sequence = 0
         self._start_evidence: StartEvidence | None = None
         self._resume_from: Reading | None = None
+        self._resume_address: tuple[str, int, int] | None = None
         self._cable_epoch: str | None = None
         self._future: dict[str, datetime] = {}
         self._connection_epoch: str | None = None
@@ -599,6 +600,7 @@ class Adapter:
         armed = enabled is True and self._live_guard() is not None
         if self._manual != armed:
             self._permission_epoch += 1
+            self._resume_from = None
         self._manual = armed
 
     @property
@@ -907,6 +909,7 @@ class Adapter:
         )
         if since != self._guard_since:
             self._permission_epoch += 1
+            self._resume_from = None
             self._guard_since = since
             self._manual = False
         return since
@@ -976,8 +979,16 @@ class Adapter:
     def _start_address(self) -> tuple[str, int, int] | None:
         """Read a one-shot address from the bound switch, never from the caller."""
         switch = self._get(self._switch)
-        if not switch or switch.state != "off":
+        if (
+            not switch
+            or switch.state != "off"
+            or switch.attributes.get("transaction_id", False) is not None
+        ):
             return None
+        return self._outlet_address(switch)
+
+    @staticmethod
+    def _outlet_address(switch: State) -> tuple[str, int, int] | None:
         attrs = switch.attributes
         cpid, port, generation = (
             attrs.get("devid"),
@@ -985,8 +996,7 @@ class Adapter:
             attrs.get("charger_generation"),
         )
         if (
-            attrs.get("transaction_id", False) is not None
-            or not isinstance(cpid, str)
+            not isinstance(cpid, str)
             or not cpid
             or cpid.strip() != cpid
             or type(port) is not int
@@ -996,6 +1006,10 @@ class Adapter:
         ):
             return None
         return cpid, port, generation
+
+    def owns_resume(self, before: Reading) -> bool:
+        """Only the same uninterrupted handover can reuse a controlled stop."""
+        return self._resume_from is before
 
     @property
     def start_evidence(self) -> StartEvidence | None:
@@ -1120,6 +1134,17 @@ class Adapter:
             if permission != self._permission():
                 # Manual control was disabled or the outlet was not handed over.
                 return Handoff.NOT_SENT
+            if (
+                starting
+                and resume_from is not None
+                and (
+                    self._start_address() != address or address != self._resume_address
+                )
+            ):
+                # The queued destination disappeared or changed. A restored
+                # address alone cannot prove this is still the same plug-in.
+                self._resume_from = None
+                return Handoff.NOT_SENT
             reading = self.read()
             # A request queued before another start cannot outlive its reservation.
             if starting and self._start_sequence != sequence:
@@ -1190,6 +1215,10 @@ class Adapter:
                 return Handoff.NOT_SENT
             if action is Action.STOP:
                 self._resume_from = resume_from
+                control = self._get(self._switch)
+                self._resume_address = (
+                    self._outlet_address(control) if control else None
+                )
                 self._start_evidence = None
             if starting:
                 self._start_evidence = StartEvidence.IDLE

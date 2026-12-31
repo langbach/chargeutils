@@ -948,3 +948,79 @@ def test_lower_ceiling_on_stop_deadline_is_still_sent(ceiling: int) -> None:
     outlet.control.set_ceiling(ceiling)
     assert outlet.tick(60).reason is BlockReason.SESSION_DID_NOT_END
     assert outlet.calls[-1] == limit(ceiling // 1000)
+
+
+@pytest.mark.parametrize(
+    "event", ["address_loss", "withdraw", "replug", "zero", "transient"]
+)
+def test_resume_retry_after_queued_refusal(event: str) -> None:
+    outlet = Outlet()
+    outlet.resume_to("ended")
+    outlet.calls.clear()
+    attrs = outlet.ha.states[SWITCH].attributes
+
+    async def run() -> None:
+        if event == "transient":
+            # Never entered the queue. The original connector is still present.
+            del attrs["devid"]
+        async with outlet.adapter._lock:
+            pending = asyncio.create_task(outlet.control.step())
+            await asyncio.sleep(0)
+            if event == "address_loss":
+                del attrs["devid"]
+            elif event == "replug":
+                outlet.adapter.record_disconnect()
+            elif event == "withdraw":
+                outlet.adapter.set_manual(False)
+                outlet.adapter.set_manual(True)
+            elif event == "zero":
+                outlet.control.set_ceiling(0)
+        view = await pending
+        assert not outlet.calls
+        attrs["devid"] = "garage"
+        start = outlet.now
+        for seconds in (29, 30, 31):
+            outlet.now = start + timedelta(seconds=seconds)
+            if seconds == 31 and event in ("replug", "address_loss"):
+                outlet.adapter.observe_status("Available")
+                publish(outlet.ha, "Preparing", None)
+            await outlet.control.step()
+            assert outlet.calls == (
+                [START] if event == "transient" and seconds >= 30 else []
+            )
+        if event in ("address_loss", "withdraw", "replug"):
+            assert view.reason is BlockReason.RESUME_INVALIDATED
+            assert outlet.holds[-1] is None
+
+    asyncio.run(run())
+
+
+def test_retry_cannot_change_connector() -> None:
+    outlet = Outlet()
+    outlet.resume_to("retry")
+    outlet.ha.states[SWITCH].attributes["conn_id"] = 2
+    assert outlet.tick(30).reason is BlockReason.RESUME_INVALIDATED
+    outlet.ha.states[SWITCH].attributes["conn_id"] = 1
+    outlet.tick(90)
+    assert outlet.calls[-1] == STOP
+
+
+def test_replug_during_late_start_reply_cancels_further_starts() -> None:
+    outlet = Outlet()
+    outlet.resume_to("ended")
+    outlet.calls.clear()
+
+    async def run() -> None:
+        outlet.ha.services.gate.clear()
+        pending = asyncio.create_task(outlet.control.step())
+        await asyncio.sleep(0)
+        assert outlet.calls == [START]
+        outlet.adapter.observe_status("Available")
+        publish(outlet.ha, "Preparing", None)
+        outlet.ha.services.gate.set()
+        await pending
+
+    asyncio.run(run())
+    outlet.tick(90)
+    assert outlet.calls == [START]
+    assert outlet.holds[-1] is None
