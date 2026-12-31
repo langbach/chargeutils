@@ -1,5 +1,5 @@
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -284,7 +284,6 @@ def test_each_boundary_can_restrict_and_invalidate_a_start() -> None:
 
 
 def test_clock_change_preserves_sixty_second_lifetime() -> None:
-    from datetime import timedelta
     from zoneinfo import ZoneInfo
 
     zone = ZoneInfo("Europe/Copenhagen")
@@ -299,3 +298,115 @@ def test_clock_change_preserves_sixty_second_lifetime() -> None:
     assert sim.validate(start) is None
     now = now.replace(second=30)
     assert sim.validate(start) is Reason.EXPIRED
+
+
+def test_another_outlet_or_recreated_simulator_cannot_inherit_a_start() -> None:
+    original = DirectionalSimulator()
+    other = DirectionalSimulator()
+    for sim in (original, other):
+        sim.configure(LIMITS, start_allowed=IN)
+    queued = original.read().start(direction=IN, target_w=4000)
+    assert queued.revision == other.read().revision
+    result = asyncio.run(other.apply(queued))
+    assert result.outcome is Outcome.NOT_SENT
+    assert result.reason is Reason.STALE_CONTEXT
+    assert not other.sent
+    assert asyncio.run(original.apply(queued)).outcome is Outcome.ACCEPTED
+
+
+@pytest.mark.parametrize("direction", [IN, OUT])
+@pytest.mark.parametrize("event", ["replug", "withdraw", "zero", "lower"])
+def test_queued_start_and_later_replays(direction: EnergyDirection, event: str) -> None:
+    async def run() -> None:
+        begin = now = datetime(2026, 1, 1, tzinfo=UTC)
+        backend = DirectionalSimulator(
+            clock=lambda: now, capabilities=BIDIRECTIONAL, home_demand_w=2000
+        )
+        backend.configure(LIMITS, start_allowed=direction)
+        # Keep the caller's observation frozen across the backend change.
+        observed = backend.read()
+        intent = observed.start(direction=direction, target_w=2000)
+        backend.pause()
+        pending = asyncio.create_task(backend.apply(intent))
+        await asyncio.sleep(0)
+        expected = Reason.SUPERSEDED
+        if event == "replug":
+            backend.change_session()
+            backend.configure(LIMITS, start_allowed=direction)
+            expected = Reason.STALE_CONTEXT
+        elif event == "withdraw":
+            backend.configure(LIMITS)
+        elif event == "zero":
+            backend.configure(ZERO, start_allowed=direction)
+        else:
+            backend.configure(
+                PowerEnvelope(max_charge_w=1600, max_discharge_w=1600),
+                start_allowed=direction,
+            )
+        backend.resume()
+        result = await pending
+        for second in (0, 29, 30, 31):
+            now = begin + timedelta(seconds=second)
+            if second:
+                result = await backend.apply(intent)
+            assert result.outcome is Outcome.NOT_SENT
+            assert result.reason is expected
+            assert result.sent_at is None
+            assert not backend.sent
+        if event != "replug":
+            refused = backend.read().start(direction=direction, target_w=2000)
+            assert (await backend.apply(refused)).reason is (
+                Reason.UNGUARDED if event == "withdraw" else Reason.OUT_OF_RANGE
+            )
+            backend.configure(LIMITS, start_allowed=direction)
+        assert not backend.sent
+        fresh = backend.read().start(direction=direction, target_w=1600)
+        assert (await backend.apply(fresh)).outcome is Outcome.ACCEPTED
+        assert backend.sent == [fresh]
+        assert backend.read().snapshot.power_w == (1600 if direction is IN else -1600)
+
+    asyncio.run(run())
+
+
+def test_late_start_reply_cannot_restore_an_old_connection() -> None:
+    async def run() -> None:
+        sim = DirectionalSimulator()
+        sim.configure(LIMITS, start_allowed=IN)
+        start = sim.read().start(direction=IN, target_w=4000)
+        pending = asyncio.create_task(sim.apply(start))
+        # The transport yields after accepting a command, before returning its reply.
+        await asyncio.sleep(0)
+        assert sim.sent == [start] and not pending.done()
+        sim.change_session()
+        sim.configure(LIMITS)
+        replacement = sim.read()
+        reply = await pending
+        assert reply.outcome is Outcome.ACCEPTED and reply.request == start
+        assert replacement.snapshot.context == sim.read().snapshot.context
+        assert sim.read().charging_activity is ChargingActivity.IDLE
+        assert sim.read().start_allowed is None
+        assert (await sim.apply(start)).reason is Reason.STALE_CONTEXT
+        assert sim.sent == [start]
+
+    asyncio.run(run())
+
+
+def test_refused_first_start_requires_new_permission_on_same_connection() -> None:
+    async def run() -> None:
+        sim = DirectionalSimulator(reply=Outcome.REJECTED)
+        sim.configure(LIMITS, start_allowed=IN)
+        first = sim.read().start(direction=IN, target_w=2000)
+        assert (await sim.apply(first)).outcome is Outcome.REJECTED
+        sim.reply = Outcome.ACCEPTED
+        assert (await sim.apply(first)).reason is Reason.SUPERSEDED
+        assert (
+            sim.validate(sim.read().start(direction=IN, target_w=2000))
+            is Reason.UNGUARDED
+        )
+        sim.configure(LIMITS, start_allowed=IN)
+        retry = sim.read().start(direction=IN, target_w=2000)
+        assert retry.context == first.context
+        assert (await sim.apply(retry)).outcome is Outcome.ACCEPTED
+        assert sim.sent == [first, retry]
+
+    asyncio.run(run())

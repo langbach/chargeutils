@@ -10,12 +10,22 @@ from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = {
+    "simulator": ["directional_simulator"],
     "checks": ["contract"],
     "directional": ["directional", "directional_simulator"],
     "home_assistant": ["dispatch_safety", "manual_guard", "watt_path", "session_watts"],
 }
 # Exact anchors deliberately fail on drift. Review the fault when moving a guard.
 FAULTS = {
+    "simulator": [
+        ("shared outlet identity", "epoch = self._epoch", 'epoch = "shared"'),
+        (
+            "skip queued recheck",
+            "reason = self._check(request, state)",
+            "reason = None",
+        ),
+        ("retain permission after send", "self._permission = None", "pass"),
+    ],
     "checks": [
         ("unguarded proposal", "if not state.capabilities.guarded_send:", "if False:"),
         ("stale epoch", "if command.context != current.context:", "if False:"),
