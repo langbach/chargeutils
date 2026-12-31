@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from uuid import uuid4
 
 from .checks import blocked_by
 from .directional import (
@@ -229,7 +230,7 @@ class DirectionalSimulator(_Dispatch):
         super().__init__(clock, reply_delay, reply)
         self.target = Target("sim-bidirectional", "1")
         self.sent: list[PowerRequest] = []
-        self._epoch = 1
+        self._epoch = uuid4().hex
         self._revision = 1
         self._power = 0
         self._envelope = _CLOSED
@@ -282,7 +283,7 @@ class DirectionalSimulator(_Dispatch):
 
     def change_session(self) -> None:
         """Reconnect idle, without inheriting limits or permission."""
-        self._epoch += 1
+        self._epoch = uuid4().hex
         self._power = 0
         self.configure(_CLOSED)
 
@@ -293,7 +294,7 @@ class DirectionalSimulator(_Dispatch):
             activity = ChargingActivity.CHARGING
         elif self._power < 0:
             activity = ChargingActivity.DISCHARGING
-        epoch = str(self._epoch)
+        epoch = self._epoch
         return OutletPower(
             snapshot=Snapshot(
                 Context(self.target, epoch, epoch if self._power else None),
@@ -347,7 +348,7 @@ class DirectionalSimulator(_Dispatch):
             reply = self.reply
             if reply is not Outcome.REJECTED:
                 if request.requested_action in (Action.START, Action.STOP):
-                    self._epoch += 1
+                    self._epoch = uuid4().hex
                 magnitude = request.target_w or 0
                 self._power = (
                     magnitude

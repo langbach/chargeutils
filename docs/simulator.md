@@ -96,6 +96,27 @@ a rejected send. An unknown reply simulates a lost response after execution.
 Read the outlet again to see what happened. Dispatch pause and resume only
 control the test queue.
 
+### First starts and loss of continuity
+
+A positive ceiling alone never starts a car. While idle, withdraw a pending
+start on user cancellation with `sim.configure(envelope)` (omit
+`start_allowed`). This changes the revision even if the ceiling stays the
+same. For an active transfer, explicitly request a stop for its session.
+
+Each simulator instance and each connection transition receives a fresh
+opaque epoch. Replaying a request from another instance or connection
+returns `stale_context`. Changed policy returns `superseded`. Neither sends
+a start. Keep the original request when checking whether it remains valid.
+Rebuilding it from the latest state would apply the old intent to a new car.
+After a rejection, a new start requires a fresh decision and permission.
+A late reply describes only the original request.
+
+The directional simulator checks connection identity at the final send.
+A real adapter that can miss a cable change needs the backend to compare
+the expected connection at dispatch and reject mismatches atomically.
+A matching connector number and a timer cannot establish continuity.
+The simulator does not enable automatic retries or physical starts.
+
 ## Compare two capability profiles
 
 The initial state is a charging car drawing 11,040 W. Both profiles accept
