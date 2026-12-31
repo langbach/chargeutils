@@ -1679,3 +1679,24 @@ async def test_flow_evidence(hass, status, import_w, export_w, expected):
     hass.states.async_set("sensor.export", export_w, attrs)
     await hass.async_block_till_done()
     assert view(hass, entry)["charging_activity"] == expected
+
+
+async def test_disconnected_activity_recovers_without_meter_update(hass):
+    from datetime import UTC, datetime, timedelta
+
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    entry = await activity_entry(hass, status="Charging")
+    unit = {"unit_of_measurement": "W"}
+    hass.states.async_set("sensor.power", "7000", unit)
+    await hass.async_block_till_done()
+    assert view(hass, entry)["charging_activity"] == "charging"
+    hass.states.async_set("sensor.status", "Available")
+    await hass.async_block_till_done()
+    assert view(hass, entry)["charging_activity"] == "idle"
+    hass.states.async_set("sensor.power", "5000", unit)
+    await hass.async_block_till_done()
+    assert view(hass, entry)["charging_activity"] == "unknown"
+    async_fire_time_changed(hass, datetime.now(UTC) + timedelta(seconds=62))
+    await hass.async_block_till_done()
+    assert view(hass, entry)["charging_activity"] == "idle"

@@ -53,18 +53,19 @@ class OutletActivity(OutletEntity, SensorEntity):
         self.async_write_ha_state()
 
     @callback
-    def _expire(self, _now):
+    def _expire(self, now):
         self._cancel = None
-        self._attr_native_value = None
+        self._refresh(max(now, self._deadline))
         self.async_write_ha_state()
 
-    def _refresh(self):
+    def _refresh(self, now=None):
         self._cancel_timer()
         self._attr_native_value = None
         outlet = self.coordinator
         if not self.available or outlet.data.transaction_conflict:
             return
-        now = datetime.now(UTC)
+        now = now or datetime.now(UTC)
+        snapshot = outlet.data.snapshot
         primary = outlet.spec.primary
         anchor = self.hass.states.get(outlet.ids[primary])
         deadlines = []
@@ -91,16 +92,16 @@ class OutletActivity(OutletEntity, SensorEntity):
                 except (TypeError, ValueError):
                     return
             if meter or "source_timestamp" in attrs:
-                if (
-                    stamp.utcoffset() is None
-                    or not timedelta(0) <= now - stamp < MAX_AGE
-                ):
+                if stamp.utcoffset() is None or stamp > now:
+                    return
+                if now - stamp >= MAX_AGE or (meter and stamp < anchor.last_changed):
+                    # An old reading cannot contradict a confirmed disconnect.
+                    if meter and snapshot.connected is False:
+                        continue
                     return
                 deadlines.append(stamp + MAX_AGE)
             if meter:
-                if stamp < anchor.last_changed or attrs.get(
-                    "unit_of_measurement"
-                ) not in ("W", "kW"):
+                if attrs.get("unit_of_measurement") not in ("W", "kW"):
                     return
                 try:
                     value = Decimal(state.state)
@@ -109,9 +110,9 @@ class OutletActivity(OutletEntity, SensorEntity):
                 if not value.is_finite() or value < 0:
                     return
                 meters[role] = value > 0
-        snapshot = outlet.data.snapshot
         self._attr_native_value = _flow(snapshot.connected, snapshot.charging, meters)
-        if deadlines and self._attr_native_value is not None:
+        if deadlines:
+            self._deadline = min(deadlines)
             self._cancel = async_call_later(
-                self.hass, (min(deadlines) - now).total_seconds(), self._expire
+                self.hass, (self._deadline - now).total_seconds(), self._expire
             )
