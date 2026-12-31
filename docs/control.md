@@ -70,6 +70,24 @@ Matter checks when the plug last changed. Forward queued connector changes to
 hold. Forward events even while a service call is pending. A polling client
 can miss a cable change or an entire session between readings.
 
+## Connection identity during a retry
+
+A controlled stop binds a later resume to its charger, connector, generation,
+cable continuity and uninterrupted permission. Losing the destination after
+queueing or revoking permission invalidates the old attempt. Re-arming or
+restoring the address cannot revive it. The controller discards the hold
+and reports `resume_invalidated` when it detects the loss at dispatch.
+A temporary refusal before queueing may retry after 30 seconds if all
+identity and permission checks still pass.
+
+Forward a backend disconnect immediately with `record_disconnect()` even
+if the HA status is delayed. Nothing in an unchanged HA snapshot can
+distinguish a hidden cable swap at the same address. A backend must compare
+the expected plug-in identity atomically when sending to guarantee that
+the command cannot reach a replacement car. Standard HA service calls
+cannot provide this guarantee. Keep automatic retries off real hardware
+without that protection. A late reply cannot retract a start already sent.
+
 ## Resume and failure handling
 
 - An OCPP session number must offer zero for a hold. An ordinary positive

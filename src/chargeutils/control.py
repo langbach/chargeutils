@@ -44,6 +44,7 @@ class BlockReason(StrEnum):
     SESSION_DID_NOT_END = "session_did_not_end"
     START_REFUSED = "start_refused"
     START_UNKNOWN = "start_unknown"
+    RESUME_INVALIDATED = "resume_invalidated"
 
 
 @dataclass(frozen=True)
@@ -441,6 +442,11 @@ class OutletControl:
         )
         restart.attempts += 1
         if result is Handoff.NOT_SENT:
+            if not self._adapter.owns_resume(before):
+                self._drop_hold()
+                if self._adapter.start_evidence is StartEvidence.SESSION:
+                    return ControlState.WAITING
+                return self._block(BlockReason.RESUME_INVALIDATED)
             restart.retry_at = now + self._settings.start_retry
             if restart.attempts >= self._settings.start_attempts:
                 return self._block(BlockReason.START_REFUSED)
