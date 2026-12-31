@@ -21,6 +21,11 @@ def test_match_only_the_selected_connector(prefix: str) -> None:
     limit = Entry("ocpp", "number", f"number.{prefix}.session_current_limit")
     assert matches(anchor, "status", anchor)
     assert matches(limit, "session_current", anchor)
+    export = Entry("ocpp", "sensor", f"{prefix}.power_active_export.sensor")
+    assert matches(export, "export_power", anchor)
+    assert not matches(export, "power", anchor)
+    other = replace(export, unique_id="ocpp.other.conn2.power_active_export.sensor")
+    assert not matches(other, "export_power", anchor)
     for wrong in (
         "number.ocpp.garage.maximum_current",
         "number.ocpp.garage.conn1.session_current_limit",

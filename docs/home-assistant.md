@@ -51,7 +51,7 @@ an adapter invalidates earlier contexts.
 
 | Role | OCPP | Matter EVSE |
 | --- | --- | --- |
-| Vehicle and charging state | Connector status. Suspended means connected and idle. Preparing alone cannot prove connection. | Plug and charging binary sensors |
+| Vehicle and charging state | Connector status. Suspended means connected without a positive charging flag. Preparing alone cannot prove connection. | Plug and charging binary sensors |
 | Permission | Unknown. A transaction control switch does not establish permission. | Supply enabled binary sensor |
 | Current | Confirmed session value with transaction ID and charger generation | User maximum current sensor, or an explicitly mapped writable number if available |
 | Session identity | Reported transaction ID and observed generation | No inferred transaction ID. Plug transitions change the local context. |
@@ -63,6 +63,31 @@ attribute with a UTC offset, observed since the adapter established its current
 context and no later than the read. This is an optional convention for a
 host-provided sensor. Most standard sensors lack it. HA state update times
 cannot establish the age of the underlying sample.
+
+## Physical outlet activity
+
+Use the read-only HA enum `charging_activity` for direction. The existing
+`charging` binary sensor retains its original source flag and entity ID.
+Do not infer idle from that flag being off or use it to override the enum.
+
+- A disconnected outlet with no contrary evidence is `idle`. With a car
+  connected, zero import and zero export together establish idle.
+- A positive charging flag or positive import indicates `charging` when
+  consistent with the other observations. Matter has no dedicated export
+  signal in this mapping. Its charging flag being off while plugged in
+  leaves the direction unknown.
+- Positive OCPP Power.Active.Export on the same connector establishes
+  `discharging` in the absence of contradictory charging or import evidence.
+  Enable the export source before adding the outlet. Existing entries keep
+  their saved source bindings. Negative import values are not export evidence.
+- Missing or conflicting evidence yields `unknown`. Loss of the primary
+  source or required charging signal yields `unavailable`. Meter values
+  before the latest connector status change are discarded. Meters expire
+  after 60 seconds using an offset-aware `source_timestamp` or, for display
+  only, HA's last value change. Explicitly timestamped status flags also
+  expire. Untimestamped flags represent the current HA state.
+
+These observations never enable start, discharge or automatic control.
 
 ## Manual service calls
 

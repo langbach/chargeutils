@@ -405,7 +405,8 @@ class Outlet(DataUpdateCoordinator):
                     **{
                         k: v
                         for k, v in ids.items()
-                        if k in self.all_sources or k == "session_power"
+                        if k != "export_power"
+                        and (k in self.all_sources or k == "session_power")
                     },
                 )
             elif {"supply", "charging"} <= ids.keys():

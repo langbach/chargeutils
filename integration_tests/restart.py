@@ -74,11 +74,13 @@ async def run(path, first):
             assert virtual.state is config_entries.ConfigEntryState.LOADED
         await hass.async_block_till_done()
         sensors = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
-        assert len(sensors) == 2
+        assert len(sensors) == 3
         assert all(hass.states.get(x.entity_id).state == "unavailable" for x in sensors)
         hass.states.async_set("sensor.garage", "Charging")
         await hass.async_block_till_done()
-        assert all(hass.states.get(x.entity_id).state == "on" for x in sensors)
+        assert {
+            x.translation_key: hass.states.get(x.entity_id).state for x in sensors
+        } == {"connected": "on", "charging": "on", "charging_activity": "charging"}
         simulated = {
             item.translation_key: item.entity_id
             for item in er.async_entries_for_config_entry(
