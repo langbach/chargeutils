@@ -29,7 +29,7 @@ zero and out-of-range values so the caller can decide how to proceed. No new pro
 | power_w | Signed active power at the target. Import is positive. |
 | current_limit_ma | Reported current limit in milliamps. Reading it grants no write access. |
 | min_power_w / max_power_w | Known feasible bounds for a positive import limit in whole watts. |
-| power_step_w | Positive integer step from zero in watts, when known. |
+| power_step_w | Whole watt step when known. Mapped numbers use their native origin. |
 | observed_at | Time of the observation at source, with UTC offset. |
 
 A reported current limit can have different meanings. The optional
@@ -50,6 +50,82 @@ alone returns an empty action set. An adapter exposing amps must know the
 phase configuration, voltage and supported steps before it can offer a watt
 limit that respects the ceiling. Decline an unsupported conversion. Never
 round up past a budget.
+
+## Existing Home Assistant entities
+
+The `entities` backend binds one outlet. Only the connection source is
+required. A binary sensor supplies a boolean. For a status sensor, the user
+lists the exact states that mean connected and, separately, charging. A
+known state outside a list means false. A switch or binary sensor can
+report charging permission. The inversion setting applies to both the
+permission reading and the enable switch.
+
+Each role has its own maximum age in seconds (default 900). Use HA's
+`last_reported`, falling back to `last_updated`. Missing, undated, future,
+restored, unknown, unavailable and expired inputs give unknown readings.
+HA refreshes the display at expiry even without a state change. A report
+time dates the HA state. It cannot date an independent meter sample.
+
+The optional read role `limit` produces one reported maximum in whole mA or
+W. The configured unit applies only when the source omits the unit. A site
+maximum has `outlet=None`. Only an outlet maximum in A can populate
+`Snapshot.current_limit_ma`. Display conversion preserves scope. Separate
+meters supply `reported_power_w` and `reported_energy_kwh`. The composite
+snapshot leaves `power_w` unknown. The observation window can compare a
+meter sample with the sent ceiling when it has a fresh source timestamp.
+
+### Optional controls
+
+- `charge_control` adds start and stop. These enable and disable permission.
+  It may be the same switch as `enabled`.
+- `limit_control` adds limit and clear. The flow and adapter require explicit
+  `control_scope="outlet"`. A site reading can coexist with a different
+  writable outlet number. A site number cannot occupy both roles.
+- `active_phases` reports the number of phases. `phase_control` advertises
+  `phase_counts=(1, 3)` and allows an explicit `request_phases`. Map each
+  count to a number, a select option or the on/off state of a switch. When
+  both roles share the entity the mapping also decodes its state.
+  A separate switch or select uses the same labels. A separate numeric
+  sensor or number reports the count directly. An unmapped mode such as
+  automatic gives no count. A budget never switches phases.
+
+The control number supplies its own unit (A or W), min, max and step.
+`EntityCapabilities.current` uses mA and `.power` uses whole W. The reading
+exposes the same ranges as `adjustable_current` and `adjustable_power`.
+The watt fields also describe an amp range when conversion is possible.
+For mapped numbers the step starts at the native minimum. Reject a request
+outside the range before rounding down. Clear requests the highest legal
+step on this number. It can raise the limit. No site setting changes.
+
+For an amp number, a watt ceiling requires the user's voltage per phase
+and either a fresh phase count or a fixed count. At 230 V on three phases,
+7 kW allows 10 A with a 1 A step (6.9 kW). With an unknown phase count the
+same request is unsupported. Direct amp requests and native W numbers do
+not require conversion.
+
+### Dispatch and confirmation
+
+In Python the state-only constructor stays read-only. Writing requires a
+service registry, an independent live hand-over entity and manual arming.
+HA provides the registry only after the user opts in. Loss of hand-over
+or reload revokes arming. A request requires a connected vehicle and a
+fresh control target. The adapter checks the context, permission lease
+and setpoint again under the dispatch lock. For `apply` it also orders
+revisions per stream and checks the exclusive deadline. The local boundary
+is the HA service call. HA cannot enforce a revision at the charger, so
+`guarded_send` stays false for automatic budget proposals.
+
+An unmapped action returns `not_sent` with `unsupported`. A changed context
+returns `stale_context`. A raised service call returns `rejected`. A completed
+call returns `accepted` only if a newer report from the actual control
+entity shows the sent value in the same context before expiry. Otherwise
+`apply` returns `unknown`. For manual requests, `Handoff.HA_COMPLETED`
+describes only the service call. Both paths use the same observation
+window. The mapped context includes the active phase count. Only an
+explicit phase request may change that count during confirmation. A
+display-only meter dropping out leaves the connection intact. HA can
+confirm a later report and records power evidence separately. A setting cannot
+establish actual charging or sustained enforcement.
 
 ## Decisions and dispatch
 

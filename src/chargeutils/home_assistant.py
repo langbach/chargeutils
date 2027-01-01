@@ -30,6 +30,13 @@ from .model import (
     Snapshot,
     Target,
 )
+from .sources import (
+    DEFAULT_MAX_AGE,
+    DEFAULT_PHASE_VALUES,
+    ENTITY_CONTROLS,
+    SOURCES,
+    mapping_errors,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -392,6 +399,7 @@ def _invalid_purpose(state: State | None, *, required: bool = False) -> bool:
 
 
 class Handoff(StrEnum):
+    REJECTED = "rejected"
     NOT_SENT = "not_sent"
     HA_COMPLETED = "ha_completed"
     UNKNOWN = "unknown"
@@ -443,8 +451,8 @@ class OcppSnapshot(HASnapshot):
         raise ValueError("Expected start or stop")
 
 
-class MatterSnapshot(HASnapshot):
-    """Matter controls permission to charge, independently of demand."""
+class PermissionSnapshot(HASnapshot):
+    """A switch controls permission to charge, independently of demand."""
 
     @classmethod
     def operation_for(cls, action: Action) -> Operation:
@@ -453,6 +461,10 @@ class MatterSnapshot(HASnapshot):
         if action is Action.STOP:
             return Operation.DISABLE_CHARGING
         raise ValueError("Expected start or stop")
+
+
+class MatterSnapshot(PermissionSnapshot):
+    """Matter EVSE supply permission."""
 
 
 @dataclass(frozen=True)
@@ -479,17 +491,86 @@ def _sensor_limit(
     unit = state.attributes.get("unit_of_measurement")
     if unit not in ("A", "mA", "kW", "W"):
         return None
+    return _maximum(binding.target, binding.entity_id, state, unit, now)
+
+
+def _maximum(
+    target: Target, source: str, state: State, unit: object, now: datetime
+) -> ReportedLimit | None:
     value = _scaled(_value(state), 1000 if unit in ("A", "kW") else 1)
     if value is None or value < 0:
         return None
     return ReportedLimit(
-        target=binding.target,
+        target=target,
         value=value,
         unit=LimitUnit.WATT if unit in ("W", "kW") else LimitUnit.MILLIAMPERE,
         meaning=LimitMeaning.REPORTED_MAXIMUM,
-        source=binding.entity_id,
+        source=source,
         observed_at=_limit_time(state, now),
     )
+
+
+@dataclass(frozen=True)
+class EntityContext(Context):
+    """The outlet epoch plus the phase count used to convert a watt ceiling."""
+
+    active_phases: int | None = None
+
+
+@dataclass(frozen=True)
+class EntityReading(Reading):
+    """Display values for the single mapped limit, in its original scope."""
+
+    reported_limit_w: float | None = None
+    reported_energy_kwh: float | None = None
+    watts_per_amp: int | None = None
+    control_enabled: bool | None = None
+    control_ma: int | None = None
+    phase_setting: int | None = None
+    phase_updated_at: datetime | None = None
+    refresh_at: datetime | None = None
+
+    @property
+    def active_phases(self) -> int | None:
+        context = self.snapshot.context
+        return context.active_phases if isinstance(context, EntityContext) else None
+
+    @property
+    def reported_limit_ma(self) -> int | None:
+        for limit in self.snapshot.limits:
+            if limit.unit is LimitUnit.MILLIAMPERE:
+                return limit.value
+        return None
+
+
+def _status_flag(state: State | None, active: frozenset[str]) -> bool | None:
+    if not active:
+        return _flag(state)
+    value = _value(state)
+    return value in active if value is not None else None
+
+
+def _energy_kwh(state: State | None) -> float | None:
+    if state is None or _value(state) is None:
+        return None
+    unit = state.attributes.get("unit_of_measurement")
+    if unit not in ("Wh", "kWh"):
+        return None
+    try:
+        value = Decimal(state.state)
+        if value.is_finite() and value.adjusted() <= 9:
+            return float(value / 1000 if unit == "Wh" else value)
+    except DecimalException:
+        pass
+    return None
+
+
+@dataclass(frozen=True)
+class _EntityHost:
+    """State-only bindings have no access to the service registry."""
+
+    states: States
+    services: Services | None
 
 
 class Adapter:
@@ -499,7 +580,7 @@ class Adapter:
 
     def __init__(
         self,
-        hass: HomeAssistant,
+        hass: HomeAssistant | _EntityHost,
         target: Target,
         *,
         current: str | None,
@@ -1113,9 +1194,9 @@ class Adapter:
                 # service failures. Never retain the ID tag in the adapter.
                 self._start_until = self._clock() + timedelta(seconds=90)
             try:
-                await self._hass.services.async_call(
-                    domain, service, data, blocking=True
-                )
+                services = self._hass.services
+                assert services is not None
+                await services.async_call(domain, service, data, blocking=True)
             except Exception as err:
                 # A service error can occur after transmission. Never retry implicitly.
                 # A start error can quote the ID tag, so log only its type.
@@ -1132,6 +1213,571 @@ class Adapter:
                 if starting:
                     self._start_in_flight = False
             return Handoff.HA_COMPLETED
+
+
+@dataclass(frozen=True)
+class EntityCapabilities(Capabilities):
+    """Native ranges also cover fractional amps and a non-zero step origin."""
+
+    current: CurrentRange | None = None
+    power: PowerRange | None = None
+    phase_counts: tuple[int, ...] = ()
+
+
+def _reported_at(state: State | None) -> datetime | None:
+    stamp = getattr(state, "last_reported", None)
+    if stamp is None:
+        stamp = getattr(state, "last_updated", None)
+    if isinstance(stamp, datetime) and stamp.utcoffset() is not None:
+        return stamp
+    return None
+
+
+def _permission_flag(state: State | None, inverted: bool) -> bool | None:
+    enabled = _flag(state)
+    return not enabled if enabled is not None and inverted else enabled
+
+
+def _floor_step(value: int, low: int, high: int, step: int) -> int | None:
+    if type(value) is not int or not low <= value <= high:
+        return None
+    result = value - (value - low) % step
+    return result if result > 0 else None
+
+
+@dataclass(frozen=True)
+class _Write:
+    domain: str
+    service: str
+    data: dict[str, object]
+    expected: int | bool
+    profile: ProfileType | None = None
+
+
+class EntityAdapter(Adapter):
+    """Explicit outlet roles. Only a separate, armed service binding can write."""
+
+    snapshot_type = PermissionSnapshot
+
+    def __init__(
+        self,
+        states: States,
+        target: Target,
+        sources: Mapping[str, str],
+        *,
+        connected_states: frozenset[str] = frozenset(),
+        charging_states: frozenset[str] = frozenset(),
+        inverted: bool = False,
+        limit_unit: str | None = None,
+        limit_scope: str | None = None,
+        phases: int | None = None,
+        voltage: int | None = None,
+        control_scope: str | None = None,
+        phase_values: tuple[str, str] = DEFAULT_PHASE_VALUES,
+        max_age: Mapping[str, int] | None = None,
+        services: Services | None = None,
+        manual_guard: str | None = None,
+        allow_manual: bool = False,
+        clock: Callable[[], datetime] = _utcnow,
+    ) -> None:
+        if target.outlet is None:
+            raise ValueError("Expected an outlet")
+        for role, entity in sources.items():
+            _entity(entity, *SOURCES["entities"].domains[role])
+        errors = mapping_errors(
+            sources,
+            connected_states,
+            charging_states,
+            limit_scope,
+            control_scope,
+            phase_values,
+        )
+        if errors:
+            raise ValueError(f"Invalid entity mapping: {errors}")
+        if phases is not None and (
+            "active_phases" in sources or "phase_control" in sources
+        ):
+            raise ValueError("Fixed phases conflict with phase mapping")
+        if manual_guard is not None and manual_guard in sources.values():
+            raise ValueError("Hand-over must be independent of mapped sources")
+        self._max_age = dict(max_age or {})
+        if any(
+            role not in SOURCES["entities"].domains or type(age) is not int or age <= 0
+            for role, age in self._max_age.items()
+        ):
+            raise ValueError("Invalid role or maximum age in seconds")
+        super().__init__(
+            _EntityHost(states, services),
+            target,
+            current=None,
+            switch=None,
+            power=None,
+            allow_manual=allow_manual,
+            manual_guard=manual_guard,
+            clock=clock,
+        )
+        self._sources = dict(sources)
+        self._connected_states = connected_states
+        self._charging_states = charging_states
+        self._inverted = inverted
+        self._limit_unit = limit_unit
+        self._limit_target = (
+            Target(target.station, None) if limit_scope == "site" else target
+        )
+        self._phases = phases
+        self._voltage = voltage
+        self._phase_values = dict(zip((1, 3), phase_values, strict=True))
+        self._revisions: dict[Action, int] = {}
+        self._last_plug: tuple[str, datetime] | None = None
+        self._connected_since: datetime | None = None
+
+    def connection_lost(self, state: State | None) -> bool:
+        """Classify a queued status event using the same mapping as read()."""
+        return (
+            state is None
+            or bool(state.attributes.get("restored"))
+            or _status_flag(state, self._connected_states) is not True
+        )
+
+    def _connection_start(self, plug: State | None) -> datetime | None:
+        if plug is None:
+            self._last_plug = None
+            return None
+        # A different connected mode can be an ordinary charging transition.
+        # The same mode with a new last_changed implies an unseen transition.
+        if self._last_plug is None or (
+            plug.state == self._last_plug[0] and plug.last_changed != self._last_plug[1]
+        ):
+            self._connected_since = plug.last_changed
+        self._last_plug = plug.state, plug.last_changed
+        return self._connected_since
+
+    def _fresh_states(self, now: datetime) -> tuple[dict[str, State], datetime | None]:
+        fresh = {}
+        deadlines = []
+        for role, entity in self._sources.items():
+            state = self._get(entity)
+            stamp = _reported_at(state)
+            if state is None or _value(state) is None or stamp is None or stamp > now:
+                continue
+            age = self._max_age.get(role, DEFAULT_MAX_AGE)
+            if (now - stamp).total_seconds() <= age:
+                fresh[role] = state
+                remaining = age - int((now - stamp).total_seconds())
+                if remaining > 86400:
+                    deadlines.append(now + timedelta(days=1))
+                else:
+                    deadlines.append(stamp + timedelta(seconds=age, microseconds=1))
+            else:
+                # A later report of the same value need not fire state_changed.
+                deadlines.append(now + timedelta(seconds=min(age, 60)))
+        return fresh, min(deadlines, default=None)
+
+    def _limit(self, state: State | None, now: datetime) -> ReportedLimit | None:
+        if state is None:
+            return None
+        unit = state.attributes.get("unit_of_measurement", self._limit_unit)
+        if unit not in ("A", "W"):
+            return None
+        return _maximum(self._limit_target, self._sources["limit"], state, unit, now)
+
+    def _phase_count(self, state: State | None, *, control: bool) -> int | None:
+        if state is None:
+            return None
+        entity = self._sources["phase_control" if control else "active_phases"]
+        if (
+            control
+            or entity == self._sources.get("phase_control")
+            or entity.startswith(("switch.", "select."))
+        ):
+            for count, raw in self._phase_values.items():
+                if entity.startswith("number."):
+                    if _scaled(state.state, 1) == int(raw):
+                        return count
+                elif state.state == raw:
+                    return count
+            return None
+        measured = _scaled(state.state, 1)
+        return measured if measured in (1, 3) else None
+
+    def _factor(self, phases: int | None) -> int | None:
+        if (
+            type(phases) is int
+            and phases in (1, 2, 3)
+            and type(self._voltage) is int
+            and self._voltage > 0
+        ):
+            return phases * self._voltage
+        return None
+
+    def _capabilities(
+        self, current: CurrentRange | None, power: PowerRange | None, factor: int | None
+    ) -> EntityCapabilities:
+        actions: set[Action] = set()
+        controls = self._sources if self._hass.services is not None else {}
+        if "charge_control" in controls:
+            actions.update((Action.START, Action.STOP))
+        if "limit_control" in controls:
+            actions.update((Action.LIMIT, Action.CLEAR))
+        low = high = step = None
+        if power:
+            low, high, step = power.minimum_w, power.maximum_w, power.step_w
+        elif current and factor:
+            low = (current.minimum_ma * factor + 999) // 1000
+            high = current.maximum_ma * factor // 1000
+            if current.step_ma * factor % 1000 == 0:
+                step = current.step_ma * factor // 1000
+            if low > high:
+                low = high = step = None
+        return EntityCapabilities(
+            frozenset(actions),
+            min_power_w=low or None,
+            max_power_w=high or None,
+            power_step_w=step,
+            current=current,
+            power=power,
+            phase_counts=(1, 3) if "phase_control" in controls else (),
+        )
+
+    def read(self) -> EntityReading:
+        now = self._clock()
+        fresh, refresh_at = self._fresh_states(now)
+        plug = fresh.get("connected")
+        connected = _status_flag(plug, self._connected_states)
+        switch = fresh.get("charge_control")
+        number = fresh.get("limit_control")
+        phase = fresh.get("phase_control")
+        active = (
+            self._phase_count(fresh.get("active_phases"), control=False)
+            if "active_phases" in self._sources
+            else self._phases
+        )
+        factor = self._factor(active)
+        current = _range(number)
+        if current and current.unit != "A":
+            current = None
+        power = _power_range(number)
+        control_ma = _scaled(_value(number), 1000) if current else None
+        control_w = _scaled(_value(number), 1) if power else None
+        if control_ma is not None and control_ma < 0:
+            control_ma = None
+        if control_w is not None and control_w < 0:
+            control_w = None
+        previous = self._identity
+        base = self._context(
+            None,
+            connected,
+            self._connection_start(plug if connected else None),
+            frozenset(fresh.keys() & ENTITY_CONTROLS.keys()),
+            current,
+            power,
+        )
+        context = EntityContext(base.target, base.epoch, active_phases=active)
+        if self._identity != previous:
+            self._revisions.clear()
+        meter = fresh.get("power")
+        reported = None
+        if meter:
+            unit = meter.attributes.get("unit_of_measurement")
+            if unit in ("W", "kW"):
+                reported = _measured(meter.state, 1000 if unit == "kW" else 1)
+        limit = self._limit(fresh.get("limit"), now)
+        ma = None
+        display_w: float | None = None
+        if limit:
+            if limit.unit is LimitUnit.WATT:
+                display_w = limit.value
+            else:
+                if limit.target == self.target:
+                    ma = limit.value
+                if factor:
+                    display_w = limit.value * factor / 1000
+        snapshot = self.snapshot_type(
+            context,
+            self._capabilities(current, power, factor),
+            now,
+            connected=connected,
+            enabled=_permission_flag(fresh.get("enabled"), self._inverted),
+            charging=_status_flag(fresh.get("charging"), self._charging_states),
+            current_limit_ma=ma,
+            limits=(limit,) if limit else (),
+        )
+        return EntityReading(
+            snapshot,
+            adjustable_current=current,
+            adjustable_power=power,
+            profile_type=(
+                ProfileType.AMPS if current else ProfileType.WATTS if power else None
+            ),
+            reported_power_w=reported,
+            reported_limit_w=display_w,
+            reported_energy_kwh=_energy_kwh(fresh.get("energy")),
+            watts_per_amp=factor,
+            control_enabled=_permission_flag(switch, self._inverted),
+            control_ma=control_ma,
+            confirmed_power_limit_w=control_w,
+            phase_setting=self._phase_count(phase, control=True),
+            phase_updated_at=_reported_at(phase),
+            status_updated_at=_reported_at(switch),
+            limit_updated_at=_reported_at(number),
+            power_source_at=_source_time(meter),
+            read_at=now,
+            refresh_at=refresh_at,
+        )
+
+    def _limit_write(
+        self, reading: EntityReading, clear: bool, ma: int | None, watts: int | None
+    ) -> _Write | Reason:
+        current, power = reading.adjustable_current, reading.adjustable_power
+        value: int | None
+        if current:
+            if reading.control_ma is None:
+                return Reason.STALE_CONTEXT
+            low, high, step = current.minimum_ma, current.maximum_ma, current.step_ma
+            if watts is not None:
+                factor = reading.watts_per_amp
+                if factor is None:
+                    return Reason.UNSUPPORTED
+                if type(watts) is not int or watts * 1000 > high * factor:
+                    return Reason.OUT_OF_RANGE
+                ma = watts * 1000 // factor
+            value = _floor_step(high if clear else ma or 0, low, high, step)
+        elif power:
+            if reading.confirmed_power_limit_w is None:
+                return Reason.STALE_CONTEXT
+            if ma is not None:
+                return Reason.UNSUPPORTED
+            value = _floor_step(
+                power.maximum_w if clear else watts or 0,
+                power.minimum_w,
+                power.maximum_w,
+                power.step_w,
+            )
+        else:
+            return Reason.UNSUPPORTED
+        if value is None:
+            return Reason.OUT_OF_RANGE
+        return _Write(
+            "number",
+            "set_value",
+            {
+                "entity_id": self._sources["limit_control"],
+                "value": value / 1000 if current else value,
+            },
+            value,
+            reading.profile_type,
+        )
+
+    def _plan(
+        self,
+        reading: EntityReading,
+        context: Context,
+        action: Action | None,
+        ma: int | None,
+        watts: int | None,
+        phases: int | None,
+    ) -> _Write | Reason:
+        snapshot = reading.snapshot
+        if phases is not None:
+            role = "phase_control"
+        elif action in (Action.START, Action.STOP):
+            role = "charge_control"
+        else:
+            role = "limit_control"
+        entity = self._sources.get(role)
+        if not entity:
+            return Reason.UNSUPPORTED
+        if context != snapshot.context or snapshot.connected is not True:
+            return Reason.STALE_CONTEXT
+        data: dict[str, object] = {"entity_id": entity}
+        if phases is not None:
+            if type(phases) is not int or phases not in self._phase_values:
+                return Reason.OUT_OF_RANGE
+            if reading.phase_updated_at is None:
+                return Reason.STALE_CONTEXT
+            raw = self._phase_values[phases]
+            domain = entity.split(".")[0]
+            state = self._get(entity)
+            if domain == "number":
+                attrs = state.attributes if state else {}
+                if any(key in attrs for key in ("min", "max", "step")):
+                    low, high, step = (
+                        _scaled(attrs.get(key), 1) for key in ("min", "max", "step")
+                    )
+                    if (
+                        low is None
+                        or high is None
+                        or not step
+                        or step < 0
+                        or not low <= int(raw) <= high
+                        or (int(raw) - low) % step
+                    ):
+                        return Reason.OUT_OF_RANGE
+                data["value"] = int(raw)
+                service = "set_value"
+            elif domain == "select":
+                options = state.attributes.get("options") if state else None
+                if not isinstance(options, (list, tuple)) or raw not in options:
+                    return Reason.UNSUPPORTED
+                data["option"] = raw
+                service = "select_option"
+            else:
+                service = "turn_" + raw
+            return _Write(domain, service, data, phases)
+        if role == "charge_control":
+            if reading.control_enabled is None:
+                return Reason.STALE_CONTEXT
+            enable = action is Action.START
+            service = "turn_on" if enable != self._inverted else "turn_off"
+            return _Write("switch", service, data, enable)
+        if reading.limit_updated_at is None:
+            return Reason.STALE_CONTEXT
+        return self._limit_write(reading, action is Action.CLEAR, ma, watts)
+
+    async def _send(
+        self,
+        context: Context,
+        action: Action | None,
+        ma: int | None,
+        watts: int | None,
+        phases: int | None,
+        *,
+        command: Command | None = None,
+        on_send: Callable[[Reading, int | None, datetime], None] | None = None,
+    ) -> tuple[Outcome, datetime | None, Reason | None]:
+        initial = self._plan(self.read(), context, action, ma, watts, phases)
+        if isinstance(initial, Reason):
+            return Outcome.NOT_SENT, None, initial
+        permission = self._permission()
+        services = self._hass.services
+        if permission is None or services is None:
+            return Outcome.NOT_SENT, None, Reason.UNGUARDED
+        stream = Action.START if action in (Action.START, Action.STOP) else Action.LIMIT
+        if command:
+            if self._clock() >= command.expires_at:
+                return Outcome.NOT_SENT, None, Reason.EXPIRED
+            if command.revision <= self._revisions.get(stream, 0):
+                return Outcome.NOT_SENT, None, Reason.SUPERSEDED
+            self._revisions[stream] = command.revision
+        async with self._lock:
+            before = self.read()
+            plan = self._plan(before, context, action, ma, watts, phases)
+            if plan != initial:
+                return Outcome.NOT_SENT, None, Reason.STALE_CONTEXT
+            if permission != self._permission():
+                return Outcome.NOT_SENT, None, Reason.UNGUARDED
+            if command and self._revisions.get(stream) != command.revision:
+                return Outcome.NOT_SENT, None, Reason.SUPERSEDED
+            sent = self._clock()
+            if on_send:
+                on_send(before, initial.expected, sent)
+                if permission != self._permission():
+                    return Outcome.NOT_SENT, None, Reason.UNGUARDED
+                final = self._plan(self.read(), context, action, ma, watts, phases)
+                if final != initial:
+                    return Outcome.NOT_SENT, None, Reason.STALE_CONTEXT
+            if command and sent >= command.expires_at:
+                return Outcome.NOT_SENT, None, Reason.EXPIRED
+            try:
+                await services.async_call(
+                    initial.domain, initial.service, initial.data, blocking=True
+                )
+            except Exception:
+                return Outcome.REJECTED, sent, None
+            if command is not None:
+                # The component keeps observing after dispatch. apply() has only
+                # the immediate observation, judged by the very same window.
+                from .verify import (
+                    ObservationWindow,
+                    Request,
+                    Verdict,
+                    sample_from_reading,
+                )
+
+                request = Request.for_entity(
+                    before, sent, command.expires_at, initial.expected, action
+                )
+                window = ObservationWindow(request)
+                after = self.read()
+                window.observe(
+                    sample_from_reading(after, for_action=request.action is not None)
+                )
+                now = self._clock()
+                verdict = window.assess(now=now).verdict
+                if now < command.expires_at and verdict is Verdict.CONFIRMED:
+                    return Outcome.ACCEPTED, sent, None
+            return Outcome.UNKNOWN, sent, None
+
+    async def apply(self, command: Command) -> Result:
+        outcome, sent, reason = await self._send(
+            command.context, command.action, None, command.watts, None, command=command
+        )
+        return Result(command, outcome, sent, reason)
+
+    def resolve_power_limit(
+        self, ceiling_w: int, reading: Reading | None = None
+    ) -> int | None:
+        current = reading if reading is not None else self.read()
+        if (
+            not isinstance(current, EntityReading)
+            or "limit_control" not in self._sources
+        ):
+            return None
+        plan = self._limit_write(current, False, None, ceiling_w)
+        if isinstance(plan, Reason):
+            return None
+        if plan.profile is ProfileType.AMPS:
+            factor = current.watts_per_amp
+            return plan.expected * factor // 1000 if factor else None
+        return plan.expected
+
+    async def request_power_for_amps(
+        self, context: Context, amps: int, *, ceiling_w: int | None = None
+    ) -> Handoff:
+        factor = self.read().watts_per_amp
+        if not factor or type(amps) is not int or amps <= 0:
+            return Handoff.NOT_SENT
+        watts = amps * factor
+        if ceiling_w is not None and (type(ceiling_w) is not int or watts > ceiling_w):
+            return Handoff.NOT_SENT
+        return await self.request_power(context, watts)
+
+    async def request_phases(self, context: Context, phases: int) -> Handoff:
+        return await self.dispatch(context, phases=phases)
+
+    async def dispatch(
+        self,
+        context: Context,
+        *,
+        action: Action | None = None,
+        ma: int | None = None,
+        ceiling_w: int | None = None,
+        phases: int | None = None,
+        id_tag: str | None = None,
+        on_send: Callable[[Reading, int | None, datetime], None] | None = None,
+        on_refusal: Callable[[Reason], None] | None = None,
+    ) -> Handoff:
+        if (
+            id_tag is not None
+            or sum(v is not None for v in (action, ma, ceiling_w, phases)) != 1
+            or (
+                action is not None
+                and (not isinstance(action, Action) or action is Action.LIMIT)
+            )
+        ):
+            return Handoff.NOT_SENT
+        outcome, _, reason = await self._send(
+            context, action, ma, ceiling_w, phases, on_send=on_send
+        )
+        if reason is not None and on_refusal is not None:
+            on_refusal(reason)
+        # A completed HA call can still await feedback in the observation window.
+        return {
+            Outcome.NOT_SENT: Handoff.NOT_SENT,
+            Outcome.REJECTED: Handoff.REJECTED,
+            Outcome.ACCEPTED: Handoff.HA_COMPLETED,
+            Outcome.UNKNOWN: Handoff.HA_COMPLETED,
+        }[outcome]
 
 
 def _ocpp_session_meta(

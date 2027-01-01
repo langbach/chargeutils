@@ -52,8 +52,9 @@ update and removal before submitting to the
    adapter and model from this checkout. Copying the source folder alone skips
    those files. No pip installation in HA is needed.
 3. Restart Home Assistant. Under **Settings → Devices & services → Add integration**,
-   search for **Chargeutils**. Choose **OCPP** or **Matter EVSE**.
-4. In a build from this checkout, choose one outlet by device name. If names
+   search for **Chargeutils**. Choose **OCPP**, **Matter EVSE** or
+   [map existing HA entities](#map-existing-ha-entities).
+4. For OCPP or Matter, choose one outlet by device name. If names
    match, use the entity ID to tell them apart. A single outlet is preselected.
    Chargeutils fills in unique matches for the OCPP connector or for a Matter
    device with one registered plug. If several measurements fit a role, check
@@ -68,6 +69,76 @@ To change the source mapping, remove the Chargeutils entry and add it again.
 To uninstall, remove its entries first. Uninstall through Marketplace or, for a
 manual installation, delete only the `custom_components/chargeutils` folder.
 Restart HA. Leave your backend integration in place.
+
+## Map existing HA entities
+
+This option is in the source build. Keep your charger integration running.
+Choose **Existing HA entities** and select registered, enabled
+sources for one outlet. You can use sensors from different devices, so check
+the outlet and meter yourself. Only the connection source is required.
+
+1. For **Vehicle connected or status**, choose a binary sensor or a status
+   sensor. Leave the state list empty for a binary sensor. For a status
+   sensor, enter every raw state that means connected, including charging
+   states. Use exact spelling and case from HA's States view.
+2. For **Charging or status**, use a separate binary sensor or enter the
+   charging states for a status sensor. To reuse the first status sensor,
+   leave this selector empty and fill in **Charging states**. For example,
+   a simulated sensor might use `Paused, Charging` for connected and
+   `Charging` for charging. Other known states give false.
+3. For **Charging enabled**, choose a switch or binary sensor that reports
+   permission. Check what `on` means. Select **On means paused** only if
+   `on` blocks charging. Leave this role empty for command-only chargers.
+4. Choose one limit sensor or number and select **This outlet** or
+   **Whole site**. A site limit has its own labelled sensors. If the
+   source omits its unit, specify A or W. Unsupported units stay unknown.
+   An amp limit remains visible in A. To also see it in kW, enter the
+   voltage per phase and select an active phase sensor. You can enter a
+   fixed count if the charger always uses that many phases.
+5. Select separate power (W or kW) and energy (Wh or kWh) sensors if
+   available. The new outlet shows power in kW and energy in kWh. Check
+   whether the source measures one session or a running total.
+
+Compare the readings while unplugged, plugged in, paused and charging.
+Each role accepts a maximum age in seconds (default 900).
+Choose a value that fits how often that entity reports. Missing or older
+reports show as unknown. Chargeutils follows registry renames. To replace
+a source or add a control role later, remove and add the mapping again.
+
+### Optional controls for existing entities
+
+Leave control roles empty for a read-only outlet. Select only controls you
+have checked against the original integration. Mapping a control leaves
+it off until you opt in and arm it.
+
+1. Choose **Enable switch** to allow or pause charging. You may reuse the
+   permission switch. **On means paused** applies to both roles. Check
+   the actual direction even when a switch is named `paused`.
+2. Choose **Writable outlet limit** and confirm **This outlet**. Use a
+   number with a unit of A or W and a minimum, maximum and step. Keep a
+   shared installation limit in the read role with **Whole site**.
+   The setup form refuses site control. **Restore maximum outlet limit**
+   raises the number to its highest valid step.
+3. For **Phase control**, enter the two exact values for one and three
+   phases. The defaults are 1 and 3. A select might use `1` and `2`, and
+   a switch that forces one phase might use `on` and `off`. Confirm that
+   the switch really selects three phases when off. Map the active count
+   separately if the mode does not report the actual count. Leave the
+   fixed count empty when phases can change.
+4. In **Configure**, allow control and choose an independent registered
+   toggle, switch or binary sensor. Save. Turn on that permission entity,
+   then **Manual control** on the outlet. Arm again after a reload, restart
+   or loss of permission. Disarming blocks further requests and leaves
+   the existing charger settings in place.
+
+With the vehicle connected, use the outlet buttons or enter a limit in A
+or kW. An amp number needs a known phase count and voltage for kW requests.
+Chargeutils rounds down to the supported step and refuses values outside
+the range. Check **Last request**. A pending request needs a new report
+from the control itself. Check the original integration before retrying.
+
+The offline tests use simulated entities shaped after V2C, Wallbox, NRGkick,
+go-e and Zaptec. They do not establish compatibility with physical chargers.
 
 ## Manual controls in 0.2.0-beta.1
 
@@ -155,6 +226,9 @@ python -m pytest integration_tests/ha_core.py
 python -m integration_tests.restart
 ```
 
-The first suite exercises both configuration flows, entity changes, removal,
-reload, unload, notification timing and the history card configuration. The second runs two HA instances in succession and checks
-that an OCPP outlet retains its entity IDs and waits for live source states.
+The first suite exercises the configuration flows for OCPP, Matter and existing
+HA entities, including a test number controlled through the options flow.
+It also covers entity changes, removal, reload, unload,
+notification timing and the history card configuration. The second runs two HA
+instances in succession and checks that an OCPP outlet retains its entity IDs
+and waits for live source states.

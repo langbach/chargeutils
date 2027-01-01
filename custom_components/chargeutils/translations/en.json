@@ -7,7 +7,8 @@
         "menu_options": {
           "ocpp": "OCPP",
           "matter": "Matter EVSE",
-          "simulator": "Bidirectional simulator"
+          "simulator": "Bidirectional simulator",
+          "entities": "Existing HA entities"
         }
       },
       "ocpp": {
@@ -37,11 +38,65 @@
       "simulator": {
         "title": "Add virtual outlet",
         "description": "Simulate charging and discharging without a physical charger. Reloading resets the outlet."
+      },
+      "entities": {
+        "title": "Map one charging outlet",
+        "description": "Comma-separated states. Default age 900 s. Control starts off.",
+        "data": {
+          "connected": "Vehicle connected or status",
+          "connected_states": "Connected states",
+          "charging": "Charging or status",
+          "charging_states": "Charging states",
+          "enabled": "Charging enabled",
+          "inverted": "On means paused",
+          "limit": "Current or power limit",
+          "limit_scope": "Limit applies to",
+          "limit_unit": "Unit if missing from source",
+          "phases": "Fixed phase count",
+          "voltage": "Voltage per phase (V)",
+          "power": "Measured power (shown in kW)",
+          "energy": "Measured energy (shown in kWh)",
+          "charge_control": "Enable switch",
+          "limit_control": "Writable outlet limit (A or W)",
+          "control_scope": "Writable limit applies to",
+          "active_phases": "Active phase count",
+          "phase_control": "Phase control",
+          "phase_one": "Value for one phase",
+          "phase_three": "Value for three phases",
+          "connected_max_age": "Max age in seconds for vehicle connected or status",
+          "charging_max_age": "Max age in seconds for charging or status",
+          "enabled_max_age": "Max age in seconds for charging enabled",
+          "limit_max_age": "Max age in seconds for current or power limit",
+          "power_max_age": "Max age in seconds for measured power",
+          "energy_max_age": "Max age in seconds for measured energy",
+          "active_phases_max_age": "Max age in seconds for active phase count",
+          "charge_control_max_age": "Max age in seconds for enable switch",
+          "limit_control_max_age": "Max age in seconds for writable outlet limit",
+          "phase_control_max_age": "Max age in seconds for phase control"
+        },
+        "data_description": {
+          "connected_states": "For status only. Include charging states too.",
+          "charging_states": "Leave the sensor blank to reuse the status.",
+          "limit_scope": "Required when a limit is mapped.",
+          "voltage": "Enter phases and voltage to show amps in kW.",
+          "charge_control": "On means paused applies to both switches.",
+          "control_scope": "Only this outlet can be controlled.",
+          "active_phases": "Use this instead of a fixed count if phases vary.",
+          "phase_control": "Defaults are 1 and 3. Enter exact options or on and off."
+        }
       }
     },
     "error": {
       "invalid_source": "Select an active entity on this device.",
-      "duplicate": "Choose a different source for each role."
+      "duplicate": "Choose a different source for each role.",
+      "invalid_mapping": "Select a registered non-Chargeutils source.",
+      "invalid_states": "Enter valid states for status sensors only.",
+      "missing_scope": "Choose the outlet or the site.",
+      "invalid_voltage": "Use a positive whole number of volts.",
+      "outlet_only": "Only an outlet limit can be written.",
+      "invalid_age": "Enter a positive whole number of seconds.",
+      "fixed_phases": "Leave the fixed phase count empty.",
+      "invalid_phase_values": "Choose distinct values for one and three phases."
     },
     "abort": {
       "already_configured": "Outlet already configured.",
@@ -90,7 +145,8 @@
     },
     "abort": {
       "device_changed": "Source changed. Reconfigure the outlet first.",
-      "simulation_only": "Use simulator actions to change limits and permissions."
+      "simulation_only": "Use simulator actions to change limits and permissions.",
+      "read_only": "Read only. Add again to change sources."
     }
   },
   "entity": {
@@ -128,6 +184,18 @@
       },
       "signed_power": {
         "name": "Power to vehicle"
+      },
+      "site_current_limit": {
+        "name": "Site current limit"
+      },
+      "site_power_limit": {
+        "name": "Site power limit"
+      },
+      "energy": {
+        "name": "Measured energy"
+      },
+      "active_phases": {
+        "name": "Active phase count"
       }
     },
     "switch": {
@@ -141,6 +209,15 @@
       },
       "stop_charging": {
         "name": "Stop charging"
+      },
+      "clear_limit": {
+        "name": "Restore maximum outlet limit"
+      },
+      "phases_1": {
+        "name": "Use one phase"
+      },
+      "phases_3": {
+        "name": "Use three phases"
       }
     },
     "number": {
@@ -149,6 +226,9 @@
       },
       "current_limit_request": {
         "name": "Set current limit (A)"
+      },
+      "power_limit_request_kw": {
+        "name": "Set power limit (kW)"
       }
     }
   },
@@ -205,6 +285,14 @@
         "direction": {
           "name": "Direction"
         }
+      }
+    }
+  },
+  "selector": {
+    "limit_scope": {
+      "options": {
+        "outlet": "This outlet",
+        "site": "Whole site"
       }
     }
   }

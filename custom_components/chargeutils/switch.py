@@ -9,7 +9,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     outlet = entry.runtime_data
     if not outlet.manual_configured:
         return
-    primary = "status" if "status" in outlet.sources else "plug"
+    primary = outlet.spec.primary
     async_add_entities([ManualControlSwitch(outlet, "manual_control", primary)])
 
 

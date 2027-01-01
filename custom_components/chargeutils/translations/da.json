@@ -7,7 +7,8 @@
         "menu_options": {
           "ocpp": "OCPP",
           "matter": "Matter EVSE",
-          "simulator": "Simulator til op- og afladning"
+          "simulator": "Simulator til op- og afladning",
+          "entities": "Eksisterende HA-entiteter"
         }
       },
       "ocpp": {
@@ -37,11 +38,65 @@
       "simulator": {
         "title": "Tilføj virtuelt udtag",
         "description": "Simuler op- og afladning uden en fysisk lader. Udtaget nulstilles ved genindlæsning."
+      },
+      "entities": {
+        "title": "Vælg kilder for ét ladestik",
+        "description": "Brug komma. Standardalder 900 s. Styring er slået fra.",
+        "data": {
+          "connected": "Bil tilsluttet eller status",
+          "connected_states": "Statusværdier for tilsluttet bil",
+          "charging": "Opladning i gang eller status",
+          "charging_states": "Statusværdier for opladning",
+          "enabled": "Opladning tilladt",
+          "inverted": "Tændt betyder, at opladning er sat på pause",
+          "limit": "Strøm- eller effektgrænse",
+          "limit_scope": "Grænsen gælder for",
+          "limit_unit": "Enhed, hvis kilden mangler den",
+          "phases": "Fast antal faser",
+          "voltage": "Spænding pr. fase (V)",
+          "power": "Målt ladeeffekt (vises i kW)",
+          "energy": "Målt energi (vises i kWh)",
+          "charge_control": "Kontakt til styring af opladning",
+          "limit_control": "Skrivbar grænse for stikket (A eller W)",
+          "control_scope": "Den skrivbare grænse gælder for",
+          "active_phases": "Aktivt antal faser",
+          "phase_control": "Fasestyring",
+          "phase_one": "Værdi for én fase",
+          "phase_three": "Værdi for tre faser",
+          "connected_max_age": "Maks. alder (s) for bil tilsluttet eller status",
+          "charging_max_age": "Maks. alder (s) for opladning i gang eller status",
+          "enabled_max_age": "Maks. alder (s) for opladning tilladt",
+          "limit_max_age": "Maks. alder (s) for strøm- eller effektgrænse",
+          "power_max_age": "Maks. alder (s) for målt ladeeffekt",
+          "energy_max_age": "Maks. alder (s) for målt energi",
+          "active_phases_max_age": "Maks. alder (s) for aktivt antal faser",
+          "charge_control_max_age": "Maks. alder (s) for ladekontakt",
+          "limit_control_max_age": "Maks. alder (s) for skrivbar grænse for stikket",
+          "phase_control_max_age": "Maks. alder (s) for fasestyring"
+        },
+        "data_description": {
+          "connected_states": "Kun ved status. Medtag også opladning.",
+          "charging_states": "Uden særskilt valg bruges samme status.",
+          "limit_scope": "Vælg, hvis du har angivet en grænse.",
+          "voltage": "Faser og spænding kræves for at vise A i kW.",
+          "charge_control": "Valget om pause gælder begge kontakter.",
+          "control_scope": "Kun dette stik kan styres.",
+          "active_phases": "Vælg denne, hvis antallet varierer.",
+          "phase_control": "Standard er 1 og 3. Angiv valgets tekst eller on og off."
+        }
       }
     },
     "error": {
       "invalid_source": "Vælg en aktiv entitet på enheden.",
-      "duplicate": "Vælg en særskilt kilde til hvert felt."
+      "duplicate": "Vælg en særskilt kilde til hvert felt.",
+      "invalid_mapping": "Vælg en registreret kilde uden for Chargeutils.",
+      "invalid_states": "Angiv kun gyldige værdier for en statussensor.",
+      "missing_scope": "Vælg stikket eller hele anlægget.",
+      "invalid_voltage": "Angiv et positivt heltal i volt.",
+      "outlet_only": "Kun en grænse for stikket kan ændres.",
+      "invalid_age": "Angiv et positivt heltal i sekunder.",
+      "fixed_phases": "Lad det faste antal faser stå tomt.",
+      "invalid_phase_values": "Vælg forskellige værdier for én og tre faser."
     },
     "abort": {
       "already_configured": "Stikket er allerede tilføjet.",
@@ -90,6 +145,7 @@
     },
     "abort": {
       "device_changed": "Kilden er ændret. Konfigurér stikket igen først.",
+      "read_only": "Kun læsning. Tilføj stikket igen for at ændre kilder.",
       "simulation_only": "Brug simulatorhandlingerne til at ændre grænser og tilladelser."
     }
   },
@@ -128,6 +184,18 @@
       },
       "signed_power": {
         "name": "Effekt til bilen"
+      },
+      "site_current_limit": {
+        "name": "Strømgrænse for hele anlægget"
+      },
+      "site_power_limit": {
+        "name": "Effektgrænse for hele anlægget"
+      },
+      "energy": {
+        "name": "Målt energi"
+      },
+      "active_phases": {
+        "name": "Aktivt antal faser"
       }
     },
     "switch": {
@@ -141,6 +209,15 @@
       },
       "stop_charging": {
         "name": "Stop opladning"
+      },
+      "clear_limit": {
+        "name": "Gendan stikkets højeste grænse"
+      },
+      "phases_1": {
+        "name": "Brug én fase"
+      },
+      "phases_3": {
+        "name": "Brug tre faser"
       }
     },
     "number": {
@@ -149,6 +226,9 @@
       },
       "current_limit_request": {
         "name": "Sæt strømgrænse (A)"
+      },
+      "power_limit_request_kw": {
+        "name": "Sæt effektgrænse (kW)"
       }
     }
   },
@@ -205,6 +285,14 @@
         "direction": {
           "name": "Retning"
         }
+      }
+    }
+  },
+  "selector": {
+    "limit_scope": {
+      "options": {
+        "outlet": "Dette ladestik",
+        "site": "Hele anlægget"
       }
     }
   }

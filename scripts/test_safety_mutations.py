@@ -9,11 +9,19 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
+ENTITY_SUITE = ["entity_adapter", "entity_control"]
 SUITES = {
     "simulator": ["directional_simulator"],
     "checks": ["contract"],
     "directional": ["directional", "directional_simulator"],
-    "home_assistant": ["dispatch_safety", "manual_guard", "watt_path", "session_watts"],
+    "home_assistant": [
+        "dispatch_safety",
+        "manual_guard",
+        "watt_path",
+        "session_watts",
+        *ENTITY_SUITE,
+    ],
+    "verify": ENTITY_SUITE,
 }
 # Exact anchors deliberately fail on drift. Review the fault when moving a guard.
 FAULTS = {
@@ -103,6 +111,26 @@ FAULTS = {
             "if starting and self._start_sequence != sequence:",
             "if False:",
         ),
+        ("expired source", "(now - stamp).total_seconds() <= age", "True"),
+        (
+            "stale context",
+            "context != snapshot.context or snapshot.connected",
+            "snapshot.connected",
+        ),
+        ("unarmed send", "permission is None or services is None", "services is None"),
+        ("queued change", "if plan != initial:", "if False:"),
+        ("excess watts", "watts * 1000 > high * factor", "False"),
+        ("zero step", "return result if result > 0 else None", "return result"),
+        ("stale phase count", "base.epoch, active_phases=active", "base.epoch"),
+        (
+            "lost refusal",
+            "if reason is not None and on_refusal is not None:",
+            "if False:",
+        ),
+        ("false acceptance", "verdict is Verdict.CONFIRMED", "True"),
+    ],
+    "verify": [
+        ("same timestamp", "self._limit_time < stamp", "self._limit_time <= stamp"),
     ],
 }
 

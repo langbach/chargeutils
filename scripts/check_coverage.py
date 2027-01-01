@@ -30,6 +30,13 @@ CRITICAL = {
             "Adapter.request_operation",
             "Adapter._start_address",
             "Adapter.dispatch",
+            "EntityAdapter._fresh_states",
+            "EntityAdapter._connection_start",
+            "EntityAdapter._limit_write",
+            "EntityAdapter._plan",
+            "EntityAdapter._send",
+            "EntityAdapter.apply",
+            "EntityAdapter.dispatch",
         ),
     },
     "component": {

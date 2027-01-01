@@ -18,6 +18,14 @@ would control the car, not the wall charger, so it would work for Tesla cars onl
 and keep your existing controller. The release only reads HA entities.
 It sends no start, stop or limit commands.
 
+Building from this checkout? You can also
+[map existing HA charger entities](docs/installation.md#map-existing-ha-entities)
+to one outlet. Read power in kW and show a separate site limit. Optional
+controls can enable charging, set an outlet limit or select one or three
+phases. Control starts off. It requires an independent permission entity
+and manual arming. Check **Last request** for fresh feedback from the
+mapped control. The control tests use simulated entities.
+
 [0.2.0-beta.1](https://github.com/langbach/chargeutils/releases/tag/0.2.0-beta.1) adds
 opt-in manual control and tagged OCPP starts for supervised testing with simulated chargers. It requires an
 independent handover entity and explicit arming after every reload or loss
@@ -84,6 +92,7 @@ software and how to reproduce the MQTT exchange.
 flowchart LR
     O["HA OCPP"] --> C["Chargeutils outlet"]
     M["HA Matter EVSE"] --> C
+    E["Mapped HA entities (source build)"] --> C
     C --> V["Dashboard or notification"]
     P["Planner request or schedule"] --> V
 ```

@@ -1,4 +1,4 @@
-"""Bind a single outlet to registered entities on one device."""
+"""Bind a single outlet to registered entities."""
 
 import probatio as vol
 from homeassistant import config_entries
@@ -13,13 +13,55 @@ from homeassistant.helpers.selector import (
     SelectSelectorConfig,
 )
 
-from . import DOMAIN, valid_guard_entity
+from . import DOMAIN, valid_guard_entity, valid_mapping
 from .lib.sources import CONTROL_DOMAINS as CONTROL_FIELDS
-from .lib.sources import SOURCES, matches
+from .lib.sources import (
+    DEFAULT_MAX_AGE,
+    DEFAULT_PHASE_VALUES,
+    ENTITY_CONTROLS,
+    SOURCES,
+    mapping_errors,
+    matches,
+)
 
 GUARD_DOMAINS = ["input_boolean", "binary_sensor", "switch"]
 PROFILE_OPTIONS = ["unknown", "W", "A"]
 PHASE_OPTIONS = ["unknown", "1", "3"]
+
+
+def _mapping_schema() -> vol.Schema:
+    fields = {}
+    for role, domains in SOURCES["entities"].domains.items():
+        field = vol.Required if role == "connected" else vol.Optional
+        fields[field(role)] = EntitySelector(EntitySelectorConfig(domain=list(domains)))
+        fields[vol.Optional(f"{role}_max_age")] = int
+        if role == "limit_control":
+            fields[vol.Optional("control_scope")] = SelectSelector(
+                SelectSelectorConfig(
+                    options=["outlet", "site"], translation_key="limit_scope"
+                )
+            )
+        if role == "phase_control":
+            fields[vol.Optional("phase_one")] = str
+            fields[vol.Optional("phase_three")] = str
+        if role in ("connected", "charging"):
+            fields[vol.Optional(f"{role}_states")] = str
+        if role == "enabled":
+            fields[vol.Optional("inverted", default=False)] = bool
+        if role == "limit":
+            fields[vol.Optional("limit_scope")] = SelectSelector(
+                SelectSelectorConfig(
+                    options=["outlet", "site"], translation_key="limit_scope"
+                )
+            )
+            fields[vol.Optional("limit_unit")] = vol.In(["A", "W"])
+            fields[vol.Optional("phases")] = vol.In(["1", "2", "3"])
+            fields[vol.Optional("voltage")] = int
+    return vol.Schema(fields)
+
+
+def _state_names(raw: str) -> list[str]:
+    return sorted({name.strip() for name in raw.split(",") if name.strip()})
 
 
 def _selection_changed(flow, entries, selected):
@@ -94,6 +136,83 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_matter(self, user_input=None):
         return await self._outlet("matter", user_input)
+
+    async def async_step_entities(self, user_input=None):
+        registry = er.async_get(self.hass)
+        roles = SOURCES["entities"].domains
+        values = user_input or {}
+        selected = {role: values[role] for role in roles if values.get(role)}
+        if _selection_changed(self, registry.entities.values(), selected.values()):
+            return self.async_abort(reason="device_changed")
+        errors = {}
+        if user_input is not None:
+            connected = _state_names(values.get("connected_states", ""))
+            charging = _state_names(values.get("charging_states", ""))
+            if charging and "charging" not in selected and "connected" in selected:
+                selected["charging"] = selected["connected"]
+            scope = values.get("limit_scope")
+            control_scope = values.get("control_scope")
+            phase_values = (
+                values.get("phase_one") or DEFAULT_PHASE_VALUES[0],
+                values.get("phase_three") or DEFAULT_PHASE_VALUES[1],
+            )
+            errors = mapping_errors(
+                selected, connected, charging, scope, control_scope, phase_values
+            )
+            ages = {}
+            for role in selected:
+                field = f"{role}_max_age"
+                age = values.get(field, DEFAULT_MAX_AGE)
+                if type(age) is not int or age <= 0:
+                    errors[field] = "invalid_age"
+                else:
+                    ages[role] = age
+            if values.get("phases") and (
+                "active_phases" in selected or "phase_control" in selected
+            ):
+                errors["phases"] = "fixed_phases"
+            sources = {}
+            for role, entity in selected.items():
+                item = registry.async_get(entity)
+                if not valid_mapping(item, role):
+                    errors[role] = "invalid_mapping"
+                    continue
+                sources[role] = item.id
+            if "connected" not in selected:
+                errors["connected"] = "invalid_mapping"
+            voltage = values.get("voltage")
+            if voltage is not None and (type(voltage) is not int or voltage <= 0):
+                errors["voltage"] = "invalid_voltage"
+            if not errors:
+                primary = registry.async_get(sources["connected"])
+                phases = values.get("phases")
+                await self.async_set_unique_id(primary.id)
+                self._abort_if_unique_id_configured()
+                return self.async_create_entry(
+                    title=primary.entity_id,
+                    data={
+                        "backend": "entities",
+                        "device": primary.device_id or primary.id,
+                        "sources": sources,
+                        "mapping": {
+                            "connected_states": connected,
+                            "charging_states": charging,
+                            "inverted": values.get("inverted") is True,
+                            "limit_scope": scope,
+                            "control_scope": control_scope,
+                            "phase_values": list(phase_values),
+                            "max_age": ages,
+                            "limit_unit": values.get("limit_unit"),
+                            "phases": int(phases) if phases else None,
+                            "voltage": voltage,
+                        },
+                    },
+                )
+        return self.async_show_form(
+            step_id="entities",
+            data_schema=self.add_suggested_values_to_schema(_mapping_schema(), values),
+            errors=errors,
+        )
 
     async def _outlet(self, backend, user_input):
         role = SOURCES[backend].primary
@@ -223,6 +342,10 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
         backend = entry.data["backend"]
         if backend == "simulator":
             return self.async_abort(reason="simulation_only")
+        if backend == "entities" and ENTITY_CONTROLS.keys().isdisjoint(
+            entry.data["sources"]
+        ):
+            return self.async_abort(reason="read_only")
         device_id = entry.data["device"]
         sources = entry.data["sources"]
         primary_role = SOURCES[backend].primary
@@ -395,6 +518,13 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                 schema[field_key] = EntitySelector(
                     EntitySelectorConfig(include_entities=allowed, domain=list(domains))
                 )
+        if backend == "entities":
+            return self.async_show_form(
+                step_id="init",
+                data_schema=vol.Schema(schema),
+                errors=errors,
+                description_placeholders={"outlet": entry.title},
+            )
         schema[
             vol.Optional(
                 "profile_type",

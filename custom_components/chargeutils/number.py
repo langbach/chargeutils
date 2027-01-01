@@ -15,6 +15,10 @@ async def async_setup_entry(hass, entry, async_add_entities):
     outlet = entry.runtime_data
     if not outlet.manual_configured:
         return
+    if outlet.mapped:
+        if "limit_control" in outlet.sources:
+            _add_mapped_numbers(outlet, entry, async_add_entities)
+        return
     entities = []
     power_role = None
     for role in ("session_power", "power_limit"):
@@ -53,6 +57,34 @@ async def async_setup_entry(hass, entry, async_add_entities):
     add_current_when_ready()
     if not registered:
         entry.async_on_unload(outlet.async_add_listener(add_current_when_ready))
+
+
+def _add_mapped_numbers(outlet, entry, async_add_entities):
+    """Wait for the native range or conversion inputs before exposing a number."""
+    waiting = {
+        "current_limit_request": CurrentLimitRequest,
+        "power_limit_request_kw": KilowattLimitRequest,
+    }
+
+    @callback
+    def add_when_ready():
+        reading = outlet.data
+        if not reading:
+            return
+        ready = {
+            "current_limit_request": reading.adjustable_current is not None,
+            "power_limit_request_kw": (
+                reading.snapshot.capabilities.max_power_w is not None
+            ),
+        }
+        for key in list(waiting):
+            if ready[key]:
+                entity_class = waiting.pop(key)
+                async_add_entities([entity_class(outlet, key, "limit_control")])
+
+    add_when_ready()
+    if waiting:
+        entry.async_on_unload(outlet.async_add_listener(add_when_ready))
 
 
 class PowerLimitRequest(OutletEntity, NumberEntity):
@@ -101,6 +133,52 @@ class PowerLimitRequest(OutletEntity, NumberEntity):
         require_sent(await self.coordinator.async_request_power(watts))
 
 
+class KilowattLimitRequest(OutletEntity, NumberEntity):
+    """A kW ceiling is converted exactly to whole watts at the adapter boundary."""
+
+    _attr_device_class = NumberDeviceClass.POWER
+    _attr_native_unit_of_measurement = UnitOfPower.KILO_WATT
+    _attr_mode = NumberMode.BOX
+
+    @property
+    def available(self):
+        return super().available and self._caps.max_power_w is not None
+
+    @property
+    def _caps(self):
+        reading = self.coordinator.data
+        return reading.snapshot.capabilities if reading else None
+
+    @property
+    def native_min_value(self):
+        caps = self._caps
+        return (caps.min_power_w or 0) / 1000 if caps else 0.0
+
+    @property
+    def native_max_value(self):
+        caps = self._caps
+        return (caps.max_power_w or 0) / 1000 if caps else 0.0
+
+    @property
+    def native_step(self):
+        caps = self._caps
+        return (caps.power_step_w or 1) / 1000 if caps else 0.001
+
+    @property
+    def native_value(self):
+        reading = self.coordinator.data
+        if reading is None:
+            return None
+        if reading.confirmed_power_limit_w is not None:
+            return reading.confirmed_power_limit_w / 1000
+        if reading.control_ma is not None and reading.watts_per_amp:
+            return reading.control_ma * reading.watts_per_amp / 1_000_000
+        return None
+
+    async def async_set_native_value(self, value: float):
+        require_sent(await self.coordinator.async_request_power(_thousandths(value)))
+
+
 class CurrentLimitRequest(OutletEntity, NumberEntity):
     """Explicit manual current request in A. Never used on W-only chargers."""
 
@@ -138,18 +216,22 @@ class CurrentLimitRequest(OutletEntity, NumberEntity):
     @property
     def native_value(self):
         reading = self.coordinator.data
+        if reading and self.coordinator.mapped:
+            return reading.control_ma / 1000 if reading.control_ma is not None else None
         if reading and (ma := reading.snapshot.current_limit_ma) is not None:
             return ma / 1000
         return None
 
     async def async_set_native_value(self, value: float):
-        try:
-            scaled = Decimal(str(value)) * 1000
-            ma = (
-                int(scaled)
-                if scaled.is_finite() and scaled == scaled.to_integral_value()
-                else 0
-            )
-        except DecimalException:
-            ma = 0
-        require_sent(await self.coordinator.async_request_current(ma))
+        require_sent(await self.coordinator.async_request_current(_thousandths(value)))
+
+
+def _thousandths(value: float) -> int:
+    """Convert kW to W or A to mA without rounding a fractional setpoint."""
+    try:
+        scaled = Decimal(str(value)) * 1000
+        if scaled.is_finite() and scaled == scaled.to_integral_value():
+            return int(scaled)
+    except DecimalException:
+        pass
+    return 0
