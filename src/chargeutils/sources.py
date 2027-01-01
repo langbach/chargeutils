@@ -49,6 +49,7 @@ SOURCES = {
         {
             "plug": ("binary_sensor",),
             "supply": ("binary_sensor",),
+            "discharging": ("binary_sensor",),
             "charging": ("binary_sensor",),
             "current_limit": ("number", "sensor"),
             "power": ("sensor",),
@@ -65,6 +66,7 @@ SOURCES = {
             "enabled": ("switch", "binary_sensor"),
             "limit": ("sensor", "number"),
             "power": ("sensor",),
+            "export_power": ("sensor",),
             "energy": ("sensor",),
             "active_phases": ("sensor", "number", "select", "switch"),
             **ENTITY_CONTROLS,
@@ -83,7 +85,8 @@ CONTROL_DOMAINS = {
 MATTER_KEYS = {
     "power_limit": "evse_user_max_charge_power",
     "charge_control": "evse_charging_switch",
-    "plug": "evse_plug_state",
+    "plug": "evse_plug",
+    "discharging": "evse_discharging_status",
     "charging": "evse_charging_status",
     "supply": "evse_supply_state",
     "current_limit": "evse_user_max_charge_current",
@@ -97,6 +100,10 @@ def mapping_errors(
     limit_scope: str | None,
     control_scope: str | None = None,
     phase_values: tuple[str, str] = DEFAULT_PHASE_VALUES,
+    *,
+    idle_states: Collection[str] = (),
+    discharging_states: Collection[str] = (),
+    disconnected_states: Collection[str] = (),
 ) -> dict[str, str]:
     """Validate resolved roles. Allow paired feedback and control."""
     errors = {}
@@ -112,12 +119,42 @@ def mapping_errors(
         if entity in seen and not shared:
             errors[role] = "duplicate"
         seen[entity] = role
-    for role, names in (("connected", connected_states), ("charging", charging_states)):
-        if role not in sources:
-            # A saved registry ID can temporarily be unresolved.
-            continue
-        status = sources[role].startswith("sensor.")
-        if status != bool(names) or {"unknown", "unavailable"}.intersection(names):
+    # A saved registry ID can temporarily be unresolved.
+    connected = sources.get("connected")
+    charging = sources.get("charging")
+    if connected and connected.startswith("sensor.") != bool(connected_states):
+        errors["connected_states"] = "invalid_states"
+    status = charging is not None and charging.startswith("sensor.")
+    if status and not (charging_states or idle_states or discharging_states):
+        errors["charging_states"] = "invalid_states"
+    shared_status = charging is not None and charging == connected
+    used: set[str] = set()
+    for role, names in (
+        ("charging", charging_states),
+        ("idle", idle_states),
+        ("discharging", discharging_states),
+    ):
+        if (
+            (names and charging is not None and not status)
+            or used.intersection(names)
+            or (shared_status and not set(names).issubset(connected_states))
+        ):
+            errors[f"{role}_states"] = "invalid_states"
+        used.update(names)
+    if disconnected_states and (
+        set(disconnected_states).intersection(connected_states)
+        or not connected
+        or not connected.startswith("sensor.")
+    ):
+        errors["disconnected_states"] = "invalid_states"
+    for role, names in (
+        ("connected", connected_states),
+        ("disconnected", disconnected_states),
+        ("charging", charging_states),
+        ("idle", idle_states),
+        ("discharging", discharging_states),
+    ):
+        if any(not s.strip() or s in ("unknown", "unavailable") for s in names):
             errors[f"{role}_states"] = "invalid_states"
     if "limit" in sources and limit_scope not in ("outlet", "site"):
         errors["limit_scope"] = "missing_scope"
@@ -186,8 +223,12 @@ def matches(item: RegistrySource, role: str, primary: RegistrySource) -> bool:
             ),
         }.get(role)
         return allowed is not None and item.unique_id in allowed
-    if primary.translation_key != MATTER_KEYS["plug"]:
+    # Earlier CU entries used evse_plug_state. Keep the saved registry ID.
+    plug_keys = (MATTER_KEYS["plug"], "evse_plug_state")
+    if primary.translation_key not in plug_keys:
         return False
+    if role == "plug":
+        return item.translation_key in plug_keys
     if role == "power":
         return item.device_class == "power" or item.original_device_class == "power"
-    return item.translation_key == MATTER_KEYS[role]
+    return role in MATTER_KEYS and item.translation_key == MATTER_KEYS[role]

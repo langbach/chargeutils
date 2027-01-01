@@ -5,6 +5,12 @@ requests for one outlet. It does no I/O. Existing charge-only commands,
 current limits in mA and adapters remain unchanged. Never translate a
 directional request into a legacy charge-only command.
 
+Pass `charging_activity` to `Snapshot` when constructing `OutletPower`.
+The experimental wrapper now exposes a read-only property. Its separate
+constructor argument has been removed. The old import of `ChargingActivity`
+still refers to the same enum in `model`. Reassess the outlet and permission
+from fresh authoritative inputs before dispatch.
+
 ## Phase 1 · immediate control
 
 The energy manager decides when to send a request and chooses the limits.

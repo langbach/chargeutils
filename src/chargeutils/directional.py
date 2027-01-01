@@ -6,6 +6,7 @@ from enum import StrEnum
 
 from .checks import _outside
 from .model import Action, Capabilities, Context, Reason, Snapshot, _aware, _positive
+from .model import ChargingActivity as ChargingActivity
 
 
 class PowerProfile(StrEnum):
@@ -37,12 +38,6 @@ class PowerCapabilities:
         if PowerProfile.V2H in profiles:
             return PowerProfile.V2H
         return PowerProfile.V2G
-
-
-class ChargingActivity(StrEnum):
-    IDLE = "idle"
-    CHARGING = "charging"
-    DISCHARGING = "discharging"
 
 
 class EnergyDirection(StrEnum):
@@ -89,7 +84,6 @@ class OutletPower:
     """A fresh assessment for one outlet. Missing activity is unknown."""
 
     snapshot: Snapshot
-    charging_activity: ChargingActivity | None
     envelope: PowerEnvelope
     revision: int
     expires_at: datetime
@@ -130,10 +124,10 @@ class OutletPower:
             self.start_allowed, EnergyDirection
         ):
             raise ValueError("Expected a direction for start permission")
-        if self.charging_activity is not None and not isinstance(
-            self.charging_activity, ChargingActivity
-        ):
-            raise ValueError("Expected an explicit charging activity")
+
+    @property
+    def charging_activity(self) -> ChargingActivity | None:
+        return self.snapshot.charging_activity
 
     def start(self, *, direction: EnergyDirection, target_w: int) -> "PowerRequest":
         return PowerRequest(

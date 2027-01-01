@@ -15,6 +15,8 @@ SUITES = {
     "checks": ["contract"],
     "directional": ["directional", "directional_simulator"],
     "home_assistant": [
+        "activity",
+        "idle_display",
         "dispatch_safety",
         "manual_guard",
         "watt_path",
@@ -78,16 +80,83 @@ FAULTS = {
         ),
     ],
     "home_assistant": [
+        ("transaction conflict", "conflict or len(connections)", "len(connections)"),
+        ("prior transaction", "if _mismatched(reading.state, identity):", "if False:"),
+        ("old generation", "generation < self._highest_generation", "False"),
+        ("carry over replug", "or stamp < since\n", "or False\n"),
+        ("direction conflict", "True in imports and True in exports", "False"),
+        ("contradict flag", "or len(imports) > 1", "or False"),
+        (
+            "ignore disconnect flow",
+            "or True in exports or transferring",
+            "or transferring",
+        ),
+        ("ignore flow state", "True in exports or transferring", "True in exports"),
+        ("any unit", 'if unit not in ("W", "kW"):', "if False:"),
+        (
+            "assume connected",
+            'if active or state == "occupied"',
+            'if active or state in ("occupied", "preparing")',
+        ),
+        ("reverse signed flow", "exports.add(watts < 0)", "exports.add(watts > 0)"),
+        ("negative import", "(watts < 0 and not signed)", "False"),
+        ("round away flow", "channel.add(watts > 0)", "channel.add(int(watts) > 0)"),
+        ("accept net meter", 'role == "power" and not self._power_kind', "False"),
+        (
+            "one zero",
+            'zero_channels == {"power", "export_power"}',
+            "bool(zero_channels)",
+        ),
+        ("split sample times", "len(samples) > 1", "False"),
+        ("off means idle", "idle = not connected or", "idle = False in imports or"),
+        (
+            "unlisted state",
+            "and plug.state not in self._disconnected_states",
+            "and False",
+        ),
+        ("native boundary", "if expiry <= now:", "if expiry < now:"),
+        ("mapped boundary", "seconds=age, microseconds=1", "seconds=age"),
+        ("conflicting times", "stamp is not None and candidate != stamp", "False"),
+        (
+            "undated meter",
+            "state, watts, stamp = meter.state, meter.watts, meter.stamp",
+            "state, watts, stamp = meter.state, meter.watts, meter.stamp or now",
+        ),
+        (
+            "trust OCPP label",
+            "charging=False if charging is False else None",
+            "charging=charging",
+        ),
+        ("invert discharge", "discharging=True)", "discharging=False)"),
+        ("drop idle state", "replace(source, idle=True)", "source"),
+        (
+            "both flags off",
+            "idle = not connected",
+            "idle = (False in exports and False in imports) or not connected",
+        ),
+        ("signed zero", "idle |= watts == 0", "idle |= False"),
+        ("trust old flag", "now - stamp >= _NATIVE_AGE", "now - stamp > _NATIVE_AGE"),
+        (
+            "lose sample deadline",
+            "_mapped_expiry(min(report, stamp), age, now)",
+            "_mapped_expiry(report, age, now)",
+        ),
         ("bypass arming", "if not self._manual or since is None:", "if since is None:"),
         (
             "ignore final handover",
-            "if permission != self._permission():\n                return Handoff.NOT_SENT\n            if starting:",
-            "if False:\n                return Handoff.NOT_SENT\n            if starting:",
+            "if permission != self._permission(trace):\n"
+            '                return refuse(Reason.UNGUARDED, "gate")\n'
+            "            if starting:",
+            "if False:\n"
+            '                return refuse(Reason.UNGUARDED, "gate")\n'
+            "            if starting:",
         ),
         (
             "stale watts",
-            "if watts is None:\n                    return Handoff.NOT_SENT\n                if native",
-            "if False:\n                    return Handoff.NOT_SENT\n                if native",
+            "watts = self._resolve(ceiling_w, reading, trace)\n"
+            "                if watts is None:",
+            "watts = self._resolve(ceiling_w, reading, trace)\n"
+            "                if False:",
         ),
         ("ignore watt bounds", "limits and limits.permits(ceiling_w)", "limits"),
         ("wrong outlet", "or binding.matches(cpid, port) is not True", "or False"),

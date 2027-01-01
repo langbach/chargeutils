@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from chargeutils.cli import _snapshot
+
 
 def cli(*args: str, data: str = "", status: int = 0) -> str:
     process = subprocess.run(
@@ -34,6 +36,16 @@ def test_pipeline(profile: str) -> None:
     result = cli("apply", data=plan)
     assert "limits" not in json.loads(result)["snapshot"]
     assert "current_limit_kind" not in json.loads(result)["snapshot"]
+    for document in (initial, result):
+        payload = json.loads(document)["snapshot"]
+        assert "charging_activity" not in payload
+        assert "reportable_activity" not in payload["capabilities"]
+        assert _snapshot(payload).charging_activity is None
+        with pytest.raises(ValueError):
+            _snapshot(dict(payload, charging_activity=None))
+        payload["capabilities"]["reportable_activity"] = []
+        with pytest.raises(ValueError):
+            _snapshot(payload)
     report = json.loads(cli("verify", data=result))
     assert report["evidence"] == "within_limit"
     assert report["power_w"] == 6900

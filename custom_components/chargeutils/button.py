@@ -35,7 +35,9 @@ class PhaseButton(OutletEntity, ButtonEntity):
         self._count = count
 
     async def async_press(self):
-        require_sent(await self.coordinator.async_request_phases(self._count))
+        require_sent(
+            await self.coordinator.async_request_phases(self._count, caller="button")
+        )
 
 
 class ManualActionButton(OutletEntity, ButtonEntity):
@@ -46,4 +48,6 @@ class ManualActionButton(OutletEntity, ButtonEntity):
         self._action = action
 
     async def async_press(self):
-        require_sent(await self.coordinator.async_request_switch(self._action))
+        require_sent(
+            await self.coordinator.async_request_switch(self._action, caller="button")
+        )

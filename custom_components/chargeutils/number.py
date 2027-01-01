@@ -130,7 +130,13 @@ class PowerLimitRequest(OutletEntity, NumberEntity):
             )
         except DecimalException:
             watts = 0
-        require_sent(await self.coordinator.async_request_power(watts))
+        require_sent(
+            await self.coordinator.async_request_power(
+                watts,
+                caller="number",
+                original=(value, "W"),
+            )
+        )
 
 
 class KilowattLimitRequest(OutletEntity, NumberEntity):
@@ -176,7 +182,13 @@ class KilowattLimitRequest(OutletEntity, NumberEntity):
         return None
 
     async def async_set_native_value(self, value: float):
-        require_sent(await self.coordinator.async_request_power(_thousandths(value)))
+        require_sent(
+            await self.coordinator.async_request_power(
+                _thousandths(value),
+                caller="number",
+                original=(value, "kW"),
+            )
+        )
 
 
 class CurrentLimitRequest(OutletEntity, NumberEntity):
@@ -223,7 +235,13 @@ class CurrentLimitRequest(OutletEntity, NumberEntity):
         return None
 
     async def async_set_native_value(self, value: float):
-        require_sent(await self.coordinator.async_request_current(_thousandths(value)))
+        require_sent(
+            await self.coordinator.async_request_current(
+                _thousandths(value),
+                caller="number",
+                original=(value, "A"),
+            )
+        )
 
 
 def _thousandths(value: float) -> int:

@@ -84,8 +84,10 @@ the outlet and meter yourself. Only the connection source is required.
 2. For **Charging or status**, use a separate binary sensor or enter the
    charging states for a status sensor. To reuse the first status sensor,
    leave this selector empty and fill in **Charging states**. For example,
-   a simulated sensor might use `Paused, Charging` for connected and
-   `Charging` for charging. Other known states give false.
+   a sensor might use `Paused, Charging, Export` for connected. Enter
+   `Charging` for charging, `Export` for discharging and `Paused` for idle
+   only if it excludes both flows. Keep these lists disjoint. List known
+   unplugged states separately. Other states leave activity unknown.
 3. For **Charging enabled**, choose a switch or binary sensor that reports
    permission. Check what `on` means. Select **On means paused** only if
    `on` blocks charging. Leave this role empty for command-only chargers.
@@ -98,6 +100,10 @@ the outlet and meter yourself. Only the connection source is required.
 5. Select separate power (W or kW) and energy (Wh or kWh) sensors if
    available. The new outlet shows power in kW and energy in kWh. Check
    whether the source measures one session or a running total.
+   Leave power direction blank for display only. For activity, confirm
+   `import` into the EV or `signed` (both directions, positive into the EV,
+   zero only at rest). An export channel measures power from the EV.
+   Each meter needs a source timestamp for activity.
 
 Compare the readings while unplugged, plugged in, paused and charging.
 Each role accepts a maximum age in seconds (default 900).
@@ -158,6 +164,44 @@ A refused request fails the action with a reason. Check **Last manual request**
 Give a replacement permission switch a distinct ID and select it again in
 **Configure**. A configured power source stays bound when it temporarily
 disappears from Options. Select a replacement explicitly.
+
+## Follow a request in a source build
+
+Open **Last request** on the outlet and expand its attributes. Copy
+**Trace ID**. **Last step** shows how far the request got. The sensor can
+show a new reading while the observation window is still open. Another
+reading can change that verdict before the window closes.
+
+In **Settings → Devices & services → Chargeutils**, open the menu for the
+outlet and download diagnostics. Search the `requests` list for that ID.
+It contains the last 50 finished requests, including refusals. Reloading
+the entry or restarting HA clears this in-memory list.
+
+Read `steps` in order. For example, a 7 kW request at 230 V on three phases
+can become 10 A after rounding down to a 1 A step. Look for the number
+and value in `call.data`, then check `answer`. If there was no call, read
+`reason` and `detail` first. A completed HA service alone leaves the
+charger's answer unknown. Check `confirmation` for the fresh reading
+and its time. A confirmed setting and a meter above the limit can coexist.
+
+The activity log (Logbook) shows a summary. For the full event, listen
+for `chargeutils_request` in **Developer tools → Events** or use that event
+type in an automation. Its data has the same fields as a diagnostics
+record. A refusal finishes immediately. A sent request can take the
+whole observation window and a late HA reply to finish.
+
+For one summary per request, set the `chargeutils` logger to `info`.
+For a line per step as well, use `debug` in your existing logger settings.
+
+```yaml
+logger:
+  logs:
+    chargeutils: debug
+```
+
+[The contract](contract.md#request-traces) explains the fields. CU masks
+ID tags in its own traces. HA service histories and the original integration
+can have their own logs. Review those separately before sharing them.
 
 ## What to check before using the readings
 

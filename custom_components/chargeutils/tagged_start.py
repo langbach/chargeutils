@@ -8,8 +8,9 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.service import async_register_admin_service
 
-from . import DOMAIN, Handoff
-from .lib.model import Action
+from . import DOMAIN, Handoff, trace_log
+from .lib.model import Action, Reason
+from .lib.trace import Trace, best_effort
 
 
 def _target(hass, outlet, button):
@@ -55,9 +56,39 @@ def matches_control(hass, control, cpid, port):
     return matched
 
 
+@best_effort
+def _trace_outlet(trace, outlet):
+    trace.log = outlet.traces
+    target = outlet.target
+    if target is not None:
+        trace.step("target", station=target.station, outlet=target.outlet)
+
+
 def register(hass):
     async def start(call):
-        button = er.async_get(hass).async_get(call.data["outlet"])
+        trace = Trace(trace_log(hass), "ocpp")
+        trace.receive(
+            action=Action.START,
+            caller="chargeutils.start_transaction",
+            tagged=True,
+        )
+        with trace.abort_on_error():
+            record = await dispatch(call, trace)
+        if record.ha_reply is not Handoff.HA_COMPLETED:
+            raise HomeAssistantError(
+                "Tagged start not confirmed. Check the outlet before retrying."
+            )
+
+    async def dispatch(call, trace):
+        entity_id = call.data["outlet"]
+        trace.step("target", entity_id=entity_id)
+
+        def refuse(reason, detail):
+            trace.refuse(reason, "target")
+            trace.handoff = Handoff.NOT_SENT
+            trace.finish(detail=detail)
+
+        button = er.async_get(hass).async_get(entity_id)
         tag = call.data["id_tag"]
         if (
             not button
@@ -70,6 +101,7 @@ def register(hass):
             or not tag.isprintable()
             or tag.strip() != tag
         ):
+            refuse(Reason.UNSUPPORTED, "invalid_button_or_tag")
             raise HomeAssistantError("Invalid start button or ID tag")
         entry = hass.config_entries.async_get_entry(button.config_entry_id)
         if (
@@ -77,29 +109,29 @@ def register(hass):
             or entry.state is not ConfigEntryState.LOADED
             or entry.data["backend"] != "ocpp"
         ):
+            refuse(Reason.UNSUPPORTED, "no_loaded_ocpp_outlet")
             raise HomeAssistantError("Select a loaded OCPP outlet")
         outlet = entry.runtime_data
+        _trace_outlet(trace, outlet)
         if outlet.manual_armed and not outlet._same_handover():
             outlet.set_manual_armed(False)
         target = _target(hass, outlet, button)
         if target is None:
+            refuse(Reason.STALE_CONTEXT, "no_idle_connector")
             raise HomeAssistantError("No matching idle OCPP connector")
         # Even a transient reassignment while queued invalidates this start.
         switch_id = outlet.ids["charge_control"]
         initial = hass.states.get(switch_id)
-        record = await outlet._request(
+        return await outlet._request(
             "start",
             action=Action.START,
             id_tag=tag,
+            trace=trace,
             valid_target=lambda: (
                 hass.states.get(switch_id) is initial
                 and _target(hass, outlet, button) == target
             ),
         )
-        if record.ha_reply is not Handoff.HA_COMPLETED:
-            raise HomeAssistantError(
-                "Tagged start not confirmed. Check the outlet before retrying."
-            )
 
     async_register_admin_service(
         hass,

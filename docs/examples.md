@@ -1,13 +1,12 @@
 # Using Chargeutils with a planner
 
-A cheap hour starts at 02:00. At 02:05 the planner still requests charging.
-The car is connected, but the charger reports a suspended session and 0 W.
-A notification can tell you to check the car. Starting a second controller
-would make it harder to work out why it paused.
+A cheap hour starts at 02:00. At 02:10 the planner still requests charging.
+The car is connected. Is it idle, charging or supplying the house? A suspended
+session and zero import alone leave the answer open.
 
-Chargeutils 0.1.0 reads the outlet through the OCPP or Matter integration
-already connected to Home Assistant. It needs no credentials for your planner.
-The examples combine entities in HA or use a local simulator.
+The notification requires a build with the `charging_activity` sensor.
+Check the outlet device before enabling it. The examples combine entities
+in HA or use a local simulator. No planner credentials are needed.
 
 ## Compatibility
 
@@ -31,10 +30,12 @@ editor of a new HA automation. Choose the [EV Smart Charging](https://github.com
 request sensor for the same car. The example uses its default name,
 `sensor.ev_smart_charging_charging`.
 
-The automation checks once, five minutes after the request turns on. It
-creates one persistent notification if the vehicle has been connected and
-charging has been off for the full five minutes. It stays silent if either
-reading is missing. A late plug-in or an HA restart can skip the check.
+Ten minutes into a continuous request the automation checks the plan again.
+It skips disconnected outlets and both active directions. A connected, idle
+vehicle triggers one notification. Missing evidence produces a separate
+verification message. This point check says nothing about earlier flow.
+An HA restart or automation reload can cancel the timer. Choose role ages
+that suit the source cadence. The default 900 s can predate the plan.
 The planner's keep-on option, the vehicle's own timer and its battery target
 can all explain a pause. Check those before treating the message as a fault.
 

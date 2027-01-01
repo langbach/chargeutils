@@ -46,6 +46,13 @@ def _mapping_schema() -> vol.Schema:
             fields[vol.Optional("phase_three")] = str
         if role in ("connected", "charging"):
             fields[vol.Optional(f"{role}_states")] = str
+        if role == "connected":
+            fields[vol.Optional("disconnected_states")] = str
+        if role == "charging":
+            fields[vol.Optional("idle_states")] = str
+            fields[vol.Optional("discharging_states")] = str
+        if role == "power":
+            fields[vol.Optional("power_kind")] = vol.In(["import", "signed"])
         if role == "enabled":
             fields[vol.Optional("inverted", default=False)] = bool
         if role == "limit":
@@ -148,7 +155,14 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             connected = _state_names(values.get("connected_states", ""))
             charging = _state_names(values.get("charging_states", ""))
-            if charging and "charging" not in selected and "connected" in selected:
+            idle = _state_names(values.get("idle_states", ""))
+            discharge = _state_names(values.get("discharging_states", ""))
+            disconnected = _state_names(values.get("disconnected_states", ""))
+            if (
+                (charging or idle or discharge)
+                and "charging" not in selected
+                and "connected" in selected
+            ):
                 selected["charging"] = selected["connected"]
             scope = values.get("limit_scope")
             control_scope = values.get("control_scope")
@@ -157,8 +171,18 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 values.get("phase_three") or DEFAULT_PHASE_VALUES[1],
             )
             errors = mapping_errors(
-                selected, connected, charging, scope, control_scope, phase_values
+                selected,
+                connected,
+                charging,
+                scope,
+                control_scope,
+                phase_values,
+                idle_states=idle,
+                discharging_states=discharge,
+                disconnected_states=disconnected,
             )
+            if values.get("power_kind") and "power" not in selected:
+                errors["power_kind"] = "invalid_mapping"
             ages = {}
             for role in selected:
                 field = f"{role}_max_age"
@@ -197,6 +221,10 @@ class ChargeutilsFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         "mapping": {
                             "connected_states": connected,
                             "charging_states": charging,
+                            "idle_states": idle,
+                            "discharging_states": discharge,
+                            "disconnected_states": disconnected,
+                            "power_kind": values.get("power_kind"),
                             "inverted": values.get("inverted") is True,
                             "limit_scope": scope,
                             "control_scope": control_scope,

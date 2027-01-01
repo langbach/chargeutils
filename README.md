@@ -33,9 +33,16 @@ of permission. The CLI uses simulated chargers exclusively.
 
 | What do you want to check? | Example |
 | --- | --- |
-| The car stayed idle during a planned window | [EV Smart Charging notification](docs/examples.md#1-check-a-planned-window) |
+| Is the car idle ten minutes in? | [EV Smart Charging notification][plan] |
 | The plan called for more power than the car used | [EMHASS history card](docs/examples.md#2-compare-planned-and-reported-power) |
 | How a controller budget translates into a limit | [evcc simulator replay](docs/examples.md#3-replay-an-evcc-budget-offline) |
+
+[plan]: docs/examples.md#1-check-a-planned-window
+
+In this checkout, [outlet activity](docs/contract.md#outlet-activity) reports
+`idle`, `charging` or `discharging` when the evidence is sufficient. The HA
+enum displays the same value as Python's `Snapshot.charging_activity`.
+An unknown direction stays unknown even if charging is off.
 
 See [what each backend exposes](docs/examples.md#compatibility) before you choose a source.
 

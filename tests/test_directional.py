@@ -35,8 +35,14 @@ CAP = DirectionCapabilities(
 IDLE = OutletPower(
     capabilities=BIDIRECTIONAL,
     home_demand_w=2000,
-    snapshot=Snapshot(CTX, Capabilities(), NOW, connected=True, power_w=0),
-    charging_activity=ChargingActivity.IDLE,
+    snapshot=Snapshot(
+        CTX,
+        Capabilities(),
+        NOW,
+        connected=True,
+        power_w=0,
+        charging_activity=ChargingActivity.IDLE,
+    ),
     envelope=PowerEnvelope(max_charge_w=4000, max_discharge_w=2000),
     revision=1,
     expires_at=NOW + AGE,
@@ -69,9 +75,11 @@ def test_directional_lifecycle(
     active = replace(
         idle,
         snapshot=replace(
-            idle.snapshot, context=replace(CTX, session_id="tx"), power_w=watts
+            idle.snapshot,
+            context=replace(CTX, session_id="tx"),
+            power_w=watts,
+            charging_activity=activity,
         ),
-        charging_activity=activity,
     )
     assert check(start, active) == Reason.STALE_CONTEXT
     assert (
@@ -103,10 +111,9 @@ def test_directional_lifecycle(
     assert check(change, zero) == Reason.OUT_OF_RANGE
     assert check(active.stop(direction=direction), zero) is None
     assert check(active.stop(direction=opposite), zero) == Reason.STALE_CONTEXT
-    assert (
-        check(active.stop(direction=direction), replace(zero, charging_activity=None))
-        is None
-    )
+    unknown = replace(zero, snapshot=replace(zero.snapshot, charging_activity=None))
+    assert unknown.charging_activity is None
+    assert check(active.stop(direction=direction), unknown) is None
 
 
 def test_revalidate_at_dispatch() -> None:
@@ -149,10 +156,8 @@ def test_revalidate_at_dispatch() -> None:
         == Reason.OUT_OF_RANGE
     )
     for activity in [None, ChargingActivity.CHARGING, ChargingActivity.DISCHARGING]:
-        assert (
-            check(START, replace(idle, charging_activity=activity))
-            == Reason.STALE_CONTEXT
-        )
+        changed = replace(idle.snapshot, charging_activity=activity)
+        assert check(START, replace(idle, snapshot=changed)) == Reason.STALE_CONTEXT
     for observation in [
         replace(idle.snapshot, context=replace(CTX, epoch="next")),
         replace(idle.snapshot, context=replace(CTX, target=Target("station", "2"))),
@@ -174,8 +179,11 @@ def test_invalid_requests() -> None:
         with pytest.raises(ValueError):
             replace(START, target_w=bad_target)
     station = replace(CTX, target=Target("station", None))
-    with pytest.raises(ValueError):
-        replace(IDLE, snapshot=replace(IDLE.snapshot, context=station))
+    with pytest.raises(ValueError, match="Expected an outlet"):
+        replace(
+            IDLE,
+            snapshot=replace(IDLE.snapshot, context=station, charging_activity=None),
+        )
     with pytest.raises(ValueError):
         replace(START, context=station)
     with pytest.raises(ValueError):
@@ -187,7 +195,7 @@ def test_invalid_requests() -> None:
     with pytest.raises(ValueError):
         replace(IDLE, start_allowed="discharge")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        replace(IDLE, charging_activity="idle")  # type: ignore[arg-type]
+        replace(IDLE.snapshot, charging_activity="idle")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         replace(IDLE, discharge=Capabilities())  # type: ignore[arg-type]
     with pytest.raises(ValueError):

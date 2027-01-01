@@ -32,7 +32,8 @@
           "session_current": "Bekræftet strømgrænse for sessionen",
           "export_power": "Afladningseffekt på stikket (W eller kW)",
           "power": "Effekt på stikket (W eller kW)",
-          "current_limit": "Strømgrænse (A eller mA)"
+          "current_limit": "Strømgrænse (A eller mA)",
+          "discharging": "Afladning i gang"
         }
       },
       "simulator": {
@@ -72,17 +73,24 @@
           "active_phases_max_age": "Maks. alder (s) for aktivt antal faser",
           "charge_control_max_age": "Maks. alder (s) for ladekontakt",
           "limit_control_max_age": "Maks. alder (s) for skrivbar grænse for stikket",
-          "phase_control_max_age": "Maks. alder (s) for fasestyring"
+          "phase_control_max_age": "Maks. alder (s) for fasestyring",
+          "idle_states": "Statusværdier for hvile",
+          "discharging_states": "Statusværdier for afladning",
+          "disconnected_states": "Statusværdier for frakoblet bil",
+          "export_power": "Målt effekt fra bilen (W eller kW)",
+          "export_power_max_age": "Maks. alder i sekunder for afladningseffekt",
+          "power_kind": "Retning for målt effekt"
         },
         "data_description": {
           "connected_states": "Kun ved status. Medtag også opladning.",
-          "charging_states": "Uden særskilt valg bruges samme status.",
+          "charging_states": "Kun én liste pr. værdi. Tom sensor genbruger status.",
           "limit_scope": "Vælg, hvis du har angivet en grænse.",
           "voltage": "Faser og spænding kræves for at vise A i kW.",
           "charge_control": "Valget om pause gælder begge kontakter.",
           "control_scope": "Kun dette stik kan styres.",
           "active_phases": "Vælg denne, hvis antallet varierer.",
-          "phase_control": "Standard er 1 og 3. Angiv valgets tekst eller on og off."
+          "phase_control": "Standard er 1 og 3. Angiv valgets tekst eller on og off.",
+          "power_kind": "Import til bil, signed for ±, tom for visning."
         }
       }
     },
@@ -172,7 +180,29 @@
         "name": "Effektgrænse"
       },
       "last_request": {
-        "name": "Seneste anmodning"
+        "name": "Seneste anmodning",
+        "state_attributes": {
+          "trace_id": {"name": "Spor-id"},
+          "last_step": {
+            "name": "Seneste trin",
+            "state": {
+              "request": "Anmodning",
+              "target": "Mål",
+              "context": "Kontekst",
+              "gate": "Kontrol af tilladelse",
+              "range": "Kontrol af grænser",
+              "translation": "Omregning",
+              "rounding": "Afrunding",
+              "ordering": "Rækkefølge og frist",
+              "call": "Servicekald",
+              "answer": "Svar",
+              "observation": "Observation",
+              "confirmation": "Efterkontrol",
+              "error": "Fejl",
+              "cancelled": "Annulleret"
+            }
+          }
+        }
       },
       "charging_activity": {
         "name": "Ladeaktivitet",
