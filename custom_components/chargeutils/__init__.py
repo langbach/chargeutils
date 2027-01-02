@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 
 from homeassistant.const import STATE_UNAVAILABLE, Platform
@@ -37,6 +37,7 @@ from .lib.sources import (
     matches,
     phase_errors,
 )
+from .lib.trace import Trace, TraceLog, best_effort
 from .lib.verify import (
     ObservationWindow,
     PowerEvidence,
@@ -47,6 +48,7 @@ from .lib.verify import (
 )
 
 DOMAIN = "chargeutils"
+EVENT_REQUEST = f"{DOMAIN}_request"
 PLATFORMS = [
     Platform.BINARY_SENSOR,
     Platform.SENSOR,
@@ -96,6 +98,7 @@ class RequestRecord:
     bound_session_id: str | None = None
     sent_at: datetime | None = None
     deadline: datetime | None = None
+    trace: Trace | None = field(default=None, compare=False, repr=False)
 
     @property
     def state(self) -> str:
@@ -106,6 +109,8 @@ class RequestRecord:
     def as_attributes(self) -> dict[str, object]:
         return {
             "request_kind": self.kind,
+            "trace_id": self.trace.trace_id if self.trace else None,
+            "last_step": self.trace.last_step if self.trace else None,
             "operation": self.operation,
             "ha_reply": self.ha_reply.value,
             "protocol_acceptance": self.protocol_acceptance.value,
@@ -144,6 +149,10 @@ MAX_SESSIONS = 4096
 
 def _history_store(hass, entry):
     return Store(hass, 1, f"{DOMAIN}.sessions.{entry.entry_id}", private=True)
+
+
+def trace_log(hass):
+    return TraceLog(lambda record: hass.bus.async_fire(EVENT_REQUEST, record))
 
 
 class Outlet(DataUpdateCoordinator):
@@ -226,8 +235,10 @@ class Outlet(DataUpdateCoordinator):
         self._clock = clock
         self._verify_timeout = verify_timeout
         self.ids: dict[str, str] = {}
+        self.target: Target | None = None
         self.adapter: OcppAdapter | MatterAdapter | EntityAdapter | None = None
         self.unsubscribe = None
+        self.traces = trace_log(hass)
         self.last_record: RequestRecord | None = None
         self._last_dispatch = None
         self._active_handoff: Handoff | None = None
@@ -426,7 +437,7 @@ class Outlet(DataUpdateCoordinator):
         self.close()
         self.ids = ids
         self._effective_guard = effective_guard
-        target = Target(self.entry.data["device"], self.sources[primary])
+        self.target = target = Target(self.entry.data["device"], self.sources[primary])
         self.adapter = None
         allow = (
             self.manual_armed and self.manual_configured and effective_guard is not None
@@ -439,6 +450,12 @@ class Outlet(DataUpdateCoordinator):
                 ids,
                 connected_states=frozenset(mapping["connected_states"]),
                 charging_states=frozenset(mapping["charging_states"]),
+                idle_states=frozenset(mapping.get("idle_states", ())),
+                discharging_states=frozenset(mapping.get("discharging_states", ())),
+                disconnected_states=frozenset(mapping.get("disconnected_states", ()))
+                if "connected" in ids
+                else frozenset(),
+                power_kind=mapping.get("power_kind"),
                 inverted=mapping["inverted"],
                 limit_unit=mapping["limit_unit"],
                 limit_scope=mapping["limit_scope"],
@@ -472,8 +489,7 @@ class Outlet(DataUpdateCoordinator):
                     **{
                         k: v
                         for k, v in ids.items()
-                        if k != "export_power"
-                        and (k in self.all_sources or k == "session_power")
+                        if k in self.all_sources or k == "session_power"
                     },
                 )
             elif {"supply", "charging"} <= ids.keys():
@@ -489,6 +505,8 @@ class Outlet(DataUpdateCoordinator):
                     clock=lambda: self._clock(),
                     **ids,
                 )
+        if self.adapter:
+            self.adapter.traces = self.traces
         tracked = list(dict.fromkeys(ids.values()))
         if effective_guard and effective_guard not in tracked:
             tracked.append(effective_guard)
@@ -500,7 +518,7 @@ class Outlet(DataUpdateCoordinator):
 
     @callback
     def set_manual_armed(self, armed: bool) -> None:
-        """Arm or disarm manual writes at runtime. Always resets to False on reload/restart."""
+        """Arm or disarm manual writes until reload or restart."""
         can_arm = (
             self.manual_configured
             and self.adapter is not None
@@ -543,9 +561,15 @@ class Outlet(DataUpdateCoordinator):
                 measured_power_w=None,
                 power_evidence=PowerEvidence.UNKNOWN,
             )
-        self._stop_observing()
+            if self.last_record.trace:
+                self.last_record.trace.assessment = None
+        self._stop_observing("context_changed")
 
-    def _stop_observing(self):
+    def _stop_observing(self, detail="superseded"):
+        if self._window and self._active_handoff and self.last_record:
+            trace = self.last_record.trace
+            if trace:
+                trace.finish(detail=detail, verdict=self.last_record.verdict)
         if self._cancel_expiry is not None:
             self._cancel_expiry()
             self._cancel_expiry = None
@@ -562,10 +586,13 @@ class Outlet(DataUpdateCoordinator):
         assessment = self._window.assess(
             now=now, ha_reply=self._active_handoff or Handoff.UNKNOWN
         )
+        if self.last_record.trace:
+            self.last_record.trace.assessment = assessment
         bound = assessment.bound_context
         self.last_record = replace(
             self.last_record,
             ha_reply=assessment.ha_reply or Handoff.UNKNOWN,
+            protocol_acceptance=assessment.protocol_acceptance,
             verdict=assessment.verdict,
             offered_limit_ma=assessment.offered_limit_ma,
             offered_limit_w=assessment.offered_limit_w,
@@ -578,7 +605,7 @@ class Outlet(DataUpdateCoordinator):
         if self._active_handoff is not None and (
             self._expired or assessment.verdict is Verdict.CONTEXT_CHANGED
         ):
-            self._stop_observing()
+            self._stop_observing("deadline" if self._expired else "context_changed")
 
     @callback
     def evaluate_last_request(self) -> RequestRecord | None:
@@ -699,18 +726,17 @@ class Outlet(DataUpdateCoordinator):
             self.set_manual_armed(False)
         reading = self.adapter.read() if self.adapter else None
         if reading is not None:
-            if self.mapped:
-                if self._cancel_refresh:
-                    self._cancel_refresh()
-                    self._cancel_refresh = None
-                if reading.refresh_at:
-                    delay = (reading.refresh_at - self._clock()).total_seconds()
-                    # Identical reports advance last_reported without a state change.
-                    if self._window and not self._expired:
-                        delay = min(delay, 1)
-                    self._cancel_refresh = async_call_later(
-                        self.hass, max(0.01, delay), self._expire_sources
-                    )
+            if self._cancel_refresh:
+                self._cancel_refresh()
+                self._cancel_refresh = None
+            if reading.refresh_at:
+                delay = (reading.refresh_at - self._clock()).total_seconds()
+                # Identical reports advance last_reported without a state change.
+                if self.mapped and self._window and not self._expired:
+                    delay = min(delay, 1)
+                self._cancel_refresh = async_call_later(
+                    self.hass, max(0.01, delay), self._expire_sources
+                )
             self._remember_sources()
             if self._window is not None and not self._expired:
                 self._window.observe(
@@ -731,79 +757,117 @@ class Outlet(DataUpdateCoordinator):
         self.set_manual_armed(True)
         if not self.manual_armed:
             # STOP leaves out the reasons that only concern new sessions.
-            reason = self._refusal_reason(reading=self.data, action=Action.STOP)
-            raise HomeAssistantError(f"Manual control not armed: {reason}")
+            _, refusal = self._gate_refusal(self.data, Action.STOP, None, None)
+            assert refusal is not None
+            raise HomeAssistantError(f"Manual control not armed: {refusal[1]}")
 
-    def _refusal_reason(
-        self,
-        *,
-        reading,
-        action: Action | None = None,
-        ceiling_w: int | None = None,
-        milliamps: int | None = None,
-        refusal: Reason | None = None,
-    ) -> str:
+    def _gate_refusal(
+        self, reading, action, phases, ceiling_w
+    ) -> tuple[bool | None, tuple[Reason, str] | None]:
+        """Return the guard state and any refusal from the same check."""
         if not self.manual_configured or self.adapter is None:
-            return "not_configured"
+            return False, (Reason.UNGUARDED, "not_configured")
         if action is not Action.STOP and self._history_full:
-            return "session_history_full"
+            # This refusal precedes permission checks. Diagnostics must not
+            # invalidate the hand-over or replace the refusal with a read error.
+            try:
+                guard_on = self.adapter.guard_started_at() is not None
+            except (Exception, asyncio.CancelledError):
+                guard_on = None
+            return guard_on, (Reason.UNGUARDED, "session_history_full")
         if not self.adapter.yielding():
-            return "guard_not_on"
+            return False, (Reason.UNGUARDED, "guard_not_on")
         if not self.manual_armed:
-            return "manual_disabled"
+            return True, (Reason.UNGUARDED, "manual_disabled")
         if reading is None:
-            return "unavailable"
+            return True, (Reason.UNSUPPORTED, "unavailable")
+        if not self.mapped:
+            if phases is not None:
+                return True, (Reason.UNSUPPORTED, "unsupported")
+            if ceiling_w is not None and self.profile_type is not ProfileType.WATTS:
+                detail = self._unsupported_detail(reading, ceiling_w, None)
+                return True, (Reason.UNSUPPORTED, detail)
+        return True, None
+
+    def _unsupported_detail(self, reading, ceiling_w, milliamps):
+        """Explain an unsupported unit using the reading that led to refusal."""
         if self.mapped:
             if (
-                refusal is Reason.UNSUPPORTED
-                and ceiling_w is not None
+                ceiling_w is not None
                 and reading.adjustable_current
                 and not reading.watts_per_amp
             ):
                 return "unknown_phases"
-            return refusal.value if refusal else "not_sent"
-        if action is not None:
-            if action not in reading.snapshot.capabilities.actions:
-                return "unsupported"
-            return "context_changed"
-        if ceiling_w is not None:
+        elif ceiling_w is not None:
             if self.session_watts is None and self.phases not in (1, 3):
                 return "unknown_phases"
             if self.profile_type is None or reading.profile_type is None:
                 return "unknown_profile_type"
-            if reading.profile_type is not ProfileType.WATTS:
+            if (
+                self.profile_type is not ProfileType.WATTS
+                or reading.profile_type is not ProfileType.WATTS
+            ):
                 return "not_watt_profile"
             if reading.adjustable_power is None:
                 return "no_session_power"
-            if self.adapter.resolve_power_limit(ceiling_w, reading) is None:
-                return "out_of_range"
-            return "context_changed"
-        if milliamps is not None:
+        elif milliamps is not None:
             if reading.profile_type is ProfileType.WATTS:
                 return "watt_only_profile"
             if reading.adjustable_current is None:
                 return "not_adjustable"
-            if not reading.adjustable_current.permits(milliamps):
-                return "out_of_range"
-            return "context_changed"
-        return "not_sent"
+        return Reason.UNSUPPORTED.value
 
-    async def async_request_switch(self, action: Action) -> RequestRecord:
-        return await self._request(action.value, action=action)
+    async def async_request_switch(
+        self, action: Action, *, caller="api"
+    ) -> RequestRecord:
+        return await self._request(action.value, action=action, caller=caller)
 
-    async def async_request_phases(self, phases: int) -> RequestRecord:
-        return await self._request(f"phases_{phases}", phases=phases)
+    async def async_request_phases(self, phases: int, *, caller="api") -> RequestRecord:
+        return await self._request(f"phases_{phases}", phases=phases, caller=caller)
 
-    async def async_request_power(self, ceiling_w: int) -> RequestRecord:
-        return await self._request("power", ceiling_w=ceiling_w)
+    async def async_request_power(
+        self, ceiling_w: int, *, caller="api", original=None
+    ) -> RequestRecord:
+        return await self._request(
+            "power",
+            ceiling_w=ceiling_w,
+            caller=caller,
+            original=original,
+        )
 
-    async def async_request_current(self, milliamps: int) -> RequestRecord:
-        return await self._request("current", milliamps=milliamps)
+    async def async_request_current(
+        self, milliamps: int, *, caller="api", original=None
+    ) -> RequestRecord:
+        return await self._request(
+            "current",
+            milliamps=milliamps,
+            caller=caller,
+            original=original,
+        )
+
+    def new_trace(self, **fields):
+        trace = Trace(self.traces, self.entry.data["backend"])
+        trace.receive(self.target, **fields)
+        return trace
+
+    @best_effort
+    def _trace_translation(self, trace, original, milliamps, ceiling_w):
+        if original:
+            trace.step(
+                "translation",
+                value=original[0],
+                unit=original[1],
+                milliamps=milliamps,
+                watts=ceiling_w,
+            )
 
     async def _request(
         self,
         kind: str,
         *,
+        caller="api",
+        original=None,
+        trace=None,
         id_tag=None,
         valid_target=None,
         phases: int | None = None,
@@ -811,176 +875,215 @@ class Outlet(DataUpdateCoordinator):
         ceiling_w: int | None = None,
         milliamps: int | None = None,
     ) -> RequestRecord:
-        # Do not let a later re-arm authorize work received in a stale lease.
-        if self.manual_armed and not self._same_handover():
-            self.set_manual_armed(False)
-        adapter = self.adapter
-        self._remember_sources()
-        reading = adapter.read() if adapter else None
-        requested_w = ceiling_w if type(ceiling_w) is int else None
-        requested_ma = milliamps if type(milliamps) is int else None
-        window = None
-        dispatched = None
-
-        def on_send(before, native_limit, sent_at):
-            nonlocal window, dispatched
-            # A new transaction can precede its HA state callback while queued.
-            self._remember_sources()
-            # A registry mutation can precede its callback while the service waits.
-            registry = er.async_get(self.hass)
-            primary = self.spec.primary
-            if (
-                adapter is not self.adapter
-                or (valid_target is not None and not valid_target())
-                or (action is not Action.STOP and self._history_full)
-                or not self._same_handover()
-                or self._resolve_guard(registry) != self._effective_guard
-                or self._resolve_sources(registry, primary) != self.ids
-            ):
+        trace = trace or self.new_trace(
+            caller=caller,
+            action=action,
+            ma=milliamps,
+            watts=ceiling_w,
+            phases=phases,
+            original=original,
+            tagged=id_tag is not None,
+        )
+        with trace.abort_on_error():
+            self._trace_translation(trace, original, milliamps, ceiling_w)
+            # Do not let a later re-arm authorize work received in a stale lease.
+            if self.manual_armed and not self._same_handover():
                 self.set_manual_armed(False)
-                return
-            self._stop_observing()
-            deadline = sent_at + self._verify_timeout
-            if self.mapped:
-                request = Request.for_entity(
-                    before, sent_at, deadline, native_limit, action, phases
-                )
-            else:
-                request = Request(
-                    context=before.snapshot.context,
-                    sent_at=sent_at,
-                    deadline=deadline,
-                    action=action,
-                    milliamps=requested_ma,
-                    watts=native_limit,
-                    prior_session_ids=frozenset(self._seen_sessions)
-                    if action is Action.START
-                    else frozenset(),
-                    charger_generation=before.charger_generation,
-                    baseline=sample_from_reading(before, for_action=action is not None),
-                )
-            operation = request.action
-            window = self._window = ObservationWindow(request)
-            if id_tag is not None:
-                self._tagged_address = adapter._start_address()
-            dispatched = self._last_dispatch = self.last_record = RequestRecord(
-                kind=kind,
-                operation=adapter.snapshot_type.operation_for(operation).value
-                if operation is not None
-                else None,
-                ha_reply=Handoff.UNKNOWN,
-                protocol_acceptance=ProtocolStatus.NOT_OBSERVED,
-                verdict=Verdict.UNKNOWN,
-                requested_watts=requested_w,
-                requested_ma=requested_ma,
-                sent_watts=request.watts or request.converted_w,
-                sent_ma=request.milliamps if self.mapped else None,
-                sent_at=sent_at,
-                deadline=request.deadline,
-            )
+            adapter = self.adapter
+            self._remember_sources()
+            reading = adapter.read() if adapter else None
+            if reading:
+                trace.check(reading)
+            requested_w = ceiling_w if type(ceiling_w) is int else None
+            requested_ma = milliamps if type(milliamps) is int else None
+            window = None
+            dispatched = None
+            history_blocked = False
 
-            @callback
-            def expire(_now):
-                if self._window is window:
-                    self._cancel_expiry = None
-                    self._evaluate(max(self._clock(), request.deadline))
-                    self.async_set_updated_data(self.data)
-
-            self._cancel_expiry = async_call_later(
-                self.hass, self._verify_timeout.total_seconds(), expire
-            )
-
-        handoff = Handoff.NOT_SENT
-        refusal = None
-
-        def on_refusal(reason):
-            nonlocal refusal
-            refusal = reason
-
-        if (
-            adapter
-            and reading
-            and self.manual_armed
-            and not (action is not Action.STOP and self._history_full)
-            and adapter.yielding()
-            and (self.mapped or phases is None)
-            and (
-                self.mapped
-                or ceiling_w is None
-                or self.profile_type is ProfileType.WATTS
-            )
-        ):
-            try:
-                handoff = await adapter.dispatch(
-                    reading.snapshot.context,
-                    action=action,
-                    ma=milliamps,
-                    ceiling_w=ceiling_w,
-                    id_tag=id_tag,
-                    on_send=on_send,
-                    **(
-                        {"phases": phases, "on_refusal": on_refusal}
-                        if self.mapped
-                        else {}
-                    ),
-                )
-            except asyncio.CancelledError:
-                if window is not None and self._window is window:
-                    self._stop_observing()
-                    self.async_set_updated_data(self.data)
-                raise
-        if handoff is Handoff.NOT_SENT:
-            latest = adapter.read() if adapter else None
-            record = RequestRecord(
-                kind=kind,
-                ha_reply=handoff,
-                protocol_acceptance=ProtocolStatus.NOT_OBSERVED,
-                verdict=None,
-                requested_watts=requested_w,
-                requested_ma=requested_ma,
-                reason=self._refusal_reason(
-                    reading=latest,
-                    refusal=refusal,
-                    action=action,
-                    ceiling_w=ceiling_w,
-                    milliamps=milliamps,
-                ),
-            )
-            # A refusal cannot interrupt a service call still in progress.
-            if adapter is self.adapter and (
-                self._window is window
-                or (
-                    self._tagged_address is None
-                    and self._active_handoff is not None
-                    and not (
-                        self._window
-                        and self._window.request.action is Action.START
-                        and action is Action.START
-                    )
-                )
-            ):
+            def on_send(before, native_limit, sent_at):
+                nonlocal window, dispatched, history_blocked
+                # A new transaction can precede its HA state callback while queued.
+                self._remember_sources()
+                history_blocked = action is not Action.STOP and self._history_full
+                # A registry mutation can precede its callback while the service waits.
+                registry = er.async_get(self.hass)
+                primary = self.spec.primary
+                if (
+                    adapter is not self.adapter
+                    or (valid_target is not None and not valid_target())
+                    or history_blocked
+                    or not self._same_handover()
+                    or self._resolve_guard(registry) != self._effective_guard
+                    or self._resolve_sources(registry, primary) != self.ids
+                ):
+                    self.set_manual_armed(False)
+                    return
                 self._stop_observing()
-                self._last_dispatch = None
-                self.last_record = record
-                self.async_set_updated_data(self.data)
-            return record
+                deadline = sent_at + self._verify_timeout
+                if self.mapped:
+                    request = Request.for_entity(
+                        before,
+                        sent_at,
+                        deadline,
+                        native_limit,
+                        action,
+                        phases,
+                    )
+                else:
+                    request = Request(
+                        context=before.snapshot.context,
+                        sent_at=sent_at,
+                        deadline=deadline,
+                        action=action,
+                        milliamps=requested_ma,
+                        watts=native_limit,
+                        prior_session_ids=frozenset(self._seen_sessions)
+                        if action is Action.START
+                        else frozenset(),
+                        charger_generation=before.charger_generation,
+                        baseline=sample_from_reading(
+                            before,
+                            for_action=action is not None,
+                        ),
+                    )
+                operation = request.action
+                window = self._window = ObservationWindow(request)
+                if id_tag is not None:
+                    self._tagged_address = adapter._start_address()
+                dispatched = self._last_dispatch = self.last_record = RequestRecord(
+                    kind=kind,
+                    trace=trace,
+                    operation=adapter.snapshot_type.operation_for(operation).value
+                    if operation is not None
+                    else None,
+                    ha_reply=Handoff.UNKNOWN,
+                    protocol_acceptance=ProtocolStatus.NOT_OBSERVED,
+                    verdict=Verdict.UNKNOWN,
+                    requested_watts=requested_w,
+                    requested_ma=requested_ma,
+                    sent_watts=request.watts or request.converted_w,
+                    sent_ma=request.milliamps if self.mapped else None,
+                    sent_at=sent_at,
+                    deadline=request.deadline,
+                )
 
-        if window is not self._window:
-            # The outlet was closed or rebound while HA was responding.
-            assert dispatched is not None
-            result = replace(
-                dispatched, ha_reply=handoff, verdict=Verdict.CONTEXT_CHANGED
-            )
-            if self._last_dispatch is dispatched:
-                self.last_record = result
-                self.async_set_updated_data(self.data)
+                @callback
+                def expire(_now):
+                    if self._window is window:
+                        self._cancel_expiry = None
+                        with trace.abort_on_error():
+                            self._evaluate(max(self._clock(), request.deadline))
+                        self.async_set_updated_data(self.data)
+
+                self._cancel_expiry = async_call_later(
+                    self.hass,
+                    self._verify_timeout.total_seconds(),
+                    expire,
+                )
+
+            guard_on, refusal = self._gate_refusal(reading, action, phases, ceiling_w)
+
+            def on_refusal(reason, decision):
+                nonlocal refusal
+                detail = reason.value
+                if reason is Reason.UNSUPPORTED and decision is not None:
+                    detail = self._unsupported_detail(decision, ceiling_w, milliamps)
+                elif reason is Reason.UNGUARDED and history_blocked:
+                    detail = "session_history_full"
+                refusal = reason, detail
+
+            gate = {
+                "manual_configured": self.manual_configured,
+                "guard": self._effective_guard,
+                "guard_on": guard_on,
+                "armed": self.manual_armed,
+                "history_full": self._history_full,
+                "profile": self.profile_type,
+            }
+            if refusal is not None:
+                step = (
+                    "translation"
+                    if refusal[0] is Reason.UNSUPPORTED and reading is not None
+                    else "gate"
+                )
+                trace.refuse(refusal[0], step, **gate)
+                handoff = Handoff.NOT_SENT
+            else:
+                trace.step("gate", **gate)
+                try:
+                    handoff = await adapter.dispatch(
+                        reading.snapshot.context,
+                        action=action,
+                        ma=milliamps,
+                        ceiling_w=ceiling_w,
+                        id_tag=id_tag,
+                        on_send=on_send,
+                        _trace=trace,
+                        _observe=True,
+                        phases=phases,
+                        on_refusal=on_refusal,
+                    )
+                except (Exception, asyncio.CancelledError):
+                    if window is not None and self._window is window:
+                        self._stop_observing()
+                        self.async_set_updated_data(self.data)
+                    raise
+            if handoff is Handoff.NOT_SENT:
+                assert refusal is not None
+                record = RequestRecord(
+                    kind=kind,
+                    trace=trace,
+                    ha_reply=handoff,
+                    protocol_acceptance=ProtocolStatus.NOT_OBSERVED,
+                    verdict=None,
+                    requested_watts=requested_w,
+                    requested_ma=requested_ma,
+                    reason=refusal[1],
+                )
+                trace.handoff = handoff
+                trace.finish(detail=record.reason)
+                # A refusal cannot interrupt a service call still in progress.
+                if adapter is self.adapter and (
+                    self._window is window
+                    or (
+                        self._tagged_address is None
+                        and self._active_handoff is not None
+                        and not (
+                            self._window
+                            and self._window.request.action is Action.START
+                            and action is Action.START
+                        )
+                    )
+                ):
+                    self._stop_observing()
+                    self._last_dispatch = None
+                    self.last_record = record
+                    self.async_set_updated_data(self.data)
+                return record
+
+            # An early return from on_send disarms the adapter, forcing NOT_SENT.
+            assert window is not None
+            trace.observe(window.request)
+            if window is not self._window:
+                trace.assessment = None
+                trace.finish(detail="context_changed", verdict=Verdict.CONTEXT_CHANGED)
+                # The outlet was closed or rebound while HA was responding.
+                assert dispatched is not None
+                result = replace(
+                    dispatched,
+                    ha_reply=handoff,
+                    verdict=Verdict.CONTEXT_CHANGED,
+                )
+                if self._last_dispatch is dispatched:
+                    self.last_record = result
+                    self.async_set_updated_data(self.data)
+                return result
+            self._active_handoff = handoff
+            if self.mapped:
+                self.refresh_states()
+            result = self.evaluate_last_request()
+            assert result is not None
             return result
-        self._active_handoff = handoff
-        if self.mapped:
-            self.refresh_states()
-        result = self.evaluate_last_request()
-        assert result is not None
-        return result
 
 
 class OutletEntity(CoordinatorEntity):

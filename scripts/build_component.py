@@ -31,6 +31,7 @@ def _bundle(destination: Path | BytesIO) -> None:
             "model.py",
             "sources.py",
             "verify.py",
+            "trace.py",
         ):
             archive.write(ROOT / "src/chargeutils" / name, COMPONENT / "lib" / name)
         archive.write(ROOT / "LICENSE", COMPONENT / "LICENSE")

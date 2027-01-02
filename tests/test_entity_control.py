@@ -13,6 +13,7 @@ from chargeutils.home_assistant import (
     EntityCapabilities,
     Handoff,
     PowerRange,
+    Reading,
 )
 from chargeutils.model import Action, Command, Operation, Outcome, Reason, Result
 from chargeutils.verify import Request, sample_from_reading
@@ -660,7 +661,9 @@ def test_zero_minimum_never_sends_zero(unit: str) -> None:
     adapter = rig.adapter()
     ctx = adapter.read().snapshot.context
     refusals: list[Reason] = []
-    zero = adapter.dispatch(ctx, ceiling_w=0, on_refusal=refusals.append)
+    zero = adapter.dispatch(
+        ctx, ceiling_w=0, on_refusal=lambda reason, _: refusals.append(reason)
+    )
     assert asyncio.run(zero) is Handoff.NOT_SENT
     assert refusals == [Reason.OUT_OF_RANGE]
     assert asyncio.run(adapter.request_current(ctx, 0)) is Handoff.NOT_SENT
@@ -691,7 +694,7 @@ def test_disarming_on_send_reports_unguarded() -> None:
         adapter.read().snapshot.context,
         ma=7000,
         on_send=lambda *_: adapter.set_manual(False),
-        on_refusal=refusals.append,
+        on_refusal=lambda reason, _: refusals.append(reason),
     )
     assert asyncio.run(handoff) is Handoff.NOT_SENT
     assert refusals == [Reason.UNGUARDED]
@@ -702,18 +705,26 @@ def test_refusal_callback_and_final_check() -> None:
     rig = Rig()
     adapter = rig.adapter()
     ctx = adapter.read().snapshot.context
-    refusals: list[Reason] = []
-    rejected = adapter.dispatch(ctx, ma=0, on_refusal=refusals.append)
+    refusals: list[tuple[Reason, Reading | None]] = []
+
+    def on_refusal(reason: Reason, reading: Reading | None) -> None:
+        refusals.append((reason, reading))
+
+    rejected = adapter.dispatch(ctx, ma=0, on_refusal=on_refusal)
     assert asyncio.run(rejected) is Handoff.NOT_SENT
-    assert refusals == [Reason.OUT_OF_RANGE]
+    assert refusals == [(Reason.OUT_OF_RANGE, adapter.read())]
     request = adapter.dispatch(
         ctx,
         ma=7000,
         on_send=lambda *_: rig.report(PLUG, "off"),
-        on_refusal=refusals.append,
+        on_refusal=on_refusal,
     )
     assert asyncio.run(request) is Handoff.NOT_SENT
-    assert refusals == [Reason.OUT_OF_RANGE, Reason.STALE_CONTEXT]
+    assert asyncio.run(adapter.dispatch(ctx, on_refusal=on_refusal)) is Handoff.NOT_SENT
+    assert refusals[1:] == [
+        (Reason.STALE_CONTEXT, adapter.read()),
+        (Reason.UNSUPPORTED, None),
+    ]
     assert not rig.calls
     rig.report(PLUG, "on")
     ctx = adapter.read().snapshot.context

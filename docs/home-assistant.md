@@ -67,28 +67,38 @@ Only a measurement taken after dispatch can show the effect of a command.
 
 ## Physical outlet activity
 
-Use the read-only HA enum `charging_activity` for direction. The existing
-`charging` binary sensor retains its original source flag and entity ID.
-Do not infer idle from that flag being off or use it to override the enum.
+The existing `charging_activity` enum displays `Snapshot.charging_activity`.
+Its entity ID and the `charging` binary sensor stay independent. The three
+labels are Idle / Hvile, Charging / Oplader and Discharging / Aflader.
+See the [checked protocol mapping](contract.md#outlet-activity).
 
-- A disconnected outlet with no contrary evidence is `idle`. With a car
-  connected, zero import and zero export together establish idle.
-- A positive charging flag or positive import indicates `charging` when
-  consistent with the other observations. Matter has no dedicated export
-  signal in this mapping. Its charging flag being off while plugged in
-  leaves the direction unknown.
-- Positive OCPP Power.Active.Export on the same connector establishes
-  `discharging` in the absence of contradictory charging or import evidence.
-  Enable the export source before adding the outlet. Existing entries keep
-  their saved source bindings. Negative import values are not export evidence.
-- Missing or conflicting evidence yields `unknown`. Loss of the primary
-  source or required charging signal yields `unavailable`. Meter values
-  before the latest connector status change are discarded. Meters expire
-  after 60 seconds using an offset-aware `source_timestamp` or, for display
-  only, HA's last value change. Explicitly timestamped status flags also
-  expire. Untimestamped flags represent the current HA state.
+- OCPP uses the connector's Power.Active.Import and Power.Active.Export.
+  HA can combine two protocol versions in one status sensor. A bare
+  Charging label without a direction-specific sample can leave activity
+  unknown. Preparing remains ambiguous even with the plug display override.
+- Matter EVSE can expose `evse_discharging_status` on V2X endpoints.
+  Confirm the endpoint for each source on a multi-outlet device. Neither
+  plug off nor both direction flags off proves idle in this HA projection.
+  A generic Matter power sensor has no verified orientation.
+- For existing HA entities, list exact comma-separated states under charging,
+  idle and discharging. Leave the charging sensor blank to reuse the
+  connection status. Include all three lists in the connected states when
+  sharing one sensor. List disconnected states separately. Binary plug off
+  confirms disconnect only on a binding that actually means unplugged.
+- A mapped power sensor is display-only unless you declare `import` or
+  `signed`. Only choose signed for an outlet meter with positive EV import,
+  negative export and zero guaranteed to exclude both directions. Use a
+  separate export role for a non-negative export channel. Never select
+  station totals, targets or household net power.
+- Existing entries keep their saved sources. To bind additional evidence,
+  record your settings and add the outlet again with the desired sources.
+  Undated watts may still display. Unknown states and old samples can now
+  produce more unknown activity readings. Each reading expires on the
+  coordinator's schedule even without a state change.
 
-These observations never enable start, discharge or automatic control.
+Loss of a required native binding makes the enum unavailable. Inconclusive
+evidence and individual missing mapped inputs can leave the enum unknown.
+No activity grants control.
 
 ## Manual service calls
 

@@ -1,26 +1,49 @@
 alias: Check a planned charging window
-description: Notify once if a connected car has not started after five minutes.
+description: Check the same outlet once, ten minutes into a charging request.
 triggers:
   - trigger: state
     entity_id: sensor.ev_smart_charging_charging
     to: "on"
-    for: "00:05:00"
+    for: "00:10:00"
 conditions:
   - condition: state
-    entity_id: binary_sensor.garage_vehicle_connected
+    entity_id: sensor.ev_smart_charging_charging
     state: "on"
-    for: "00:05:00"
-  - condition: state
-    entity_id: binary_sensor.garage_charging
-    state: "off"
-    for: "00:05:00"
+  - condition: not
+    conditions:
+      - condition: state
+        entity_id: binary_sensor.garage_vehicle_connected
+        state: "off"
+  - condition: not
+    conditions:
+      - condition: state
+        entity_id: sensor.garage_charging_activity
+        state:
+          - charging
+          - discharging
 actions:
-  - action: persistent_notification.create
-    data:
-      notification_id: garage_charging_window
-      title: Check garage charging
-      message: >-
-        The planner has requested charging for five minutes. The car is connected,
-        but the outlet has reported no charging during that time. Check the
-        vehicle target, its timer and the controller before taking action.
+  - choose:
+      - conditions:
+          - condition: state
+            entity_id: binary_sensor.garage_vehicle_connected
+            state: "on"
+          - condition: state
+            entity_id: sensor.garage_charging_activity
+            state: "idle"
+        sequence:
+          - action: persistent_notification.create
+            data:
+              notification_id: garage_charging_window
+              title: Check garage charging
+              message: >-
+                Ten minutes into the plan, the car is connected and idle.
+                Check the vehicle target, its timer and the controller.
+    default:
+      - action: persistent_notification.create
+        data:
+          notification_id: garage_charging_window
+          title: Cannot verify garage charging
+          message: >-
+            The plan is active. Check the connection and activity sensors
+            for this outlet.
 mode: single

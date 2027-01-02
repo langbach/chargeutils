@@ -59,3 +59,13 @@ def test_matter_power_needs_a_power_device_class() -> None:
     assert not matches(sensor, "power", plug)
     assert matches(replace(sensor, device_class="power"), "power", plug)
     assert matches(replace(sensor, original_device_class="power"), "power", plug)
+
+
+def test_matter_v2x_flag_requires_the_discharge_key() -> None:
+    plug = Entry("matter", "binary_sensor", "p", "evse_plug")
+    discharge = Entry("matter", "binary_sensor", "d", "evse_discharging_status")
+    assert matches(plug, "plug", plug)
+    assert matches(discharge, "discharging", plug)
+    assert not matches(discharge, "charging", plug)
+    assert not matches(plug, "discharging", plug)
+    assert "discharging" not in SOURCES["matter"].required

@@ -32,7 +32,8 @@
           "session_current": "Confirmed session current limit",
           "export_power": "Outlet export power (W or kW)",
           "power": "Outlet power (W or kW)",
-          "current_limit": "Current limit (A or mA)"
+          "current_limit": "Current limit (A or mA)",
+          "discharging": "Discharging"
         }
       },
       "simulator": {
@@ -72,17 +73,24 @@
           "active_phases_max_age": "Max age in seconds for active phase count",
           "charge_control_max_age": "Max age in seconds for enable switch",
           "limit_control_max_age": "Max age in seconds for writable outlet limit",
-          "phase_control_max_age": "Max age in seconds for phase control"
+          "phase_control_max_age": "Max age in seconds for phase control",
+          "idle_states": "Idle states",
+          "discharging_states": "Discharging states",
+          "disconnected_states": "Disconnected states",
+          "export_power": "Measured EV export (W or kW)",
+          "export_power_max_age": "Maximum age of export power in seconds",
+          "power_kind": "Measured power direction"
         },
         "data_description": {
           "connected_states": "For status only. Include charging states too.",
-          "charging_states": "Leave the sensor blank to reuse the status.",
+          "charging_states": "One list per value. Blank sensor reuses status.",
           "limit_scope": "Required when a limit is mapped.",
           "voltage": "Enter phases and voltage to show amps in kW.",
           "charge_control": "On means paused applies to both switches.",
           "control_scope": "Only this outlet can be controlled.",
           "active_phases": "Use this instead of a fixed count if phases vary.",
-          "phase_control": "Defaults are 1 and 3. Enter exact options or on and off."
+          "phase_control": "Defaults are 1 and 3. Enter exact options or on and off.",
+          "power_kind": "Import into EV, signed for ±, blank for display."
         }
       }
     },
@@ -172,7 +180,29 @@
         "name": "Power limit"
       },
       "last_request": {
-        "name": "Last request"
+        "name": "Last request",
+        "state_attributes": {
+          "trace_id": {"name": "Trace ID"},
+          "last_step": {
+            "name": "Last step",
+            "state": {
+              "request": "Request",
+              "target": "Target",
+              "context": "Context",
+              "gate": "Permission check",
+              "range": "Range check",
+              "translation": "Conversion",
+              "rounding": "Rounding",
+              "ordering": "Order and deadline",
+              "call": "Service call",
+              "answer": "Reply",
+              "observation": "Observation",
+              "confirmation": "Verification",
+              "error": "Error",
+              "cancelled": "Cancelled"
+            }
+          }
+        }
       },
       "charging_activity": {
         "name": "Charging activity",

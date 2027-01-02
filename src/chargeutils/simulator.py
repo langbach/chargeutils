@@ -1,7 +1,8 @@
 """One simulated outlet. All mutations run on one asyncio event loop."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -29,6 +30,7 @@ from .model import (
     Snapshot,
     Target,
 )
+from .trace import Trace, TraceLog
 
 
 class Profile(StrEnum):
@@ -49,12 +51,20 @@ class _Dispatch:
         reply = Outcome(reply)
         if reply_delay < 0 or reply is Outcome.NOT_SENT:
             raise ValueError("Invalid simulated response")
+        self.traces = TraceLog()
+        self.caller = "api"
         self.clock = clock
         self.reply_delay = reply_delay
         self.reply = reply
         self._gate = asyncio.Event()
         self._gate.set()
         self._lock = asyncio.Lock()
+
+    @asynccontextmanager
+    async def _dispatch(self) -> AsyncIterator[None]:
+        async with self._lock:
+            await self._gate.wait()
+            yield
 
     def pause(self) -> None:
         self._gate.clear()
@@ -64,7 +74,7 @@ class _Dispatch:
 
 
 class Simulator(_Dispatch):
-    """Synthetic AC charger. Profiles describe example capabilities, not wire protocols."""
+    """Synthetic AC charger with example capability profiles."""
 
     def __init__(
         self,
@@ -121,9 +131,20 @@ class Simulator(_Dispatch):
             raise ValueError("Unknown simulated outlet")
         return self._read()
 
-    def validate(self, command: Command) -> Reason | None:
+    def validate(
+        self, command: Command, *, _trace: Trace | None = None
+    ) -> Reason | None:
         """Check eligibility without reserving a revision."""
         state = self._read()
+        if _trace:
+            caps = state.capabilities
+            _trace.snapshot(
+                state,
+                profile=self.profile,
+                min_w=caps.min_power_w,
+                max_w=caps.max_power_w,
+                step_w=caps.power_step_w,
+            )
         reason = blocked_by(
             command, state, latest_revision=command.revision, now=state.observed_at
         )
@@ -134,28 +155,47 @@ class Simulator(_Dispatch):
         return None
 
     async def apply(self, command: Command) -> Result:
-        """Register intent before waiting. Serialize the final check and simulated send."""
-        reason = self.validate(command)
+        """Register intent, then serialize the final check and simulated send."""
+        trace = Trace(self.traces, "simulator")
+        trace.receive(caller=self.caller, command=command)
+        with trace.abort_on_error():
+            return await self._apply(command, trace)
+
+    async def _apply(self, command: Command, trace: Trace) -> Result:
+        reason = self.validate(command, _trace=trace)
         if reason:
+            trace.refuse(reason)
+            trace.finish(Outcome.NOT_SENT)
             return Result(command, Outcome.NOT_SENT, reason=reason)
         stream = _power_stream(command)
         self._latest[stream] = command.revision
-        async with self._lock:
-            await self._gate.wait()
+        async with self._dispatch():
             state = self._read()
+            latest = self._latest.get(stream, 0)
+            trace.snapshot(state, latest_revision=latest)
             reason = blocked_by(
                 command,
                 state,
-                latest_revision=self._latest.get(stream, 0),
+                latest_revision=latest,
                 now=state.observed_at,
             )
             if reason:
+                trace.refuse(reason)
+                trace.finish(Outcome.NOT_SENT)
                 return Result(command, Outcome.NOT_SENT, reason=reason)
             self.sent.append(command)
+            trace.step(
+                "call",
+                action=command.action,
+                watts=command.watts,
+                sent_at=state.observed_at,
+            )
             reply = self.reply
             if reply is not Outcome.REJECTED:
                 self._execute(command)
             await asyncio.sleep(self.reply_delay)
+            trace.step("answer", result=reply)
+            trace.finish(reply)
             return Result(command, reply, sent_at=state.observed_at)
 
     def _execute(self, command: Command) -> None:
@@ -298,14 +338,14 @@ class DirectionalSimulator(_Dispatch):
         return OutletPower(
             snapshot=Snapshot(
                 Context(self.target, epoch, epoch if self._power else None),
-                Capabilities(),
+                Capabilities(reportable_activity=frozenset(ChargingActivity)),
                 now,
                 connected=True,
                 enabled=bool(self._power),
                 charging=self._power > 0,
                 power_w=self._power,
+                charging_activity=activity,
             ),
-            charging_activity=activity,
             charge=_capabilities(1400, 11000, 100),
             capabilities=self._capabilities,
             home_demand_w=self._home_demand_w,
@@ -318,8 +358,19 @@ class DirectionalSimulator(_Dispatch):
             expires_at=now.astimezone(UTC) + timedelta(seconds=60),
         )
 
-    def validate(self, request: PowerRequest) -> Reason | None:
-        return self._check(request, self.read())
+    def validate(
+        self, request: PowerRequest, *, _trace: Trace | None = None
+    ) -> Reason | None:
+        state = self.read()
+        if _trace:
+            _trace.snapshot(
+                state.snapshot,
+                revision=state.revision,
+                start_allowed=state.start_allowed,
+                max_charge_w=state.envelope.max_charge_w,
+                max_discharge_w=state.envelope.max_discharge_w,
+            )
+        return self._check(request, state)
 
     @staticmethod
     def _check(request: PowerRequest, state: OutletPower) -> Reason | None:
@@ -328,21 +379,37 @@ class DirectionalSimulator(_Dispatch):
         )
 
     async def apply(self, request: PowerRequest) -> PowerResult:
-        reason = self.validate(request)
+        trace = Trace(self.traces, "simulator")
+        trace.receive(caller=self.caller, command=request)
+        with trace.abort_on_error():
+            return await self._apply(request, trace)
+
+    async def _apply(self, request: PowerRequest, trace: Trace) -> PowerResult:
+        reason = self.validate(request, _trace=trace)
         if reason:
+            trace.refuse(reason)
+            trace.finish(Outcome.NOT_SENT)
             return PowerResult(request, Outcome.NOT_SENT, reason=reason)
         self._latest += 1
         ticket = self._latest
-        async with self._lock:
-            await self._gate.wait()
+        async with self._dispatch():
             state = self.read()
+            trace.snapshot(state.snapshot, revision=state.revision)
             now = state.snapshot.observed_at
             reason = self._check(request, state)
             if reason or ticket != self._latest:
-                return PowerResult(
-                    request, Outcome.NOT_SENT, reason=reason or Reason.SUPERSEDED
-                )
+                reason = reason or Reason.SUPERSEDED
+                trace.refuse(reason)
+                trace.finish(Outcome.NOT_SENT)
+                return PowerResult(request, Outcome.NOT_SENT, reason=reason)
             self.sent.append(request)
+            trace.step(
+                "call",
+                action=request.requested_action,
+                direction=request.direction,
+                watts=request.target_w,
+                sent_at=now,
+            )
             self._revision += 1
             self._permission = None
             reply = self.reply
@@ -356,4 +423,6 @@ class DirectionalSimulator(_Dispatch):
                     else -magnitude
                 )
             await asyncio.sleep(self.reply_delay)
+            trace.step("answer", result=reply)
+            trace.finish(reply)
             return PowerResult(request, reply, sent_at=now)

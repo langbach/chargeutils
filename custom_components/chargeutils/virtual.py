@@ -14,7 +14,7 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
 )
 
-from . import DOMAIN
+from . import DOMAIN, trace_log
 from .lib.directional import (
     ChargingActivity,
     EnergyDirection,
@@ -50,6 +50,8 @@ class VirtualOutlet(DataUpdateCoordinator):
         )
         self.entry = entry
         self.sim = DirectionalSimulator()
+        self.traces = self.sim.traces = trace_log(hass)
+        self.sim.caller = "chargeutils.simulate"
         self._latest_request = None
         self.last_result = None
         self.async_set_updated_data(self.sim.read())

@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -91,6 +92,18 @@ def test_round_trip(first: EnergyDirection, second: EnergyDirection) -> None:
         assert len(sim.sent) == 6
 
     asyncio.run(run())
+
+
+def test_wrong_direction_stop_traces_activity() -> None:
+    sim = DirectionalSimulator(capabilities=BIDIRECTIONAL, home_demand_w=2000)
+    sim.configure(LIMITS, start_allowed=OUT)
+    start = sim.read().start(direction=OUT, target_w=2000)
+    assert asyncio.run(sim.apply(start)).outcome is Outcome.ACCEPTED
+    result = asyncio.run(sim.apply(sim.read().stop(direction=IN)))
+    assert result.reason is Reason.STALE_CONTEXT
+    trace = json.loads(json.dumps(sim.traces.records[-1]))
+    context = next(step for step in trace["steps"] if step["step"] == "context")
+    assert context["charging_activity"] == "discharging"
 
 
 @pytest.mark.parametrize("reply", [Outcome.UNKNOWN, Outcome.REJECTED])

@@ -51,6 +51,12 @@ class Operation(StrEnum):
     STOP_TRANSACTION = "stop_transaction"
 
 
+class ChargingActivity(StrEnum):
+    IDLE = "idle"
+    CHARGING = "charging"
+    DISCHARGING = "discharging"
+
+
 class Action(StrEnum):
     START = "start"
     STOP = "stop"
@@ -65,8 +71,13 @@ class Capabilities:
     min_power_w: int | None = None
     max_power_w: int | None = None
     power_step_w: int | None = None
+    reportable_activity: frozenset[ChargingActivity] = frozenset()
 
     def __post_init__(self) -> None:
+        if not isinstance(self.reportable_activity, frozenset) or any(
+            not isinstance(item, ChargingActivity) for item in self.reportable_activity
+        ):
+            raise ValueError("Expected an immutable set of activity values")
         for value in (self.min_power_w, self.max_power_w, self.power_step_w):
             if value is not None:
                 _positive(value)
@@ -165,9 +176,15 @@ class Snapshot:
     current_limit_ma: int | None = None
     current_limit_kind: CurrentLimitKind | None = None
     limits: tuple[ReportedLimit, ...] = ()
+    charging_activity: ChargingActivity | None = None
 
     def __post_init__(self) -> None:
         _aware(self.observed_at)
+        if self.charging_activity is not None and (
+            self.context.target.outlet is None
+            or not isinstance(self.charging_activity, ChargingActivity)
+        ):
+            raise ValueError("Expected an activity for one outlet")
         if not isinstance(self.limits, tuple):
             raise ValueError("Limits must be an immutable tuple")
         seen: set[tuple[Target, str, LimitUnit]] = set()

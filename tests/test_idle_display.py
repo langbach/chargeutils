@@ -38,6 +38,7 @@ def meter(value: str, at: datetime, **attributes: object) -> FakeState:
         ("Finishing", None, False),
         ("Charging", True, True),
         ("SuspendedEV", True, False),
+        ("SuspendedEVSE", True, False),
         ("Occupied", True, None),
         ("Reserved", None, None),
         ("Faulted", None, None),
@@ -47,6 +48,7 @@ def meter(value: str, at: datetime, **attributes: object) -> FakeState:
 def test_status(status: str, connected: bool | None, charging: bool | None) -> None:
     snapshot = reading(status, meter("0", T0)).snapshot
     assert (snapshot.connected, snapshot.charging) == (connected, charging)
+    assert snapshot.charging_activity == ("idle" if status == "Available" else None)
 
 
 BEFORE = STOP - timedelta(seconds=10)

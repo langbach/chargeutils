@@ -6,9 +6,10 @@ import asyncio
 import logging
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_CEILING, Decimal, DecimalException
+from decimal import ROUND_CEILING, Decimal, DecimalException, getcontext
 from enum import StrEnum
 from typing import Protocol
 from uuid import uuid4
@@ -16,6 +17,7 @@ from uuid import uuid4
 from .model import (
     Action,
     Capabilities,
+    ChargingActivity,
     Command,
     Context,
     CurrentLimitKind,
@@ -37,8 +39,11 @@ from .sources import (
     SOURCES,
     mapping_errors,
 )
+from .trace import Trace, TraceLog, best_effort, error_text
 
 _LOGGER = logging.getLogger(__name__)
+# Only active during the synchronous, overridable resolve_power_limit call.
+_ROUNDING = ContextVar[Trace | None]("chargeutils_rounding", default=None)
 
 
 class State(Protocol):
@@ -112,17 +117,33 @@ def _scaled(value: object, factor: int) -> int | None:
         return None
 
 
-def _measured(value: str, factor: int) -> int | None:
-    """Round a meter reading up to a whole unit, so it never hides an overdraw.
-
-    Setpoints and limits use _scaled and stay exact. Summed phases carry binary
-    floating point noise, so digits below a millionth of a unit are dropped.
-    """
+def _watts(state: State | None) -> Decimal | None:
+    """Keep the sign even when a fractional measurement displays as zero."""
+    if state is None or _value(state) is None:
+        return None
+    unit = state.attributes.get("unit_of_measurement")
+    if unit not in ("W", "kW"):
+        return None
     try:
-        n = Decimal(value)
-        if not n.is_finite() or n.adjusted() > 9 or len(n.as_tuple().digits) > 20:
+        n = Decimal(state.state)
+        if (
+            not n.is_finite()
+            or n.adjusted() < getcontext().Emin
+            or n.adjusted() > 9
+            or len(n.as_tuple().digits) > 20
+        ):
             return None
-        scaled = (n * factor).quantize(Decimal("1e-6"))
+        return n * (1000 if unit == "kW" else 1)
+    except DecimalException:
+        return None
+
+
+def _display_watts(watts: Decimal | None) -> int | None:
+    """Drop sub-microwatt phase noise before rounding up for display."""
+    if watts is None:
+        return None
+    try:
+        scaled = watts.quantize(Decimal("1e-6"))
         return int(scaled.to_integral_value(rounding=ROUND_CEILING))
     except DecimalException:
         return None
@@ -214,7 +235,7 @@ def watt_limit_for_ceiling(
     phases: int | None,
     power_range: PowerRange | None = None,
 ) -> int | None:
-    """Highest whole-amp watt limit (W = A * phases * 230) that never exceeds ceiling_w."""
+    """Highest whole-amp watt limit at or below ceiling_w."""
     if (
         type(ceiling_w) is not int
         or ceiling_w <= 0
@@ -223,7 +244,17 @@ def watt_limit_for_ceiling(
     ):
         return None
     amp_step = phases * NOMINAL_VOLTS
-    watts = (ceiling_w // amp_step) * amp_step
+    _trace = _ROUNDING.get()
+    amps = ceiling_w // amp_step
+    watts = amps * amp_step
+    if _trace:
+        _trace.step(
+            "rounding",
+            ceiling_w=ceiling_w,
+            watts_per_amp=amp_step,
+            floor_amps=amps,
+            watts=watts,
+        )
     if watts <= 0:
         return None
     if power_range is None:
@@ -239,6 +270,8 @@ def watt_limit_for_ceiling(
         if watts < power_range.minimum_w or watts <= 0:
             return None
         if watts % amp_step == 0:
+            if _trace:
+                _trace.step("rounding", aligned_watts=watts, step_w=power_range.step_w)
             return watts
         watts -= power_range.step_w
     return None
@@ -337,7 +370,7 @@ def _state_updated_at(state: State | None) -> datetime | None:
 
 
 def _declared_profile(state: State | None) -> tuple[ProfileType | None, bool]:
-    """Return (profile_type, declared). Unknown or contradictory values give (None, True)."""
+    """Return (profile_type, declared), using (None, True) for invalid metadata."""
     if state is None or state.state == "unavailable":
         return None, False
     attrs = state.attributes
@@ -405,6 +438,86 @@ class Handoff(StrEnum):
     UNKNOWN = "unknown"
 
 
+_NATIVE_AGE = timedelta(seconds=60)
+
+
+def _mapped_expiry(stamp: datetime, age: int, now: datetime) -> datetime:
+    # Bound timer arithmetic even for arbitrarily large operator limits.
+    if age - int((now - stamp).total_seconds()) > 86400:
+        return now + timedelta(days=1)
+    return stamp + timedelta(seconds=age, microseconds=1)
+
+
+@dataclass(frozen=True)
+class _Meter:
+    state: State | None
+    watts: Decimal | None
+    stamp: datetime | None
+
+
+@dataclass(frozen=True)
+class ActivitySource:
+    """One current input, including evidence that can veto a conclusion."""
+
+    role: str
+    entity_id: str
+    observed_at: datetime | None
+    expires_at: datetime | None
+    connected: bool | None = None
+    charging: bool | None = None
+    discharging: bool | None = None
+    idle: bool = False
+    transferring: bool = False
+    watts: Decimal | None = None
+    signed: bool = False
+    conflict: bool = False
+    raw_state: str | None = None
+
+
+def resolve_activity(
+    sources: tuple[ActivitySource, ...], *, conflict: bool = False
+) -> ChargingActivity | None:
+    """Resolve current, outlet-scoped observations without reading HA or a clock."""
+    connections = {s.connected for s in sources if s.connected is not None}
+    if conflict or len(connections) != 1 or any(s.conflict for s in sources):
+        return None
+    connected = connections.pop()
+    imports = {s.charging for s in sources if s.charging is not None}
+    exports = {s.discharging for s in sources if s.discharging is not None}
+    idle = not connected or any(s.idle for s in sources)
+    transferring = any(s.transferring for s in sources)
+    samples: set[datetime] = set()
+    zero_channels: set[str] = set()
+    for source in sources:
+        watts = source.watts
+        if watts is None or source.observed_at is None:
+            continue
+        samples.add(source.observed_at)
+        if source.signed:
+            imports.add(watts > 0)
+            exports.add(watts < 0)
+            idle |= watts == 0
+        else:
+            channel = exports if source.role == "export_power" else imports
+            channel.add(watts > 0)
+            if watts == 0:
+                zero_channels.add(source.role)
+    if len(samples) > 1 or len(imports) > 1 or len(exports) > 1:
+        return None
+    idle |= zero_channels == {"power", "export_power"}
+    if idle:
+        if True in imports or True in exports or transferring:
+            return None
+        return ChargingActivity.IDLE
+    if True in imports and True in exports:
+        return None
+    if True in imports:
+        return ChargingActivity.CHARGING
+    if True in exports and not transferring:
+        return ChargingActivity.DISCHARGING
+    return None
+
+
 @dataclass(frozen=True)
 class Reading:
     snapshot: Snapshot
@@ -425,6 +538,8 @@ class Reading:
     transaction_at: datetime | None = None
     transaction_conflict: bool = False
     connection_epoch: str | None = None
+    activity_sources: tuple[ActivitySource, ...] = ()
+    refresh_at: datetime | None = None
 
 
 def _utcnow() -> datetime:
@@ -528,7 +643,6 @@ class EntityReading(Reading):
     control_ma: int | None = None
     phase_setting: int | None = None
     phase_updated_at: datetime | None = None
-    refresh_at: datetime | None = None
 
     @property
     def active_phases(self) -> int | None:
@@ -573,10 +687,98 @@ class _EntityHost:
     services: Services | None
 
 
+@best_effort
+def _warn(domain: str, service: str, error: Exception, private: bool) -> None:
+    _LOGGER.warning(
+        "%s.%s failed with an unknown outcome: %s",
+        domain,
+        service,
+        error_text(error, private=private),
+    )
+
+
+@best_effort
+def _range_step(
+    trace: Trace,
+    limits: CurrentRange | PowerRange | None,
+    value: int | None,
+) -> None:
+    trace.step("range", value=value, limits=asdict(limits) if limits else None)
+
+
+@best_effort
+def _trace_call(
+    trace: Trace,
+    domain: str,
+    service: str,
+    data: dict[str, object],
+    action: Action | None,
+    reading: Reading,
+    ma: int | None,
+) -> None:
+    # HA owns the wire exchange. Describe the requested protocol operation
+    # without claiming a particular protocol version or successful transmission.
+    operation = (
+        reading.snapshot.operation_for(action)
+        if action and isinstance(reading.snapshot, (OcppSnapshot, MatterSnapshot))
+        else None
+    )
+    if ma is not None and reading.adjustable_current:
+        trace.step(
+            "translation",
+            milliamps=ma,
+            unit=reading.adjustable_current.unit,
+            value=data["value"],
+        )
+    if isinstance(reading.snapshot, OcppSnapshot):
+        message = "SetChargingProfile"
+        if action is Action.START:
+            message = "RemoteStartTransaction"
+        elif action is Action.STOP:
+            message = "RemoteStopTransaction"
+        trace.call(
+            domain,
+            service,
+            data,
+            operation=operation,
+            ocpp_intent=message,
+            charging_rate_unit=reading.profile_type if not action else None,
+            profile_purpose=(
+                ProfilePurpose.TX_PROFILE
+                if not action and ma is None and domain == "number"
+                else None
+            ),
+        )
+    elif isinstance(reading.snapshot, MatterSnapshot):
+        command = None
+        if action is Action.START:
+            command = "EnableCharging"
+        elif action is Action.STOP:
+            command = "Disable"
+        trace.call(
+            domain,
+            service,
+            data,
+            operation=operation,
+            matter_command=command,
+            attribute="UserMaximumChargeCurrent" if ma is not None else None,
+        )
+    else:
+        trace.call(domain, service, data)
+
+
+def _refused_request(trace: Trace, reason: Reason) -> Handoff:
+    trace.refuse(reason)
+    trace.handoff = Handoff.NOT_SENT
+    trace.finish()
+    return Handoff.NOT_SENT
+
+
 class Adapter:
     """Bind one outlet. Only explicitly enabled, human-initiated requests can write."""
 
     snapshot_type = HASnapshot
+    backend = "ha"
 
     def __init__(
         self,
@@ -623,6 +825,7 @@ class Adapter:
         if phases is not None and (type(phases) is not int or phases not in (1, 3)):
             raise ValueError("Expected 1 or 3 phases")
         parsed_profile = ProfileType(profile_type) if profile_type is not None else None
+        self.traces = TraceLog()
         self.target = target
         self._hass = hass
         self._current = current
@@ -631,6 +834,7 @@ class Adapter:
         self._power_limit_required = power_limit_required or power_limit is not None
         self._switch = switch
         self._power = power
+        self._reportable: frozenset[ChargingActivity] = frozenset()
         self._phases = phases
         self._profile_type = parsed_profile
         self._session_watts: SessionWatts | None = None
@@ -739,6 +943,61 @@ class Adapter:
             return None
         return stamp
 
+    def _meter(self, role: str, state: State | None, now: datetime) -> _Meter:
+        return _Meter(state, _watts(state), self._source_stamp(role, state, now))
+
+    @staticmethod
+    def _meter_source(
+        role: str,
+        entity: str | None,
+        meter: _Meter,
+        since: datetime,
+        now: datetime,
+        *,
+        age: int | None = None,
+        signed: bool = False,
+    ) -> ActivitySource | None:
+        state, watts, stamp = meter.state, meter.watts, meter.stamp
+        if (
+            not entity
+            or watts is None
+            or (watts < 0 and not signed)
+            or stamp is None
+            or stamp < since
+        ):
+            return None
+        if age is None:
+            expiry = stamp + _NATIVE_AGE
+        else:
+            report = _reported_at(state)
+            if report is None or (now - stamp).total_seconds() > age:
+                return None
+            expiry = _mapped_expiry(min(report, stamp), age, now)
+        if expiry <= now:
+            return None
+        return ActivitySource(role, entity, stamp, expiry, watts=watts, signed=signed)
+
+    def _native_source(
+        self,
+        source: ActivitySource,
+        state: State | None,
+        since: datetime,
+        now: datetime,
+    ) -> ActivitySource | None:
+        if state is None or _value(state) is None:
+            return None
+        source = replace(source, raw_state=state.state)
+        # Native state bindings maintain live values until loss of contact.
+        if not _has_source_time(state):
+            changed = state.last_changed
+            if changed.utcoffset() is None or not since <= changed <= now:
+                return None
+            return source
+        stamp = self._source_stamp(source.role, state, now)
+        if stamp is None or stamp < since or now - stamp >= _NATIVE_AGE:
+            return None
+        return replace(source, observed_at=stamp, expires_at=stamp + _NATIVE_AGE)
+
     def _reading(
         self,
         context: Context,
@@ -748,6 +1007,9 @@ class Adapter:
         current: State | None,
         value: object,
         *,
+        now: datetime,
+        meter: _Meter,
+        sources: tuple[ActivitySource, ...],
         limit_kind: CurrentLimitKind | None,
         adjustable: bool,
         can_start: bool,
@@ -763,7 +1025,6 @@ class Adapter:
         transaction_conflict: bool = False,
         idle_since: datetime | None = None,
     ) -> Reading:
-        now = self._clock()
         effective_profile, profile_conflict = _resolve_profile(
             self._profile_type, current, power_limit
         )
@@ -834,16 +1095,12 @@ class Adapter:
             and not profile_conflict
         ):
             power_limits = native_watts
-        power = self._get(self._power)
-        stamp = self._source_stamp("meter", power, now)
+        power, stamp = meter.state, meter.stamp
         watts = None
-        reported = None
+        reported = _display_watts(meter.watts)
         power_source_at = None
         observed_at = now
         if power and _value(power) is not None:
-            unit = power.attributes.get("unit_of_measurement")
-            if unit in ("W", "kW"):
-                reported = _measured(power.state, 1000 if unit == "kW" else 1)
             # OCPP keeps the last charging power after a stop. Its last_reported
             # moves with every ping, so only a change can date the reading.
             if reported and idle_since is not None:
@@ -891,9 +1148,10 @@ class Adapter:
                     observed_at=observed,
                 ),
             )
+        activity = resolve_activity(sources, conflict=transaction_conflict)
         snapshot = self.snapshot_type(
             context,
-            Capabilities(frozenset(actions)),
+            Capabilities(frozenset(actions), reportable_activity=self._reportable),
             observed_at,
             connected,
             enabled,
@@ -902,11 +1160,16 @@ class Adapter:
             current_limit_ma=ma,
             current_limit_kind=limit_kind,
             limits=observations,
+            charging_activity=activity,
         )
         return Reading(
             snapshot,
             limits,
             reported,
+            activity_sources=sources,
+            refresh_at=min(
+                (s.expires_at for s in sources if s.expires_at), default=None
+            ),
             adjustable_power=power_limits,
             confirmed_power_limit_w=confirmed_w,
             profile_type=None if profile_conflict else effective_profile,
@@ -937,8 +1200,20 @@ class Adapter:
         return self.read().snapshot
 
     async def apply(self, command: Command) -> Result:
+        trace = Trace(self.traces, self.backend)
+        trace.receive(command=command)
+        with trace.abort_on_error():
+            result = await self._apply(command, trace)
+        if result.reason:
+            trace.refuse(result.reason)
+        trace.finish(result.outcome)
+        return result
+
+    async def _apply(self, command: Command, trace: Trace) -> Result:
         """Standard HA services cannot check our revision at device dispatch."""
-        state = self.read().snapshot
+        reading = self.read()
+        trace.check(reading, armed=self._manual, guard=self._guard)
+        state = reading.snapshot
         reason = Reason.UNGUARDED
         if command.context != state.context:
             reason = Reason.STALE_CONTEXT
@@ -948,20 +1223,32 @@ class Adapter:
             reason = Reason.UNSUPPORTED
         return Result(command, Outcome.NOT_SENT, reason=reason)
 
+    def guard_started_at(self) -> datetime | None:
+        """Read the live hand-over for diagnostics without changing permission."""
+        state = self._get(self._guard)
+        return state.last_changed if state is not None and state.state == "on" else None
+
     def _live_guard(self) -> datetime | None:
         """Invalidate queued work on every observed interruption, including restore."""
-        state = self._get(self._guard)
-        since = (
-            state.last_changed if state is not None and state.state == "on" else None
-        )
+        since = self.guard_started_at()
         if since != self._guard_since:
             self._permission_epoch += 1
             self._guard_since = since
             self._manual = False
         return since
 
-    def _permission(self) -> tuple[int, datetime] | None:
+    def _permission(
+        self, trace: Trace, *, services_available: bool | None = None
+    ) -> tuple[int, datetime] | None:
         since = self._live_guard()
+        trace.step(
+            "gate",
+            guard=self._guard,
+            guard_on=since is not None,
+            armed=self._manual,
+            permission_epoch=self._permission_epoch,
+            services_available=services_available,
+        )
         if not self._manual or since is None:
             return None
         return self._permission_epoch, since
@@ -991,6 +1278,25 @@ class Adapter:
             power_range=current_reading.adjustable_power,
         )
 
+    def _resolve(self, watts: int, reading: Reading, trace: Trace) -> int | None:
+        native = self._session_watts is not None
+        _range_step(trace, reading.adjustable_power, watts)
+        token = _ROUNDING.set(trace)
+        try:
+            resolved = self.resolve_power_limit(watts, reading)
+        finally:
+            _ROUNDING.reset(token)
+        trace.step(
+            "translation",
+            ceiling_w=watts,
+            configured_profile=self._profile_type,
+            phases=None if native else self._phases,
+            voltage=None if native else NOMINAL_VOLTS,
+            rounding="exact" if native else "whole_amps_down",
+            watts=resolved,
+        )
+        return resolved
+
     async def request_current(self, context: Context, milliamps: int) -> Handoff:
         """Explicit manual current request. Refused on W-only chargers."""
         return await self.dispatch(context, ma=milliamps)
@@ -1003,27 +1309,61 @@ class Adapter:
         self, context: Context, amps: int, *, ceiling_w: int | None = None
     ) -> Handoff:
         """Convert whole amps to W = A * phases * 230 and send over the W path."""
-        if self._session_watts is not None:
-            return Handoff.NOT_SENT
-        watts = amps_to_watts(amps, phases=self._phases)
-        if watts is None:
-            return Handoff.NOT_SENT
-        if ceiling_w is not None and (type(ceiling_w) is not int or watts > ceiling_w):
-            return Handoff.NOT_SENT
-        return await self.request_power(context, watts)
+        trace = Trace(self.traces, self.backend)
+        trace.receive(context=context, original=(amps, "A"), watts=ceiling_w)
+        with trace.abort_on_error():
+            if isinstance(self, EntityAdapter):
+                reading = self.read()
+                trace.check(reading)
+                factor = reading.watts_per_amp
+                phases, voltage = reading.active_phases, self._voltage
+                watts = (
+                    amps * factor if factor and type(amps) is int and amps > 0 else None
+                )
+            elif self._session_watts is not None:
+                return _refused_request(trace, Reason.UNSUPPORTED)
+            else:
+                phases, voltage = self._phases, NOMINAL_VOLTS
+                watts = amps_to_watts(amps, phases=phases)
+            trace.step(
+                "translation",
+                amps=amps,
+                phases=phases,
+                voltage=voltage,
+                watts=watts,
+            )
+            if watts is None:
+                reason = (
+                    Reason.UNSUPPORTED
+                    if not phases or not voltage
+                    else Reason.OUT_OF_RANGE
+                )
+                return _refused_request(trace, reason)
+            if ceiling_w is not None and (
+                type(ceiling_w) is not int or watts > ceiling_w
+            ):
+                return _refused_request(trace, Reason.OUT_OF_RANGE)
+            return await self.dispatch(context, ceiling_w=watts, _trace=trace)
 
     async def request_operation(
         self, context: Context, operation: Operation
     ) -> Handoff:
         """Reject a different backend's intent before entering guarded dispatch."""
-        if isinstance(operation, Operation):
-            for action in (Action.START, Action.STOP):
-                if self.snapshot_type.operation_for(action) is operation:
-                    return await self.request_switch(context, action)
-        return Handoff.NOT_SENT
+        trace = Trace(self.traces, self.backend)
+        trace.receive(context=context, operation=operation)
+        with trace.abort_on_error():
+            if isinstance(operation, Operation):
+                for action in (Action.START, Action.STOP):
+                    if self.snapshot_type.operation_for(action) is operation:
+                        trace.step("translation", action=action)
+                        return await self.dispatch(context, action=action, _trace=trace)
+            return _refused_request(trace, Reason.UNSUPPORTED)
 
     async def request_switch(self, context: Context, action: Action) -> Handoff:
         if action is not Action.START and action is not Action.STOP:
+            trace = Trace(self.traces, self.backend)
+            trace.receive(context=context, action=action)
+            _refused_request(trace, Reason.UNSUPPORTED)
             raise ValueError("Expected start or stop")
         return await self.dispatch(context, action=action)
 
@@ -1058,27 +1398,83 @@ class Adapter:
         action: Action | None = None,
         ma: int | None = None,
         ceiling_w: int | None = None,
+        phases: int | None = None,
         id_tag: str | None = None,
         on_send: Callable[[Reading, int | None, datetime], None] | None = None,
+        on_refusal: Callable[[Reason, Reading | None], None] | None = None,
+        _trace: Trace | None = None,
+        _observe: bool = False,
+    ) -> Handoff:
+        trace = _trace or Trace(self.traces, self.backend)
+        if _trace is None:
+            trace.receive(
+                context=context,
+                action=action,
+                ma=ma,
+                watts=ceiling_w,
+                phases=phases,
+                tagged=id_tag is not None,
+            )
+        with trace.abort_on_error():
+            handoff = await self._dispatch(
+                context,
+                trace,
+                action=action,
+                ma=ma,
+                ceiling_w=ceiling_w,
+                phases=phases,
+                id_tag=id_tag,
+                on_send=on_send,
+                on_refusal=on_refusal,
+            )
+        trace.handoff = handoff
+        if not _observe:
+            trace.finish()
+        return handoff
+
+    async def _dispatch(
+        self,
+        context: Context,
+        trace: Trace,
+        *,
+        action: Action | None = None,
+        ma: int | None = None,
+        ceiling_w: int | None = None,
+        phases: int | None = None,
+        id_tag: str | None = None,
+        on_send: Callable[[Reading, int | None, datetime], None] | None = None,
+        on_refusal: Callable[[Reason, Reading | None], None] | None = None,
     ) -> Handoff:
         """Register the actual setpoint and baseline synchronously under the lock."""
+
+        def refuse(
+            reason: Reason, step: str, decision: Reading | None = None
+        ) -> Handoff:
+            trace.refuse(reason, step)
+            if on_refusal is not None:
+                on_refusal(reason, decision)
+            return Handoff.NOT_SENT
+
+        if phases is not None:
+            return refuse(Reason.UNSUPPORTED, "translation")
         if ma is not None and ceiling_w is not None:
             _LOGGER.error(
-                "Conflicting limit units. Specify watts or milliamps, never both. Nothing sent."
+                "Conflicting limit units. Specify watts or milliamps, never both. "
+                "Nothing sent."
             )
-            return Handoff.NOT_SENT
+            return refuse(Reason.UNSUPPORTED, "translation")
         if sum(x is not None for x in (action, ma, ceiling_w)) != 1:
-            return Handoff.NOT_SENT
-        permission = self._permission()
+            return refuse(Reason.UNSUPPORTED, "translation")
+        permission = self._permission(trace)
         if permission is None:
-            return Handoff.NOT_SENT
+            return refuse(Reason.UNGUARDED, "gate")
         starting = action is Action.START and isinstance(self, OcppAdapter)
         sequence = self._start_sequence
         if starting and (
             self._start_in_flight
             or (self._start_until is not None and self._clock() < self._start_until)
         ):
-            return Handoff.NOT_SENT
+            return refuse(Reason.SUPERSEDED, "ordering")
         address = None
         if id_tag is not None:
             if (
@@ -1089,51 +1485,68 @@ class Adapter:
                 or not id_tag.isprintable()
                 or id_tag.strip() != id_tag
             ):
-                return Handoff.NOT_SENT
+                return refuse(Reason.UNSUPPORTED, "translation")
             address = self._start_address()
             if address is None:
-                return Handoff.NOT_SENT
+                return refuse(Reason.STALE_CONTEXT, "context")
         # A request without an eligible target must never wait for a profile
         # to become writable. Recheck all mutable constraints after queueing.
         initial = self.read()
+        trace.check(initial)
         native = self._session_watts is not None and ceiling_w is not None
         control = self._get(self._switch) if native else None
         if initial.snapshot.context != context:
-            return Handoff.NOT_SENT
-        if (
-            ceiling_w is not None
-            and self.resolve_power_limit(ceiling_w, initial) is None
-        ):
-            return Handoff.NOT_SENT
+            return refuse(Reason.STALE_CONTEXT, "context", initial)
+        if ceiling_w is not None and self._resolve(ceiling_w, initial, trace) is None:
+            return refuse(
+                Reason.OUT_OF_RANGE if initial.adjustable_power else Reason.UNSUPPORTED,
+                "range",
+                initial,
+            )
+        if ma is not None:
+            _range_step(trace, initial.adjustable_current, ma)
         if ma is not None and (
             not initial.adjustable_current or not initial.adjustable_current.permits(ma)
         ):
-            return Handoff.NOT_SENT
+            return refuse(
+                Reason.OUT_OF_RANGE
+                if initial.adjustable_current
+                else Reason.UNSUPPORTED,
+                "range",
+                initial,
+            )
         if action is not None and (
             not isinstance(action, Action)
             or action not in initial.snapshot.capabilities.actions
         ):
-            return Handoff.NOT_SENT
+            return refuse(Reason.UNSUPPORTED, "translation", initial)
         async with self._lock:
-            if permission != self._permission():
+            if permission != self._permission(trace):
                 # Manual control was disabled or the outlet was not handed over.
-                return Handoff.NOT_SENT
+                return refuse(Reason.UNGUARDED, "gate")
             reading = self.read()
+            trace.check(reading)
             # A request queued before another start cannot outlive its reservation.
             if starting and self._start_sequence != sequence:
-                return Handoff.NOT_SENT
+                return refuse(Reason.SUPERSEDED, "ordering", reading)
             if reading.snapshot.context != context:
-                return Handoff.NOT_SENT
+                return refuse(Reason.STALE_CONTEXT, "context", reading)
             watts = None
             data: dict[str, object]
             if ceiling_w is not None:
-                watts = self.resolve_power_limit(ceiling_w, reading)
+                watts = self._resolve(ceiling_w, reading, trace)
                 if watts is None:
-                    return Handoff.NOT_SENT
+                    return refuse(
+                        Reason.OUT_OF_RANGE
+                        if reading.adjustable_power
+                        else Reason.UNSUPPORTED,
+                        "range",
+                        reading,
+                    )
                 if native and isinstance(self, OcppAdapter):
                     destination = self._session_address()
                     if destination is None or self._get(self._switch) is not control:
-                        return Handoff.NOT_SENT
+                        return refuse(Reason.STALE_CONTEXT, "context", reading)
                     domain, service = "ocpp", "set_session_limit"
                     data = {
                         "devid": destination[0],
@@ -1144,11 +1557,16 @@ class Adapter:
                     domain, service = "number", "set_value"
                     data = {"entity_id": self._power_limit, "value": watts}
                 else:
-                    return Handoff.NOT_SENT
+                    return refuse(Reason.UNSUPPORTED, "translation", reading)
             elif action is None:
                 limits = reading.adjustable_current
+                _range_step(trace, limits, ma)
                 if not limits or ma is None or not limits.permits(ma):
-                    return Handoff.NOT_SENT
+                    return refuse(
+                        Reason.OUT_OF_RANGE if limits else Reason.UNSUPPORTED,
+                        "range",
+                        reading,
+                    )
                 domain, service = "number", "set_value"
                 data = {
                     "entity_id": self._current,
@@ -1158,7 +1576,7 @@ class Adapter:
                 if (
                     action is not Action.START and action is not Action.STOP
                 ) or action not in reading.snapshot.capabilities.actions:
-                    return Handoff.NOT_SENT
+                    return refuse(Reason.UNSUPPORTED, "translation", reading)
                 domain, service = (
                     "switch",
                     "turn_on" if action is Action.START else "turn_off",
@@ -1169,13 +1587,14 @@ class Adapter:
                     self._start_address() != address
                     or reading.charger_generation is None
                 ):
-                    return Handoff.NOT_SENT
+                    return refuse(Reason.STALE_CONTEXT, "context", reading)
                 domain, service = "ocpp", "start_transaction"
                 data = {"devid": address[0], "conn_id": address[1], "id_tag": id_tag}
             if on_send is not None:
                 on_send(reading, watts, self._clock())
                 # A public callback can synchronously change HA state.
                 live = self.read()
+                trace.check(live)
                 if (
                     (address is not None and self._start_address() != address)
                     or (native and self._get(self._switch) is not control)
@@ -1184,9 +1603,9 @@ class Adapter:
                     or live.adjustable_power != reading.adjustable_power
                     or live.snapshot.capabilities != reading.snapshot.capabilities
                 ):
-                    return Handoff.NOT_SENT
-            if permission != self._permission():
-                return Handoff.NOT_SENT
+                    return refuse(Reason.STALE_CONTEXT, "context", live)
+            if permission != self._permission(trace):
+                return refuse(Reason.UNGUARDED, "gate")
             if starting:
                 self._start_in_flight = True
                 self._start_sequence += 1
@@ -1196,18 +1615,15 @@ class Adapter:
             try:
                 services = self._hass.services
                 assert services is not None
+                _trace_call(trace, domain, service, data, action, reading, ma)
                 await services.async_call(domain, service, data, blocking=True)
+                trace.answer()
             except Exception as err:
                 # A service error can occur after transmission. Never retry implicitly.
                 # A start error can quote the ID tag, so log only its type.
-                _LOGGER.warning(
-                    "%s.%s failed with an unknown outcome: %s",
-                    domain,
-                    service,
-                    type(err).__name__
-                    if action is Action.START or native
-                    else f"{type(err).__name__}: {err}",
-                )
+                private = action is Action.START or native
+                trace.failed(err, private=private)
+                _warn(domain, service, err, private)
                 return Handoff.UNKNOWN
             finally:
                 if starting:
@@ -1258,6 +1674,7 @@ class EntityAdapter(Adapter):
     """Explicit outlet roles. Only a separate, armed service binding can write."""
 
     snapshot_type = PermissionSnapshot
+    backend = "entities"
 
     def __init__(
         self,
@@ -1267,6 +1684,10 @@ class EntityAdapter(Adapter):
         *,
         connected_states: frozenset[str] = frozenset(),
         charging_states: frozenset[str] = frozenset(),
+        idle_states: frozenset[str] = frozenset(),
+        discharging_states: frozenset[str] = frozenset(),
+        disconnected_states: frozenset[str] = frozenset(),
+        power_kind: str | None = None,
         inverted: bool = False,
         limit_unit: str | None = None,
         limit_scope: str | None = None,
@@ -1291,7 +1712,12 @@ class EntityAdapter(Adapter):
             limit_scope,
             control_scope,
             phase_values,
+            idle_states=idle_states,
+            discharging_states=discharging_states,
+            disconnected_states=disconnected_states,
         )
+        if power_kind not in (None, "import", "signed"):
+            raise ValueError("Expected an outlet import or signed EV meter")
         if errors:
             raise ValueError(f"Invalid entity mapping: {errors}")
         if phases is not None and (
@@ -1319,6 +1745,11 @@ class EntityAdapter(Adapter):
         self._sources = dict(sources)
         self._connected_states = connected_states
         self._charging_states = charging_states
+        self._idle_states = idle_states
+        self._discharging_states = discharging_states
+        self._disconnected_states = disconnected_states
+        self._power_kind = power_kind
+        self._reportable = self._supported_activity()
         self._inverted = inverted
         self._limit_unit = limit_unit
         self._limit_target = (
@@ -1330,6 +1761,32 @@ class EntityAdapter(Adapter):
         self._revisions: dict[Action, int] = {}
         self._last_plug: tuple[str, datetime] | None = None
         self._connected_since: datetime | None = None
+
+    def _supported_activity(self) -> frozenset[ChargingActivity]:
+        plug = self._sources.get("connected")
+        if not plug:
+            return frozenset()
+        supported: set[ChargingActivity] = set()
+        if self._disconnected_states or plug.startswith("binary_sensor."):
+            supported.add(ChargingActivity.IDLE)
+        if "charging" in self._sources:
+            if self._idle_states:
+                supported.add(ChargingActivity.IDLE)
+            if self._charging_states or self._sources["charging"].startswith(
+                "binary_sensor."
+            ):
+                supported.add(ChargingActivity.CHARGING)
+            if self._discharging_states:
+                supported.add(ChargingActivity.DISCHARGING)
+        if "export_power" in self._sources:
+            supported.add(ChargingActivity.DISCHARGING)
+        if "power" in self._sources and self._power_kind:
+            supported.add(ChargingActivity.CHARGING)
+            if self._power_kind == "signed":
+                supported.update(ChargingActivity)
+            elif "export_power" in self._sources:
+                supported.add(ChargingActivity.IDLE)
+        return frozenset(supported)
 
     def connection_lost(self, state: State | None) -> bool:
         """Classify a queued status event using the same mapping as read()."""
@@ -1363,11 +1820,7 @@ class EntityAdapter(Adapter):
             age = self._max_age.get(role, DEFAULT_MAX_AGE)
             if (now - stamp).total_seconds() <= age:
                 fresh[role] = state
-                remaining = age - int((now - stamp).total_seconds())
-                if remaining > 86400:
-                    deadlines.append(now + timedelta(days=1))
-                else:
-                    deadlines.append(stamp + timedelta(seconds=age, microseconds=1))
+                deadlines.append(_mapped_expiry(stamp, age, now))
             else:
                 # A later report of the same value need not fire state_changed.
                 deadlines.append(now + timedelta(seconds=min(age, 60)))
@@ -1431,6 +1884,7 @@ class EntityAdapter(Adapter):
                 low = high = step = None
         return EntityCapabilities(
             frozenset(actions),
+            reportable_activity=self._reportable,
             min_power_w=low or None,
             max_power_w=high or None,
             power_step_w=step,
@@ -1438,6 +1892,65 @@ class EntityAdapter(Adapter):
             power=power,
             phase_counts=(1, 3) if "phase_control" in controls else (),
         )
+
+    def _activity_sources(
+        self,
+        fresh: Mapping[str, State],
+        now: datetime,
+        connected: bool | None,
+        charging: bool | None,
+        meter: _Meter,
+    ) -> tuple[ActivitySource, ...]:
+        plug = fresh.get("connected")
+        export = self._meter("export_power", fresh.get("export_power"), now)
+        if plug is None or connected is None:
+            return ()
+        if (
+            not connected
+            and self._connected_states
+            and plug.state not in self._disconnected_states
+        ):
+            return ()
+        since = plug.last_changed
+        if since.utcoffset() is None or since > now:
+            return ()
+        sources = []
+        for role in ("connected", "charging"):
+            state = fresh.get(role)
+            report = _reported_at(state)
+            if state is None or report is None or report < since:
+                continue
+            age = self._max_age.get(role, DEFAULT_MAX_AGE)
+            source = ActivitySource(
+                role,
+                self._sources[role],
+                report,
+                _mapped_expiry(report, age, now),
+                raw_state=state.state,
+            )
+            if role == "connected":
+                sources.append(replace(source, connected=connected))
+            elif state.state in self._idle_states:
+                sources.append(replace(source, idle=True))
+            elif state.state in self._discharging_states:
+                sources.append(replace(source, discharging=True))
+            elif charging or self._sources[role].startswith("binary_sensor."):
+                sources.append(replace(source, charging=charging))
+        for role, reading in (("power", meter), ("export_power", export)):
+            if role == "power" and not self._power_kind:
+                continue
+            sample = self._meter_source(
+                role,
+                self._sources.get(role),
+                reading,
+                since,
+                now,
+                age=self._max_age.get(role, DEFAULT_MAX_AGE),
+                signed=role == "power" and self._power_kind == "signed",
+            )
+            if sample:
+                sources.append(sample)
+        return tuple(sources)
 
     def read(self) -> EntityReading:
         now = self._clock()
@@ -1475,12 +1988,19 @@ class EntityAdapter(Adapter):
         context = EntityContext(base.target, base.epoch, active_phases=active)
         if self._identity != previous:
             self._revisions.clear()
-        meter = fresh.get("power")
-        reported = None
-        if meter:
-            unit = meter.attributes.get("unit_of_measurement")
-            if unit in ("W", "kW"):
-                reported = _measured(meter.state, 1000 if unit == "kW" else 1)
+        meter = self._meter("meter", fresh.get("power"), now)
+        charge = fresh.get("charging")
+        charging = _status_flag(charge, self._charging_states)
+        if not self._charging_states and self._sources.get("charging", "").startswith(
+            "sensor."
+        ):
+            charging = None
+        sources = self._activity_sources(fresh, now, connected, charging, meter)
+        for source in sources:
+            if source.expires_at and (
+                refresh_at is None or source.expires_at < refresh_at
+            ):
+                refresh_at = source.expires_at
         limit = self._limit(fresh.get("limit"), now)
         ma = None
         display_w: float | None = None
@@ -1498,7 +2018,8 @@ class EntityAdapter(Adapter):
             now,
             connected=connected,
             enabled=_permission_flag(fresh.get("enabled"), self._inverted),
-            charging=_status_flag(fresh.get("charging"), self._charging_states),
+            charging=charging,
+            charging_activity=resolve_activity(sources),
             current_limit_ma=ma,
             limits=(limit,) if limit else (),
         )
@@ -1509,7 +2030,8 @@ class EntityAdapter(Adapter):
             profile_type=(
                 ProfileType.AMPS if current else ProfileType.WATTS if power else None
             ),
-            reported_power_w=reported,
+            reported_power_w=_display_watts(meter.watts),
+            activity_sources=sources,
             reported_limit_w=display_w,
             reported_energy_kwh=_energy_kwh(fresh.get("energy")),
             watts_per_amp=factor,
@@ -1520,15 +2042,31 @@ class EntityAdapter(Adapter):
             phase_updated_at=_reported_at(phase),
             status_updated_at=_reported_at(switch),
             limit_updated_at=_reported_at(number),
-            power_source_at=_source_time(meter),
+            power_source_at=meter.stamp,
             read_at=now,
             refresh_at=refresh_at,
         )
 
     def _limit_write(
-        self, reading: EntityReading, clear: bool, ma: int | None, watts: int | None
+        self,
+        reading: EntityReading,
+        clear: bool,
+        ma: int | None,
+        watts: int | None,
+        trace: Trace | None = None,
     ) -> _Write | Reason:
         current, power = reading.adjustable_current, reading.adjustable_power
+        if trace:
+            _range_step(trace, current or power, ma if ma is not None else watts)
+            trace.step(
+                "translation",
+                clear=clear,
+                watts=watts,
+                milliamps=ma,
+                phases=reading.active_phases,
+                voltage=self._voltage,
+                watts_per_amp=reading.watts_per_amp,
+            )
         value: int | None
         if current:
             if reading.control_ma is None:
@@ -1541,6 +2079,8 @@ class EntityAdapter(Adapter):
                 if type(watts) is not int or watts * 1000 > high * factor:
                     return Reason.OUT_OF_RANGE
                 ma = watts * 1000 // factor
+                if trace:
+                    trace.step("translation", floor_ma=ma)
             value = _floor_step(high if clear else ma or 0, low, high, step)
         elif power:
             if reading.confirmed_power_limit_w is None:
@@ -1555,6 +2095,13 @@ class EntityAdapter(Adapter):
             )
         else:
             return Reason.UNSUPPORTED
+        if trace:
+            trace.step(
+                "rounding",
+                mode="down_from_minimum",
+                value=value,
+                unit="mA" if current else "W",
+            )
         if value is None:
             return Reason.OUT_OF_RANGE
         return _Write(
@@ -1576,7 +2123,9 @@ class EntityAdapter(Adapter):
         ma: int | None,
         watts: int | None,
         phases: int | None,
+        trace: Trace,
     ) -> _Write | Reason:
+        trace.check(reading)
         snapshot = reading.snapshot
         if phases is not None:
             role = "phase_control"
@@ -1591,6 +2140,7 @@ class EntityAdapter(Adapter):
             return Reason.STALE_CONTEXT
         data: dict[str, object] = {"entity_id": entity}
         if phases is not None:
+            trace.step("translation", phases=phases, mapping=self._phase_values)
             if type(phases) is not int or phases not in self._phase_values:
                 return Reason.OUT_OF_RANGE
             if reading.phase_updated_at is None:
@@ -1604,6 +2154,7 @@ class EntityAdapter(Adapter):
                     low, high, step = (
                         _scaled(attrs.get(key), 1) for key in ("min", "max", "step")
                     )
+                    trace.step("range", low=low, high=high, increment=step, raw=raw)
                     if (
                         low is None
                         or high is None
@@ -1628,11 +2179,12 @@ class EntityAdapter(Adapter):
             if reading.control_enabled is None:
                 return Reason.STALE_CONTEXT
             enable = action is Action.START
+            trace.step("translation", enable=enable, inverted=self._inverted)
             service = "turn_on" if enable != self._inverted else "turn_off"
             return _Write("switch", service, data, enable)
         if reading.limit_updated_at is None:
             return Reason.STALE_CONTEXT
-        return self._limit_write(reading, action is Action.CLEAR, ma, watts)
+        return self._limit_write(reading, action is Action.CLEAR, ma, watts, trace)
 
     async def _send(
         self,
@@ -1641,49 +2193,80 @@ class EntityAdapter(Adapter):
         ma: int | None,
         watts: int | None,
         phases: int | None,
+        trace: Trace,
         *,
         command: Command | None = None,
         on_send: Callable[[Reading, int | None, datetime], None] | None = None,
-    ) -> tuple[Outcome, datetime | None, Reason | None]:
-        initial = self._plan(self.read(), context, action, ma, watts, phases)
+    ) -> tuple[Outcome, datetime | None, Reason | None, EntityReading | None]:
+        reading = self.read()
+        initial = self._plan(reading, context, action, ma, watts, phases, trace)
         if isinstance(initial, Reason):
-            return Outcome.NOT_SENT, None, initial
-        permission = self._permission()
+            return Outcome.NOT_SENT, None, initial, reading
         services = self._hass.services
+        permission = self._permission(trace, services_available=services is not None)
         if permission is None or services is None:
-            return Outcome.NOT_SENT, None, Reason.UNGUARDED
+            return Outcome.NOT_SENT, None, Reason.UNGUARDED, reading
         stream = Action.START if action in (Action.START, Action.STOP) else Action.LIMIT
         if command:
             if self._clock() >= command.expires_at:
-                return Outcome.NOT_SENT, None, Reason.EXPIRED
-            if command.revision <= self._revisions.get(stream, 0):
-                return Outcome.NOT_SENT, None, Reason.SUPERSEDED
+                return Outcome.NOT_SENT, None, Reason.EXPIRED, reading
+            prior = self._revisions.get(stream, 0)
+            trace.step("ordering", revision=command.revision, latest_revision=prior)
+            if command.revision <= prior:
+                return Outcome.NOT_SENT, None, Reason.SUPERSEDED, reading
             self._revisions[stream] = command.revision
         async with self._lock:
             before = self.read()
-            plan = self._plan(before, context, action, ma, watts, phases)
+            plan = self._plan(before, context, action, ma, watts, phases, trace)
             if plan != initial:
-                return Outcome.NOT_SENT, None, Reason.STALE_CONTEXT
-            if permission != self._permission():
-                return Outcome.NOT_SENT, None, Reason.UNGUARDED
-            if command and self._revisions.get(stream) != command.revision:
-                return Outcome.NOT_SENT, None, Reason.SUPERSEDED
+                return Outcome.NOT_SENT, None, Reason.STALE_CONTEXT, before
+            if permission != self._permission(trace):
+                return Outcome.NOT_SENT, None, Reason.UNGUARDED, before
+            if command:
+                latest = self._revisions.get(stream)
+                trace.step(
+                    "ordering",
+                    revision=command.revision,
+                    latest_revision=latest,
+                )
+                if latest != command.revision:
+                    return Outcome.NOT_SENT, None, Reason.SUPERSEDED, before
             sent = self._clock()
             if on_send:
                 on_send(before, initial.expected, sent)
-                if permission != self._permission():
-                    return Outcome.NOT_SENT, None, Reason.UNGUARDED
-                final = self._plan(self.read(), context, action, ma, watts, phases)
+                if permission != self._permission(trace):
+                    return Outcome.NOT_SENT, None, Reason.UNGUARDED, before
+                live = self.read()
+                final = self._plan(
+                    live,
+                    context,
+                    action,
+                    ma,
+                    watts,
+                    phases,
+                    trace,
+                )
                 if final != initial:
-                    return Outcome.NOT_SENT, None, Reason.STALE_CONTEXT
+                    return Outcome.NOT_SENT, None, Reason.STALE_CONTEXT, live
             if command and sent >= command.expires_at:
-                return Outcome.NOT_SENT, None, Reason.EXPIRED
+                return Outcome.NOT_SENT, None, Reason.EXPIRED, before
             try:
+                trace.call(
+                    initial.domain,
+                    initial.service,
+                    initial.data,
+                    expected=initial.expected,
+                    profile=initial.profile,
+                )
                 await services.async_call(
                     initial.domain, initial.service, initial.data, blocking=True
                 )
-            except Exception:
-                return Outcome.REJECTED, sent, None
+                trace.answer()
+                trace.handoff = Handoff.HA_COMPLETED
+            except Exception as err:
+                trace.failed(err)
+                trace.handoff = Handoff.REJECTED
+                return Outcome.REJECTED, sent, None, None
             if command is not None:
                 # The component keeps observing after dispatch. apply() has only
                 # the immediate observation, judged by the very same window.
@@ -1697,20 +2280,29 @@ class EntityAdapter(Adapter):
                 request = Request.for_entity(
                     before, sent, command.expires_at, initial.expected, action
                 )
+                trace.observe(request)
                 window = ObservationWindow(request)
                 after = self.read()
                 window.observe(
                     sample_from_reading(after, for_action=request.action is not None)
                 )
                 now = self._clock()
-                verdict = window.assess(now=now).verdict
+                assessment = window.assess(now=now)
+                trace.assessment = assessment
+                verdict = assessment.verdict
                 if now < command.expires_at and verdict is Verdict.CONFIRMED:
-                    return Outcome.ACCEPTED, sent, None
-            return Outcome.UNKNOWN, sent, None
+                    return Outcome.ACCEPTED, sent, None, None
+            return Outcome.UNKNOWN, sent, None, None
 
-    async def apply(self, command: Command) -> Result:
-        outcome, sent, reason = await self._send(
-            command.context, command.action, None, command.watts, None, command=command
+    async def _apply(self, command: Command, trace: Trace) -> Result:
+        outcome, sent, reason, _ = await self._send(
+            command.context,
+            command.action,
+            None,
+            command.watts,
+            None,
+            trace,
+            command=command,
         )
         return Result(command, outcome, sent, reason)
 
@@ -1731,23 +2323,13 @@ class EntityAdapter(Adapter):
             return plan.expected * factor // 1000 if factor else None
         return plan.expected
 
-    async def request_power_for_amps(
-        self, context: Context, amps: int, *, ceiling_w: int | None = None
-    ) -> Handoff:
-        factor = self.read().watts_per_amp
-        if not factor or type(amps) is not int or amps <= 0:
-            return Handoff.NOT_SENT
-        watts = amps * factor
-        if ceiling_w is not None and (type(ceiling_w) is not int or watts > ceiling_w):
-            return Handoff.NOT_SENT
-        return await self.request_power(context, watts)
-
     async def request_phases(self, context: Context, phases: int) -> Handoff:
         return await self.dispatch(context, phases=phases)
 
-    async def dispatch(
+    async def _dispatch(
         self,
         context: Context,
+        trace: Trace,
         *,
         action: Action | None = None,
         ma: int | None = None,
@@ -1755,8 +2337,9 @@ class EntityAdapter(Adapter):
         phases: int | None = None,
         id_tag: str | None = None,
         on_send: Callable[[Reading, int | None, datetime], None] | None = None,
-        on_refusal: Callable[[Reason], None] | None = None,
+        on_refusal: Callable[[Reason, Reading | None], None] | None = None,
     ) -> Handoff:
+        reason: Reason | None
         if (
             id_tag is not None
             or sum(v is not None for v in (action, ma, ceiling_w, phases)) != 1
@@ -1765,12 +2348,21 @@ class EntityAdapter(Adapter):
                 and (not isinstance(action, Action) or action is Action.LIMIT)
             )
         ):
-            return Handoff.NOT_SENT
-        outcome, _, reason = await self._send(
-            context, action, ma, ceiling_w, phases, on_send=on_send
-        )
+            outcome, reason, decision = Outcome.NOT_SENT, Reason.UNSUPPORTED, None
+        else:
+            outcome, _, reason, decision = await self._send(
+                context,
+                action,
+                ma,
+                ceiling_w,
+                phases,
+                trace,
+                on_send=on_send,
+            )
+        if reason is not None:
+            trace.refuse(reason)
         if reason is not None and on_refusal is not None:
-            on_refusal(reason)
+            on_refusal(reason, decision)
         # A completed HA call can still await feedback in the observation window.
         return {
             Outcome.NOT_SENT: Handoff.NOT_SENT,
@@ -1798,6 +2390,15 @@ def _ocpp_session_meta(
         generation,
         present,
         malformed,
+    )
+
+
+def _mismatched(state: State | None, identity: tuple[str | None, int | None]) -> bool:
+    session, generation, _, bad = _ocpp_session_meta(state)
+    return (
+        bad
+        or (session is not None and session != identity[0])
+        or (generation is not None and generation != identity[1])
     )
 
 
@@ -1832,6 +2433,7 @@ class OcppAdapter(Adapter):
     """lbbrhzn/ocpp connector status and session limit, never station maximum."""
 
     snapshot_type = OcppSnapshot
+    backend = "ocpp"
 
     def __init__(
         self,
@@ -1844,6 +2446,7 @@ class OcppAdapter(Adapter):
         session_watts: SessionWatts | None = None,
         charge_control: str | None = None,
         power: str | None = None,
+        export_power: str | None = None,
         limit_sensors: tuple[LimitSensor, ...] = (),
         allow_manual: bool = False,
         manual_guard: str | None = None,
@@ -1877,6 +2480,25 @@ class OcppAdapter(Adapter):
         )
         if any(binding.entity_id == status for binding in self._limit_sensors):
             raise ValueError("Connector status cannot be a limit source")
+        if export_power is not None:
+            _entity(export_power, "sensor")
+            if export_power in (power, status) or any(
+                binding.entity_id == export_power for binding in self._limit_sensors
+            ):
+                raise ValueError("Expected distinct connector measurements")
+        if power == status:
+            raise ValueError("Connector status cannot measure power")
+        self._export_power = export_power
+        supported = {ChargingActivity.IDLE}
+        if power:
+            supported.add(ChargingActivity.CHARGING)
+        if export_power:
+            supported.add(ChargingActivity.DISCHARGING)
+        self._reportable = frozenset(supported)
+        self._activity_identity: tuple[str | None, int | None] | None = None
+        self._last_identity_at: datetime | None = None
+        self._status_since = self._meter_since = datetime.min.replace(tzinfo=UTC)
+        self._highest_generation = -1
         self._status = status
         if session_watts is not None and (
             not isinstance(session_watts, SessionWatts)
@@ -1899,6 +2521,77 @@ class OcppAdapter(Adapter):
         self._live: tuple[str, int] | None = None
         self._paused: str | None = None
         self._interrupted = False
+
+    def _activity_sources(
+        self,
+        status: State | None,
+        connected: bool | None,
+        charging: bool | None,
+        context: Context,
+        generation: int | None,
+        identity_at: datetime | None,
+        meter: _Meter,
+        now: datetime,
+    ) -> tuple[ActivitySource, ...]:
+        identity = context.session_id, generation
+        if self._activity_identity is not None and self._activity_identity != identity:
+            # The status can travel with the identity report. Independent
+            # meters must still be sampled after we observe the new identity.
+            # An unchanged timestamp cannot date a new transaction.
+            if identity_at is None or (
+                self._last_identity_at is not None
+                and identity_at <= self._last_identity_at
+            ):
+                self._status_since = now
+            else:
+                self._status_since = max(self._status_since, identity_at)
+            self._meter_since = now
+        self._activity_identity = identity
+        self._last_identity_at = identity_at
+        if context.session_id is not None and generation is None:
+            return ()
+        if generation is not None:
+            if generation < self._highest_generation:
+                return ()
+            self._highest_generation = generation
+        export = self._meter("export_power", self._get(self._export_power), now)
+        if (
+            status is None
+            or connected is None
+            or status.last_changed.utcoffset() is None
+            or status.last_changed > now
+        ):
+            return ()
+        # HA folds 2.0.1 ChargingState into the 1.6 vocabulary. The attached
+        # sources establish flow for Charging but do not guarantee its sign.
+        source = self._native_source(
+            ActivitySource(
+                "status",
+                self._status,
+                None,
+                None,
+                connected=connected,
+                charging=False if charging is False else None,
+                transferring=charging is True,
+            ),
+            status,
+            self._status_since if _has_source_time(status) else status.last_changed,
+            now,
+        )
+        if source is None or _mismatched(status, identity):
+            return ()
+        sources = [source]
+        since = max(status.last_changed, self._meter_since)
+        for role, entity, reading in (
+            ("power", self._power, meter),
+            ("export_power", self._export_power, export),
+        ):
+            sample = self._meter_source(role, entity, reading, since, now)
+            if sample:
+                if _mismatched(reading.state, identity):
+                    sample = replace(sample, conflict=True)
+                sources.append(sample)
+        return tuple(sources)
 
     def _session_address(self) -> tuple[str, int] | None:
         control = self._get(self._switch)
@@ -2118,23 +2811,29 @@ class OcppAdapter(Adapter):
                 pwr_gen,
                 connected,
             )
+        has_identity = session is not None or generation is not None
         stamps = [
             self._source_stamp(channel, item, self._clock())
             if _has_source_time(item)
             else _state_updated_at(item)
             for channel, item, present in (
-                ("current", number, cur_session == session),
-                ("power_limit", power_num, pwr_session == session),
+                ("current", number, cur_meta and cur_session == session),
+                ("power_limit", power_num, pwr_meta and pwr_session == session),
                 ("switch", control, fallback),
             )
-            if session is not None and present and item is not None
+            if present and item is not None and (has_identity or _has_source_time(item))
         ]
         dated = [stamp for stamp in stamps if stamp is not None]
-        transaction_at = (
+        identity_at = (
             min(dated)
             if dated and len(dated) == len(stamps) and max(dated) <= self._clock()
             else None
         )
+        # When the session numbers disappear, Available itself dates the
+        # disconnect. It cannot date a new transaction or generation.
+        if not stamps and not has_identity and connected is False:
+            identity_at = self._source_stamp("status", status, self._clock())
+        transaction_at = identity_at if session is not None else None
         valid_gen = generation if type(generation) is int and generation >= 0 else None
         # Status may advance before the numbers clear their old TxProfile.
         if state in ("available", "finishing"):
@@ -2214,6 +2913,11 @@ class OcppAdapter(Adapter):
         ):
             self._identity = (session, generation, connection, address)
         context = self._context(session, generation, connection, address)
+        now = self._clock()
+        meter = self._meter("meter", self._get(self._power), now)
+        sources = self._activity_sources(
+            status, connected, charging, context, valid_gen, identity_at, meter, now
+        )
         return self._reading(
             context,
             connected,
@@ -2221,6 +2925,9 @@ class OcppAdapter(Adapter):
             charging,
             number,
             cur_attrs.get("confirmed_current") if current_bound else None,
+            now=now,
+            meter=meter,
+            sources=sources,
             limit_kind=CurrentLimitKind.ACCEPTED_SESSION_LIMIT
             if current_bound
             else None,
@@ -2247,6 +2954,7 @@ class MatterAdapter(Adapter):
     """Matter EVSE. Bind the plug, supply and charge status independently."""
 
     snapshot_type = MatterSnapshot
+    backend = "matter"
 
     def __init__(
         self,
@@ -2256,6 +2964,7 @@ class MatterAdapter(Adapter):
         plug: str,
         charging: str,
         supply: str,
+        discharging: str | None = None,
         current_limit: str | None = None,
         power_limit: str | None = None,
         charge_control: str | None = None,
@@ -2269,6 +2978,10 @@ class MatterAdapter(Adapter):
         power_limit_required: bool = False,
         clock: Callable[[], datetime] = _utcnow,
     ) -> None:
+        if discharging is not None:
+            _entity(discharging, "binary_sensor")
+            if discharging in (plug, charging, supply, manual_guard):
+                raise ValueError("Expected independent Matter status signals")
         if manual_guard in (plug, charging, supply):
             raise ValueError("Hand-over must be independent of charging telemetry")
         for entity in (plug, charging, supply):
@@ -2290,6 +3003,49 @@ class MatterAdapter(Adapter):
         )
         self._plug, self._charging, self._supply = plug, charging, supply
         self._start_supported = start_supported is True
+        self._discharging = discharging
+        supported = {ChargingActivity.CHARGING}
+        if discharging:
+            supported.add(ChargingActivity.DISCHARGING)
+        self._reportable = frozenset(supported)
+
+    def _activity_sources(
+        self, plug: State | None, charge: State | None, now: datetime
+    ) -> tuple[ActivitySource, ...]:
+        # HA also maps Fault and SessionEnding to plug off. Neither that
+        # projection nor asynchronous off/off proves absence of both flows.
+        if _flag(plug) is not True or plug is None or not _available(charge):
+            return ()
+        since = plug.last_changed
+        if since.utcoffset() is None or since > now:
+            return ()
+        source = self._native_source(
+            ActivitySource("plug", self._plug, None, None, connected=True),
+            plug,
+            datetime.min.replace(tzinfo=UTC),
+            now,
+        )
+        if source is None:
+            return ()
+        sources = [source]
+        for role, entity, state in (
+            ("charging", self._charging, charge),
+            ("discharging", self._discharging, self._get(self._discharging)),
+        ):
+            flag = _flag(state)
+            if entity and flag is not None:
+                item = ActivitySource(
+                    role,
+                    entity,
+                    None,
+                    None,
+                    charging=flag if role == "charging" else None,
+                    discharging=flag if role == "discharging" else None,
+                )
+                signal = self._native_source(item, state, since, now)
+                if signal:
+                    sources.append(signal)
+        return tuple(sources)
 
     def read(self) -> Reading:
         plug = self._get(self._plug)
@@ -2306,6 +3062,7 @@ class MatterAdapter(Adapter):
         context = self._context(
             None, connected, plug.last_changed if plug else None, restored
         )
+        now = self._clock()
         return self._reading(
             context,
             connected,
@@ -2313,6 +3070,9 @@ class MatterAdapter(Adapter):
             charging,
             current,
             _value(current),
+            now=now,
+            meter=self._meter("meter", self._get(self._power), now),
+            sources=self._activity_sources(plug, charging_state, now),
             limit_kind=CurrentLimitKind.USER_MAXIMUM,
             adjustable=connected is True and _value(current) is not None,
             can_start=self._start_supported

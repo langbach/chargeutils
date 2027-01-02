@@ -80,7 +80,7 @@ async def run(path, first):
         await hass.async_block_till_done()
         assert {
             x.translation_key: hass.states.get(x.entity_id).state for x in sensors
-        } == {"connected": "on", "charging": "on", "charging_activity": "charging"}
+        } == {"connected": "on", "charging": "on", "charging_activity": "unknown"}
         simulated = {
             item.translation_key: item.entity_id
             for item in er.async_entries_for_config_entry(

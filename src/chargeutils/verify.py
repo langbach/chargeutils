@@ -259,6 +259,10 @@ class Assessment:
     measured_power_w: int | None
     power_evidence: PowerEvidence
     bound_context: Context | None = None
+    reading: str | None = None
+    value: int | bool | None = None
+    source_at: datetime | None = None
+    power_source_at: datetime | None = None
 
 
 def _as_sample(item: Snapshot | Sample) -> Sample:
@@ -270,15 +274,15 @@ def _as_sample(item: Snapshot | Sample) -> Sample:
     )
 
 
-def _target_value(request: Request, sample: Sample) -> int | bool | None:
+def _target_value(request: Request, sample: Sample) -> tuple[str, int | bool | None]:
     if request.phases is not None:
-        return sample.phase_setting
+        return "phase_setting", sample.phase_setting
     if request.milliamps is not None:
-        return sample.snapshot.current_limit_ma
+        return "current_limit_ma", sample.snapshot.current_limit_ma
     if request.watts is not None:
-        return sample.offered_power_w
+        return "offered_power_w", sample.offered_power_w
     if isinstance(sample.snapshot, PermissionSnapshot):
-        return sample.snapshot.enabled
+        return "enabled", sample.snapshot.enabled
     if isinstance(sample.snapshot, OcppSnapshot):
         # _bind_start already checked session identity, generation and timing.
         # An idle or suspended connector cannot prove that a transaction ended.
@@ -288,9 +292,9 @@ def _target_value(request: Request, sample: Sample) -> int | bool | None:
             and sample.snapshot.context.session_id is not None
             and sample.snapshot.connected is True
         ):
-            return True
-        return None
-    return sample.snapshot.charging
+            return "transaction_started", True
+        return "transaction_started", None
+    return "charging", sample.snapshot.charging
 
 
 class ObservationWindow:
@@ -333,6 +337,9 @@ class ObservationWindow:
 
     def _reset_evidence(self) -> None:
         self._matched = False
+        self._reading: str | None = None
+        self._value: int | bool | None = None
+        self._source_at: datetime | None = None
         self._latest: Sample | None = None
         self._limit_time = self._power_time = self.request.sent_at
         self._power: int | None = None
@@ -435,6 +442,9 @@ class ObservationWindow:
         ):
             self._matched = True
             self._limit_time = observed_at
+            self._reading = "transaction_ended"
+            self._value = True
+            self._source_at = ended_at
 
     def observe(self, sample: Sample) -> None:
         req = self.request
@@ -463,7 +473,7 @@ class ObservationWindow:
             self._power_time = power_at
             self._power = sample.snapshot.power_w
 
-        value = _target_value(req, sample)
+        reading, value = _target_value(req, sample)
         if value is None:
             return
         # A bound transaction can begin while Occupied remains unchanged.
@@ -482,7 +492,7 @@ class ObservationWindow:
             # Only a state transition can use last_changed. Attribute updates
             # never date a confirmed limit or a meter reading.
             previous = self._latest or self._baseline
-            if previous and value == _target_value(req, previous):
+            if previous and value == _target_value(req, previous)[1]:
                 return
             stamp = sample.changed_at
         if stamp is None or not self._limit_time < stamp <= observed:
@@ -495,6 +505,9 @@ class ObservationWindow:
             return
         self._limit_time = stamp
         self._latest = sample
+        self._value = value
+        self._source_at = stamp
+        self._reading = reading
         expected = (
             req.milliamps or req.watts or req.phases or (req.action is Action.START)
         )
@@ -557,6 +570,10 @@ class ObservationWindow:
             measured_power_w=self._power,
             power_evidence=self._power_evidence(),
             bound_context=self.context if self.context != req.context else None,
+            reading=self._reading,
+            value=self._value,
+            source_at=self._source_at,
+            power_source_at=self._power_time if self._power is not None else None,
         )
 
 

@@ -60,7 +60,8 @@ def add_sources(hass, backend, device, items, *, flat_ids=None):
         if flat_ids:
             uid = uid.replace(".conn1.", ".")
         translation = {
-            "plug": "evse_plug_state",
+            "plug": "evse_plug",
+            "discharging": "evse_discharging_status",
             "charging": "evse_charging_status",
             "supply": "evse_supply_state",
             "limit": "evse_user_max_charge_current",
@@ -123,7 +124,7 @@ async def test_ocpp(hass):
     }
     assert view(hass, entry) == dict(
         connected="on",
-        charging_activity="charging",
+        charging_activity="unknown",
         charging="on",
         current_limit="10.0",
         power="1200",
@@ -162,6 +163,7 @@ async def test_matter(hass):
             ("binary_sensor.plug", "on", {}),
             ("binary_sensor.supply", "on", {}),
             ("binary_sensor.charging", "off", {}),
+            ("binary_sensor.discharging", "off", {}),
             ("sensor.limit", "6000", {"unit_of_measurement": "mA"}),
         ],
     )
@@ -176,7 +178,15 @@ async def test_matter(hass):
         enabled="on",
         current_limit="6.0",
     )
+    hass.states.async_set("binary_sensor.discharging", "on")
+    await hass.async_block_till_done()
+    assert view(hass, entry)["charging_activity"] == "discharging"
+    assert entry.runtime_data.data.snapshot.charging_activity == "discharging"
+    assert view(hass, entry)["charging"] == "off"
     hass.states.async_set("binary_sensor.charging", "on")
+    await hass.async_block_till_done()
+    assert view(hass, entry)["charging_activity"] == "unknown"
+    hass.states.async_set("binary_sensor.discharging", "off")
     await hass.async_block_till_done()
     assert view(hass, entry)["charging_activity"] == "charging"
     hass.states.async_set("binary_sensor.plug", "off")
@@ -184,7 +194,7 @@ async def test_matter(hass):
     assert view(hass, entry)["charging_activity"] == "unknown"
     hass.states.async_set("binary_sensor.charging", "off")
     await hass.async_block_till_done()
-    assert view(hass, entry)["charging_activity"] == "idle"
+    assert view(hass, entry)["charging_activity"] == "unknown"
     hass.states.async_set("sensor.limit", "-1", {"unit_of_measurement": "A"})
     hass.states.async_set("binary_sensor.charging", "unknown")
     await hass.async_block_till_done()
@@ -356,8 +366,10 @@ async def test_entities(hass, scope):
     submit = hass.config_entries.flow.async_configure
     values = {
         **sources,
-        "connected_states": "Waiting, Charging",
+        "connected_states": "Waiting, Charging, Export",
         "charging_states": "Charging",
+        "idle_states": "Waiting",
+        "discharging_states": "Export",
         "inverted": True,
         "phases": "3",
         "voltage": 240,
@@ -365,6 +377,8 @@ async def test_entities(hass, scope):
     if control:
         del values["phases"]
         values.update(control_scope="outlet", phase_one="on", phase_three="off")
+    overlap = await submit(form["flow_id"], {**values, "idle_states": "Charging"})
+    assert overlap["errors"]["idle_states"] == "invalid_states"
     retry = await submit(form["flow_id"], values)
     assert retry["errors"] == {"limit_scope": "missing_scope"}
     suggested = {
@@ -418,6 +432,17 @@ async def test_entities(hass, scope):
         }
         assert await hass.config_entries.async_unload(entry.entry_id)
         return
+    for mode, expected in (
+        ("Export", "discharging"),
+        ("Waiting", "idle"),
+        ("New", "unknown"),
+    ):
+        hass.states.async_set("sensor.status", mode)
+        await hass.async_block_till_done()
+        assert view(hass, entry)["charging_activity"] == expected
+        assert (entry.runtime_data.data.snapshot.charging_activity or "unknown") == (
+            expected
+        )
     for entity in set(sources.values()):
         hass.states.async_set(entity, "unavailable")
     await hass.async_block_till_done()
@@ -1412,6 +1437,9 @@ async def test_preparing_can_mean_connected(hass):
         hass.states.async_set("sensor.status", status)
         await hass.async_block_till_done()
         states = view(hass, entry)
+        if status in ("Preparing", "Finishing"):
+            assert states["charging_activity"] == "unknown"
+            assert entry.runtime_data.data.snapshot.charging_activity is None
         return states["connected"], states["charging"]
 
     assert await shown("Preparing") == ("unknown", "off")
@@ -1831,8 +1859,12 @@ async def test_independent_outlet_activity(hass):
 
     first = await activity_entry(hass)
     second = await activity_entry(hass, "Carport", "_b")
+    assert view(hass, first)["charging_activity"] == "unknown"
+    unit = {"unit_of_measurement": "kW", "measured_at": datetime.now(UTC).isoformat()}
+    hass.states.async_set("sensor.power", "0", unit)
+    hass.states.async_set("sensor.export", "0", unit)
+    await hass.async_block_till_done()
     assert view(hass, first)["charging_activity"] == "idle"
-    unit = {"unit_of_measurement": "kW"}
     hass.states.async_set("sensor.power", "1.5", unit)
     hass.states.async_set("sensor.export_b", "0.5", unit)
     await hass.async_block_till_done()
@@ -1844,7 +1876,9 @@ async def test_independent_outlet_activity(hass):
     await hass.async_block_till_done()
     assert view(hass, first)["charging_activity"] == "unknown"
     assert view(hass, second)["charging_activity"] == "discharging"
-    async_fire_time_changed(hass, datetime.now(UTC) + timedelta(seconds=62))
+    later = datetime.now(UTC) + timedelta(seconds=62)
+    first.runtime_data._clock = second.runtime_data._clock = lambda: later
+    async_fire_time_changed(hass, later)
     await hass.async_block_till_done()
     assert view(hass, second)["charging_activity"] == "unknown"
     assert await hass.config_entries.async_unload(first.entry_id)
@@ -1868,15 +1902,24 @@ async def test_independent_outlet_activity(hass):
     ],
 )
 async def test_invalid_export_evidence(hass, value, attrs):
+    from datetime import UTC, datetime
+
     entry = await activity_entry(hass)
-    hass.states.async_set("sensor.export", value, {"unit_of_measurement": "W", **attrs})
+    sample = {
+        "unit_of_measurement": "W",
+        "source_timestamp": datetime.now(UTC).isoformat(),
+        **attrs,
+    }
+    hass.states.async_set("sensor.export", value, sample)
     await hass.async_block_till_done()
     assert view(hass, entry)["charging_activity"] == "unknown"
 
 
 async def test_activity_never_carries_over_a_status_change(hass):
+    from datetime import UTC, datetime
+
     entry = await activity_entry(hass)
-    unit = {"unit_of_measurement": "W"}
+    unit = {"unit_of_measurement": "W", "measured_at": datetime.now(UTC).isoformat()}
     hass.states.async_set("sensor.export", "10", unit)
     await hass.async_block_till_done()
     assert view(hass, entry)["charging_activity"] == "discharging"
@@ -1898,6 +1941,9 @@ async def test_activity_never_carries_over_a_status_change(hass):
         ("SuspendedEV", "100", "0", "unknown"),
         ("Available", "0", "50", "unknown"),
         ("Occupied", "0", "0.1", "discharging"),
+        ("Occupied", "0", "0", "idle"),
+        ("Occupied", "2", "0", "charging"),
+        ("Occupied", "2", "2", "unknown"),
     ],
 )
 async def test_flow_evidence(hass, status, import_w, export_w, expected):
@@ -1920,16 +1966,19 @@ async def test_disconnected_activity_recovers_without_meter_update(hass):
     from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
     entry = await activity_entry(hass, status="Charging")
-    unit = {"unit_of_measurement": "W"}
+    unit = {"unit_of_measurement": "W", "measured_at": datetime.now(UTC).isoformat()}
     hass.states.async_set("sensor.power", "7000", unit)
     await hass.async_block_till_done()
     assert view(hass, entry)["charging_activity"] == "charging"
     hass.states.async_set("sensor.status", "Available")
     await hass.async_block_till_done()
     assert view(hass, entry)["charging_activity"] == "idle"
+    unit = {"unit_of_measurement": "W", "measured_at": datetime.now(UTC).isoformat()}
     hass.states.async_set("sensor.power", "5000", unit)
     await hass.async_block_till_done()
     assert view(hass, entry)["charging_activity"] == "unknown"
-    async_fire_time_changed(hass, datetime.now(UTC) + timedelta(seconds=62))
+    later = datetime.now(UTC) + timedelta(seconds=62)
+    entry.runtime_data._clock = lambda: later
+    async_fire_time_changed(hass, later)
     await hass.async_block_till_done()
     assert view(hass, entry)["charging_activity"] == "idle"

@@ -80,11 +80,15 @@ def _snapshot_v1(state: Snapshot) -> Document:
     data = asdict(state)
     data.pop("current_limit_kind")
     data.pop("limits")
+    data.pop("charging_activity")
+    data["capabilities"].pop("reportable_activity")
     return data
 
 
 def _snapshot(data: Document) -> Snapshot:
     caps = data["capabilities"]
+    if "charging_activity" in data or "reportable_activity" in caps:
+        raise ValueError("Activity is outside the v1 schema")
     if data["power_w"] is not None and type(data["power_w"]) is not int:
         raise ValueError("Invalid power reading")
     return Snapshot(

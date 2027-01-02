@@ -10,9 +10,10 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import logging
 import sys
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -112,6 +113,8 @@ class FakeBus:
     def fire(self, event_type: str, data: dict[str, Any] | None = None) -> None:
         for listener in list(self._listeners.get(event_type, [])):
             listener(types.SimpleNamespace(event_type=event_type, data=data or {}))
+
+    async_fire = fire
 
 
 class FakeServices:
@@ -447,7 +450,12 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
     config_entries.ConfigFlow = _BaseFlow  # type: ignore[attr-defined]
     config_entries.OptionsFlow = _BaseFlow  # type: ignore[attr-defined]
 
-    er.EVENT_ENTITY_REGISTRY_UPDATED = "entity_registry_updated"  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        er,
+        "EVENT_ENTITY_REGISTRY_UPDATED",
+        "entity_registry_updated",
+        raising=False,
+    )
     er.async_get = lambda hass: hass.entity_registry  # type: ignore[attr-defined]
     er.async_entries_for_device = (  # type: ignore[attr-defined]
         lambda registry, device_id: [
@@ -482,7 +490,12 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
         return lambda: setattr(hass, "timer", None)
 
     monkeypatch.setattr(event_mod, "async_call_later", async_call_later, raising=False)
-    event_mod.async_track_state_change_event = async_track_state_change_event  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        event_mod,
+        "async_track_state_change_event",
+        async_track_state_change_event,
+        raising=False,
+    )
 
     @dataclass
     class EntitySelectorConfig:
@@ -540,7 +553,12 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
         def translation_key(self) -> str:
             return str(self._attr_translation_key)  # type: ignore[attr-defined]
 
-    coord_mod.DataUpdateCoordinator = DataUpdateCoordinator  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        coord_mod,
+        "DataUpdateCoordinator",
+        DataUpdateCoordinator,
+        raising=False,
+    )
     coord_mod.CoordinatorEntity = CoordinatorEntity  # type: ignore[attr-defined]
 
     class SensorDeviceClass(StrEnum):
@@ -594,7 +612,7 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
 def built_component(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Path, Any]:
-    """Build the real distribution ZIP, extract it, and import from the extracted ZIP."""
+    """Build, extract and import the real distribution ZIP."""
     archive = tmp_path / "chargeutils-ha.zip"
     build(archive)
     extract_dir = tmp_path / "extracted"
@@ -867,6 +885,14 @@ def test_zip_contents_and_danish_translations(
         en = json.loads(zf.read("custom_components/chargeutils/translations/en.json"))
         da = json.loads(zf.read("custom_components/chargeutils/translations/da.json"))
         assert _nested_keys(en) == _nested_keys(da)
+        for language, labels in (
+            (da, ("Hvile", "Oplader", "Aflader")),
+            (en, ("Idle", "Charging", "Discharging")),
+        ):
+            state = language["entity"]["sensor"]["charging_activity"]["state"]
+            assert state == dict(
+                zip(("idle", "charging", "discharging"), labels, strict=True)
+            )
         assert "options" in da and "switch" in da["entity"] and "button" in da["entity"]
         assert "number" in da["entity"] and "last_request" in da["entity"]["sensor"]
 
@@ -1107,7 +1133,7 @@ def test_ocpp_watt_manual_control_lifecycle_disabling_reload_and_restart(
         assert e["last_request"].native_value == "not_sent"
         assert e["last_request"].extra_state_attributes["reason"] == "manual_disabled"
 
-        # 2. Arm manual control, then test missing/off/unknown/unavailable guard -> zero calls.
+        # 2. No calls with a missing, off, unknown or unavailable guard.
         await e["manual_control"].async_turn_on()
         assert e["manual_control"].is_on is True
         for bad_guard in (None, "off", "unknown", "unavailable"):
@@ -1147,7 +1173,7 @@ def test_ocpp_watt_manual_control_lifecycle_disabling_reload_and_restart(
         assert attrs["sent_watts"] == 6900
         assert attrs["requested_watts"] == 7000
 
-        # Fresh confirmation + measured power with post-send source_timestamp -> confirmed!
+        # Fresh confirmation and measured power after dispatch.
         after = datetime.now(UTC) + timedelta(seconds=5)
         entry.runtime_data._clock = lambda: after + timedelta(seconds=1)
         hass.states.set(
@@ -1321,6 +1347,10 @@ def test_matter_adapter_in_built_zip_and_registry_change_disarms(
 
         # Request STOP on Matter switch.
         await e["stop_charging"].async_press()
+        trace = entry.runtime_data.traces.records[-1]
+        assert trace["steps"][0]["unit"] == "A"
+        assert trace["steps"][-1]["source_at"] == now.isoformat()
+        assert trace["steps"][-1]["value"] == 10000
         assert (
             e["last_request"].extra_state_attributes["operation"] == "disable_charging"
         )
@@ -2604,7 +2634,11 @@ def test_duplicate_ordinary_start_keeps_first_transaction(
         o.set_manual_armed(True)
         first = await o.async_request_switch(c.Action.START)
         assert first.state == "pending"
-        assert (await o.async_request_switch(c.Action.START)).state == "not_sent"
+        duplicate = await o.async_request_switch(c.Action.START)
+        assert duplicate.state == "not_sent"
+        (trace,) = o.traces.records
+        assert trace["last_step"] == "ordering"
+        assert trace["reason"] == trace["detail"] == duplicate.reason == "superseded"
         assert o.last_record is first
         now += timedelta(seconds=1)
         h.states.set(
@@ -2971,12 +3005,41 @@ async def _reject_mapped_tagged_start(
     assert register.call_args.args[:3] == (hass, "chargeutils", "start_transaction")
     start = register.call_args.args[3]
     call = types.SimpleNamespace(data={"outlet": button.entity_id, "id_tag": "test"})
+    events: list[Any] = []
+    hass.bus.async_listen("chargeutils_request", events.append)
+    history = list(entry.runtime_data.traces.records)
+    with monkeypatch.context() as patch:
+        patch.setattr(entry, "runtime_data", object())
+        with pytest.raises(FakeHomeAssistantError, match="loaded OCPP outlet"):
+            await start(call)
     with pytest.raises(FakeHomeAssistantError, match="loaded OCPP outlet"):
         await start(call)
+    assert list(entry.runtime_data.traces.records) == history
+    trace = events[-1].data
+    assert trace["last_step"] == "target"
+    assert trace["outcome"] == "not_sent"
+    assert trace["steps"][0]["caller"] == "chargeutils.start_transaction"
+    assert "id_tag" not in json.dumps(trace)
+    with monkeypatch.context() as patch:
+        patch.setitem(entry.data, "backend", "ocpp")
+        with pytest.raises(FakeHomeAssistantError, match="No matching idle"):
+            await start(call)
+        patch.setattr(entry.runtime_data, "target", None)
+        with pytest.raises(FakeHomeAssistantError, match="No matching idle"):
+            await start(call)
+        patch.delattr(entry.runtime_data, "target")
+        with pytest.raises(FakeHomeAssistantError, match="No matching idle"):
+            await start(call)
+        patch.delattr(entry.runtime_data, "traces")
+        with pytest.raises(FakeHomeAssistantError, match="No matching idle"):
+            await start(call)
+    assert len(events) == 6
 
 
 def test_mapping_shaped_after_v2c(
-    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+    built_component: tuple[Path, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Shaped after V2C. A paused switch is never a control path."""
     from unittest.mock import AsyncMock
@@ -3039,8 +3102,7 @@ def test_mapping_shaped_after_v2c(
         assert entities["charging"].is_on is True
         assert entities["power"].native_value == 5.6
         activity = entities["charging_activity"]
-        activity._refresh()
-        assert activity._attr_native_value == "charging"
+        assert activity.native_value == "charging"
         hass.states.remove("number.max_intensity")
         assert entities["power_limit"].available
         assert entities["power_limit"].native_value is None
@@ -3048,8 +3110,7 @@ def test_mapping_shaped_after_v2c(
         hass.states.remove("binary_sensor.connected")
         assert entities["connected"].available
         assert entities["connected"].is_on is None
-        activity._refresh()
-        assert activity._attr_native_value is None
+        assert activity.native_value is None
         assert entities["power"].native_value == 5.6
         switch.entity_id = "switch.renamed"
         hass.bus.fire("entity_registry_updated", {"entity_id": switch.entity_id})
@@ -3064,7 +3125,10 @@ def test_mapping_shaped_after_v2c(
         for action in (component.Action.START, component.Action.STOP):
             record = await outlet.async_request_switch(action)
             assert record.reason == "not_configured"
-        await _reject_mapped_tagged_start(hass, entry, monkeypatch)
+        with caplog.at_level(logging.INFO, logger="chargeutils"):
+            await _reject_mapped_tagged_start(hass, entry, monkeypatch)
+        assert "target=button.start" in caplog.text
+        assert f"target={{'station': '{outlet.target.station}'" in caplog.text
         assert await component.async_unload_entry(hass, entry)
 
     asyncio.run(run())
@@ -3107,8 +3171,7 @@ def test_mapping_shaped_after_wallbox(built_component: tuple[Path, Any]) -> None
     del hass.entity_registry.entities[status.id]
     hass.bus.fire("entity_registry_updated", {"entity_id": status.entity_id})
     assert entities["connected"].is_on is None
-    entities["charging_activity"]._refresh()
-    assert entities["charging_activity"]._attr_native_value is None
+    assert entities["charging_activity"].native_value is None
     assert not hass.services.calls
 
 
@@ -3176,6 +3239,40 @@ def test_mapping_validation_and_minimal_entry(
             "connected_states",
         ),
         ({**base, "enabled": "sensor.status"}, "enabled"),
+        (
+            {
+                **base,
+                "charging": "sensor.status",
+                "charging_states": "A, B",
+                "idle_states": "A",
+            },
+            "idle_states",
+        ),
+        (
+            {
+                **base,
+                "charging": "sensor.status",
+                "idle_states": "A",
+                "discharging_states": "A",
+            },
+            "discharging_states",
+        ),
+        (
+            {
+                "connected": "sensor.status",
+                "connected_states": "A",
+                "discharging_states": "B",
+            },
+            "discharging_states",
+        ),
+        (
+            {
+                "connected": "sensor.status",
+                "connected_states": "A",
+                "disconnected_states": "A",
+            },
+            "disconnected_states",
+        ),
         ({**base, "power": "sensor.own"}, "power"),
         ({**base, "power": "sensor.missing"}, "power"),
         ({**base, "limit": "sensor.status"}, "limit_scope"),
@@ -3392,6 +3489,13 @@ def test_mapped_go_e_control(built_component: tuple[Path, Any]) -> None:
         assert entities["active_phases"].native_value == 3
         assert outlet.last_record.state == "confirmed"
         await entities["current_limit_request"].async_set_native_value(12)
+        phase_trace = outlet.traces.records[-1]
+        assert phase_trace["steps"][0]["caller"] == "button"
+        assert any(
+            step.get("mapping") == {"1": "1", "3": "2"} for step in phase_trace["steps"]
+        )
+        assert phase_trace["steps"][-1]["reading"] == "phase_setting"
+        assert phase_trace["steps"][-1]["value"] == 3
         assert hass.services.calls[-1][2] == {"entity_id": "number.amp", "value": 12}
 
     asyncio.run(run())
@@ -3485,10 +3589,15 @@ def test_mapped_native_watts_and_disabling(built_component: tuple[Path, Any]) ->
 
 
 @pytest.mark.parametrize(
-    ("age", "elapsed", "expected"), [(10, 30, None), (120, 90, "charging")]
+    ("age", "elapsed", "dated", "expected"),
+    [(10, 30, True, None), (120, 90, True, "charging"), (120, 90, False, None)],
 )
 def test_activity_uses_role_age(
-    built_component: tuple[Path, Any], age: int, elapsed: int, expected: str | None
+    built_component: tuple[Path, Any],
+    age: int,
+    elapsed: int,
+    dated: bool,
+    expected: str | None,
 ) -> None:
     hass = FakeHomeAssistant()
     _register_source(hass, "binary_sensor.plug", "on")
@@ -3502,20 +3611,26 @@ def test_activity_uses_role_age(
             charging="binary_sensor.charging",
             power="sensor.power",
             charging_max_age=10,
+            power_kind="import",
             power_max_age=age,
         )
     )
+    if dated:
+        hass.states.set(
+            "sensor.power",
+            "2300",
+            {"unit_of_measurement": "W", "measured_at": datetime.now(UTC).isoformat()},
+        )
     now = datetime.now(UTC) + timedelta(seconds=elapsed)
     outlet = entry.runtime_data
     outlet._clock = lambda: now
     outlet._expire_sources(now)
     entities = _all_entities(hass, entry)
     activity = entities["charging_activity"]
-    activity._refresh(now)
     assert entities["charging"].is_on is None
-    assert entities["power"].native_value == (2.3 if expected else None)
-    assert activity._attr_native_value == expected
-    assert activity._cancel is None
+    assert entities["power"].native_value == (2.3 if elapsed <= age else None)
+    assert activity.native_value == expected
+    assert activity.native_value == outlet.data.snapshot.charging_activity
 
 
 def test_phase_change_invalidates_converted_limit(
@@ -3712,3 +3827,571 @@ def test_legacy_invalid_phase_feedback_on_rebind(
     assert outlet.data.active_phases is None
     assert "phase_control" not in outlet.ids
     assert not hass.services.calls
+
+
+def test_trace_event_diagnostics_and_logbook(
+    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    async def run() -> None:
+        hass, outlet, entities = await armed_outlet(built_component[1])
+        service = AsyncMock(return_value={"status": "Rejected"})
+        monkeypatch.setattr(hass.services, "async_call", service)
+        events: list[Any] = []
+        hass.bus.async_listen("chargeutils_request", events.append)
+        sensor = entities["last_request"]
+        await entities["power_limit_request"].async_set_native_value(7000)
+        trace_id = sensor.extra_state_attributes["trace_id"]
+        assert trace_id and sensor.native_value == "pending"
+        assert not events
+        record = outlet.last_record
+        stamp = record.sent_at + timedelta(seconds=1)
+        meter = stamp + timedelta(seconds=1)
+        outlet._clock = lambda: meter
+        attrs = dict(
+            hass.states.require(POWER).attributes,
+            confirmed_power=6900,
+            source_timestamp=stamp.isoformat(),
+        )
+        hass.states.set(POWER, "6900", attrs, last_changed=stamp)
+        hass.states.set(
+            "sensor.garage_power",
+            "0",
+            {"unit_of_measurement": "W", "source_timestamp": meter.isoformat()},
+            last_changed=meter,
+        )
+        assert sensor.native_value == "confirmed"
+        outlet._clock = lambda: record.deadline
+        outlet.evaluate_last_request()
+        outlet.evaluate_last_request()
+        assert len(events) == 1
+        data = events[0].data
+        assert data["trace_id"] == trace_id
+        assert data["last_step"] == sensor.extra_state_attributes["last_step"]
+        assert data["steps"][0]["caller"] == "number"
+        assert data["steps"][0]["value"] == 7000
+        assert data["verdict"] == sensor.native_value == "confirmed"
+        assert data["ha_reply"] == "ha_completed"
+        assert data["outcome"] == "unknown"
+        assert data["protocol_status"] == "not_observed"
+        acceptance = sensor.extra_state_attributes["protocol_acceptance"]
+        assert data["protocol_status"] == acceptance
+        evidence = data["steps"][-1]
+        assert evidence["step"] == "confirmation"
+        assert evidence["reading"] == "offered_power_w"
+        assert evidence["value"] == 6900
+        assert evidence["source_at"] == stamp.isoformat()
+        assert evidence["measured_power_w"] == 0
+        assert evidence["power_source_at"] == meter.isoformat()
+        assert evidence["power_evidence"] == "within_limit"
+
+        await entities["manual_control"].async_turn_off()
+        await outlet.async_request_power(7000)
+        assert len(events) == 2
+        refused = events[1].data
+        assert refused["trace_id"] != trace_id
+        assert refused["trace_id"] == sensor.extra_state_attributes["trace_id"]
+        assert refused["last_step"] == "gate"
+        assert refused["detail"] == "manual_disabled"
+        assert refused["outcome"] == sensor.native_value == "not_sent"
+        assert not any(e["step"] == "call" for e in refused["steps"])
+
+        diagnostics = importlib.import_module(
+            "custom_components.chargeutils.diagnostics"
+        )
+        download = diagnostics.async_get_config_entry_diagnostics
+        result = await download(hass, outlet.entry)
+        assert result == {"requests": [data, refused]}
+        json.dumps(result, allow_nan=False)
+        result["requests"][0]["steps"].clear()
+        assert (await download(hass, outlet.entry))["requests"][0] == data
+        assert await download(hass, types.SimpleNamespace(runtime_data=None)) == {
+            "requests": []
+        }
+
+        logbook = importlib.import_module("custom_components.chargeutils.logbook")
+        messages: list[str] = []
+
+        def register(domain: str, event: str, describe: Any) -> None:
+            assert (domain, event) == ("chargeutils", "chargeutils_request")
+            messages.append(describe(events[0])["message"])
+
+        for lang, label in (("en", "Request"), ("da", "Anmodning")):
+            host = types.SimpleNamespace(config=types.SimpleNamespace(language=lang))
+            logbook.async_describe_events(host, register)
+            assert trace_id in messages[-1] and label in messages[-1]
+
+    asyncio.run(run())
+
+
+def test_each_superseded_or_interrupted_trace_finishes_once(
+    built_component: tuple[Path, Any],
+) -> None:
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1])
+        events: list[Any] = []
+        hass.bus.async_listen("chargeutils_request", events.append)
+        first = await outlet.async_request_power(7000)
+        hass.services.gate.clear()
+        second = asyncio.create_task(outlet.async_request_power(5000))
+        await asyncio.sleep(0)
+        assert len(events) == 1
+        assert events[0].data["trace_id"] == first.as_attributes()["trace_id"]
+        assert events[0].data["detail"] == "superseded"
+        outlet.close()
+        hass.services.gate.set()
+        result = await second
+        assert len(events) == 2
+        assert events[1].data["trace_id"] == result.as_attributes()["trace_id"]
+        assert events[1].data["verdict"] == result.state == "context_changed"
+        assert events[1].data["ha_reply"] == "ha_completed"
+
+    asyncio.run(run())
+
+
+def test_trace_keeps_adapter_refusal_step(built_component: tuple[Path, Any]) -> None:
+    async def run() -> None:
+        _, outlet, entities = await armed_outlet(built_component[1])
+        await outlet.async_request_power(1)
+        record = outlet.traces.records[-1]
+        assert record["reason"] == "out_of_range"
+        assert record["last_step"] == "range"
+        assert entities["last_request"].extra_state_attributes["last_step"] == "range"
+
+    asyncio.run(run())
+
+
+def test_unbound_outlet_refuses_before_bind(built_component: tuple[Path, Any]) -> None:
+    async def run() -> None:
+        component = built_component[1]
+        hass, bound, _ = await armed_outlet(component)
+        outlet = component.Outlet(hass, bound.entry)
+        result = await outlet.async_request_power(7000)
+        assert result.ha_reply is component.Handoff.NOT_SENT
+        assert result.reason == "not_configured"
+        (record,) = outlet.traces.records
+        assert record["detail"] == result.reason
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("source", ["read", "_remember_sources"])
+@pytest.mark.parametrize("error", [RuntimeError(), asyncio.CancelledError()])
+def test_outlet_early_abort(
+    built_component: tuple[Path, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    error: BaseException,
+) -> None:
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1])
+
+        def fail() -> None:
+            raise error
+
+        owner = outlet.adapter if source == "read" else outlet
+        monkeypatch.setattr(owner, source, fail)
+        with pytest.raises(type(error)) as caught:
+            await outlet.async_request_power(7000)
+        assert caught.value is error
+        (record,) = outlet.traces.records
+        assert record["outcome"] == "not_sent"
+        assert record["last_step"] == (
+            "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
+        )
+        assert not hass.services.calls
+
+    asyncio.run(run())
+
+
+def test_logbook_handles_incomplete_events(built_component: tuple[Path, Any]) -> None:
+    logbook = importlib.import_module("custom_components.chargeutils.logbook")
+    hass = types.SimpleNamespace(config=types.SimpleNamespace(language="da"))
+
+    def register(domain: str, event: str, describe: Any) -> None:
+        data: Mapping[str, object]
+        for data in ({}, {"verdict": "future"}, {"outcome": []}):
+            message = describe(types.SimpleNamespace(data=data))["message"]
+            assert message == "Anmodning · Ukendt"
+        missing_id = {"trace_id": None, "outcome": "not_sent"}
+        message = describe(types.SimpleNamespace(data=missing_id))["message"]
+        assert message == "Anmodning · Ikke sendt"
+
+    logbook.async_describe_events(hass, register)
+
+
+@pytest.mark.parametrize(
+    ("role", "detail"),
+    [("current_limit", "not_adjustable"), ("power_limit", "no_session_power")],
+)
+def test_queued_matter_refusal_detail(
+    built_component: tuple[Path, Any], role: str, detail: str
+) -> None:
+    async def run() -> None:
+        hass = FakeHomeAssistant()
+        ents = _setup_matter_device(hass, "carport")
+        power = hass.entity_registry.add(
+            FakeRegistryEntry(
+                "watts",
+                "number.carport_limit",
+                "number",
+                "matter",
+                "watts",
+                "carport",
+                translation_key="evse_user_max_charge_power",
+            )
+        )
+        hass.states.set(
+            power.entity_id,
+            "6900",
+            {"unit_of_measurement": "W", "min": 4140, "max": 11040, "step": 1},
+        )
+        entry = FakeConfigEntry(
+            entry_id="test",
+            unique_id=ents["plug"].id,
+            title="Carport",
+            data={
+                "backend": "matter",
+                "device": "carport",
+                "sources": {
+                    key: ents[key].id
+                    for key in ("plug", "supply", "charging", "current_limit")
+                },
+            },
+            options={
+                "manual_enabled": True,
+                "manual_guard": GUARD,
+                "control_sources": {"power_limit": power.id},
+                "profile_type": "W" if role == "power_limit" else "A",
+                "phases": 3,
+            },
+        )
+        await built_component[1].async_setup_entry(hass, entry)
+        hass.states.set(GUARD, "on")
+        outlet = entry.runtime_data
+        outlet.arm()
+        async with outlet.adapter._lock:
+            request = (
+                outlet.async_request_power(6900)
+                if role == "power_limit"
+                else outlet.async_request_current(10000)
+            )
+            task = asyncio.create_task(request)
+            await asyncio.sleep(0)
+            assert not task.done()
+            hass.states.set(outlet.ids[role], "unavailable", fire=False)
+        record = await task
+        (trace,) = outlet.traces.records
+        assert trace["reason"] == "unsupported"
+        assert trace["detail"] == record.reason == detail
+        assert not hass.services.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("profile", "detail"), [(None, "watt_only_profile"), ("A", "not_adjustable")]
+)
+def test_queued_ocpp_refusal_detail(
+    built_component: tuple[Path, Any], profile: str | None, detail: str
+) -> None:
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1], profile)
+        hass.states.require(POWER).attributes.pop("charging_rate_unit")
+        current = hass.states.require(outlet.ids["session_current"])
+        current.attributes["charging_rate_unit"] = "A"
+        async with outlet.adapter._lock:
+            task = asyncio.create_task(outlet.async_request_current(10000))
+            await asyncio.sleep(0)
+            assert not task.done()
+            current.attributes["charging_rate_unit"] = "W"
+        record = await task
+        (trace,) = outlet.traces.records
+        assert trace["reason"] == "unsupported"
+        assert trace["detail"] == record.reason == detail
+        assert not hass.services.calls
+
+    asyncio.run(run())
+
+
+def test_outlet_gate_and_translation(built_component: tuple[Path, Any]) -> None:
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1], "A")
+        await outlet.async_request_phases(3)
+        await outlet.async_request_power(6900)
+        for trace in outlet.traces.records:
+            assert trace["last_step"] == "translation"
+            assert trace["steps"][-1]["guard_on"] is True
+        hass.states.set(GUARD, "off")
+        await outlet.async_request_phases(3)
+        gate = outlet.traces.records[-1]["steps"][-1]
+        assert gate["step"] == "gate"
+        assert gate["guard_on"] is False
+        assert not hass.services.calls
+
+    asyncio.run(run())
+
+
+def test_refusal_does_not_repeat_checks(
+    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1])
+        adapter = outlet.adapter
+        read = Mock(wraps=adapter.read)
+        resolve = Mock(wraps=adapter.resolve_power_limit)
+        yielding = Mock(wraps=adapter.yielding)
+        monkeypatch.setattr(adapter, "read", read)
+        monkeypatch.setattr(adapter, "resolve_power_limit", resolve)
+        monkeypatch.setattr(adapter, "yielding", yielding)
+        record = await outlet.async_request_power(1)
+        assert record.reason == "out_of_range"
+        assert read.call_count == 2  # Outlet and adapter admission.
+        resolve.assert_called_once()
+        assert yielding.call_count == 2  # Handover and admission.
+        outlet.set_manual_armed(False)
+        read.reset_mock()
+        yielding.reset_mock()
+        record = await outlet.async_request_power(7000)
+        read.assert_called_once()
+        yielding.assert_called_once()
+        trace = outlet.traces.records[-1]
+        assert trace["detail"] == record.reason == "manual_disabled"
+        assert trace["reason"] == "unguarded"
+        assert trace["steps"][-1]["guard_on"] is True
+        assert [s["step"] for s in trace["steps"]].count("gate") == 1
+        outlet._history_full = True
+        yielding.reset_mock()
+        record = await outlet.async_request_power(7000)
+        assert record.reason == "session_history_full"
+        assert outlet.traces.records[-1]["steps"][-1]["guard_on"] is True
+        yielding.assert_not_called()
+        assert not hass.services.calls
+
+    asyncio.run(run())
+
+
+def test_full_history_with_unreadable_guard(
+    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1])
+        outlet.set_manual_armed(False)
+        outlet._history_full = True
+
+        def fail() -> datetime:
+            raise RuntimeError("guard unavailable")
+
+        monkeypatch.setattr(outlet.adapter, "guard_started_at", fail)
+        record = await outlet.async_request_power(7000)
+        assert record.reason == "session_history_full"
+        trace = outlet.traces.records[-1]
+        assert trace["reason"] == "unguarded"
+        assert trace["steps"][-1]["guard_on"] is None
+        assert not hass.services.calls
+
+    asyncio.run(run())
+
+
+def test_expiry_error_ends_trace_once(built_component: tuple[Path, Any]) -> None:
+    async def run() -> None:
+        hass, outlet, _ = await armed_outlet(built_component[1])
+        request = await outlet.async_request_power(7000)
+        assert hass.timer is not None
+        _, expire = hass.timer
+
+        def fail() -> datetime:
+            raise RuntimeError("timer failure")
+
+        outlet._clock = fail
+        with pytest.raises(RuntimeError, match="timer failure"):
+            expire(request.deadline)
+        outlet.close()
+        (record,) = outlet.traces.records
+        assert record["last_step"] == "error"
+        assert record["outcome"] == "unknown"
+        assert record["ha_reply"] == "ha_completed"
+
+    asyncio.run(run())
+
+
+def test_preparing_display_keeps_activity_unknown(
+    built_component: tuple[Path, Any],
+) -> None:
+    hass = FakeHomeAssistant()
+    _, component = built_component
+    status = _setup_ocpp_device(hass)["status"]
+    entry = FakeConfigEntry(
+        entry_id="test",
+        unique_id=status.id,
+        title="Garage",
+        data={
+            "backend": "ocpp",
+            "device": status.device_id,
+            "sources": {"status": status.id},
+        },
+        options={"preparing_connected": True},
+    )
+    assert asyncio.run(component.async_setup_entry(hass, entry))
+    entities = _all_entities(hass, entry)
+    for phase in ("Preparing", "Finishing"):
+        hass.states.set(status.entity_id, phase)
+        assert entities["connected"].is_on is True
+        assert entry.runtime_data.data.snapshot.connected is None
+        assert entry.runtime_data.data.snapshot.charging_activity is None
+        assert entities["charging_activity"].available
+        assert entities["charging_activity"].native_value is None
+
+
+def test_native_activity_expiry_and_export_binding(
+    built_component: tuple[Path, Any],
+) -> None:
+    hass = FakeHomeAssistant()
+    _, component = built_component
+    hass.config_entries.register_component(component)
+    items = _setup_ocpp_device(hass)
+    status = items["status"]
+    export = hass.entity_registry.add(
+        FakeRegistryEntry(
+            "export",
+            "sensor.export",
+            "sensor",
+            "ocpp",
+            "ocpp.dev_garage.conn1.power_active_export.sensor",
+            device_id=status.device_id,
+        )
+    )
+    now = datetime.now(UTC)
+    hass.states.set(status.entity_id, "Occupied", last_changed=now)
+    entry = FakeConfigEntry(
+        entry_id="test",
+        unique_id=status.id,
+        title="Garage",
+        data={
+            "backend": "ocpp",
+            "device": status.device_id,
+            "sources": {"status": status.id, "export_power": export.id},
+        },
+    )
+    hass.config_entries.entries[entry.entry_id] = entry
+    assert asyncio.run(component.async_setup_entry(hass, entry))
+    outlet = entry.runtime_data
+    outlet._clock = lambda: now
+    activity = _all_entities(hass, entry)["charging_activity"]
+    assert activity._attr_unique_id == f"{status.id}_charging_activity"
+    assert activity.native_value is None
+    attrs = {"unit_of_measurement": "W", "source_timestamp": now.isoformat()}
+    hass.states.set(export.entity_id, "0.1", attrs)
+    assert activity.native_value == "discharging"
+    assert activity.native_value is outlet.data.snapshot.charging_activity
+    assert hass.timer is not None
+    delay, expire = hass.timer
+    assert delay == 60
+    now += timedelta(seconds=90)
+    expire(now)
+    assert activity.native_value is None
+    hass.states.set(status.entity_id, "Available", last_changed=now)
+    attrs = {**attrs, "source_timestamp": now.isoformat()}
+    hass.states.set(export.entity_id, "1", attrs)
+    assert activity.native_value is None
+    assert hass.timer is not None
+    now += timedelta(seconds=60)
+    hass.timer[1](now)
+    assert activity.native_value == "idle"
+    del hass.entity_registry.entities[status.id]
+    hass.bus.fire("entity_registry_updated", {"entity_id": status.entity_id})
+    assert not activity.available
+    assert activity.native_value is None
+
+
+def test_mapped_activity_lists_and_legacy_entry(
+    built_component: tuple[Path, Any],
+) -> None:
+    hass = FakeHomeAssistant()
+    mode = _register_source(hass, "sensor.mode", "Waiting")
+    entry = asyncio.run(
+        _mapped_outlet(
+            hass,
+            built_component[1],
+            connected=mode.entity_id,
+            connected_states="Waiting, In, Out",
+            charging_states="In",
+            idle_states="Waiting",
+            discharging_states="Out",
+            disconnected_states="Gone",
+        )
+    )
+    activity = _all_entities(hass, entry)["charging_activity"]
+    assert activity.native_value == "idle"
+    hass.states.set(mode.entity_id, "Out")
+    assert activity.native_value == "discharging"
+    hass.states.set(mode.entity_id, "New")
+    assert activity.available and activity.native_value is None
+    mode.disabled = True
+    entry.runtime_data.bind()
+    assert activity.native_value is None
+    mode.disabled = False
+    entry.runtime_data.bind()
+    hass.states.set(mode.entity_id, "Gone")
+    assert activity.native_value == "idle"
+    for name in (
+        "idle_states",
+        "discharging_states",
+        "disconnected_states",
+        "power_kind",
+    ):
+        del entry.data["mapping"][name]
+    entry.runtime_data.bind()
+    hass.states.set(mode.entity_id, "Out")
+    assert activity.native_value is None
+    hass.states.set(mode.entity_id, "In")
+    assert activity.native_value == "charging"
+
+
+def test_matter_discharge_and_loss_of_required_binding(
+    built_component: tuple[Path, Any],
+) -> None:
+    _, component = built_component
+    hass = FakeHomeAssistant()
+    hass.config_entries.register_component(component)
+    items = _setup_matter_device(hass)
+    plug = items["plug"]
+    plug.translation_key = "evse_plug"
+    discharge = hass.entity_registry.add(
+        FakeRegistryEntry(
+            "discharge",
+            "binary_sensor.discharge",
+            "binary_sensor",
+            "matter",
+            "discharge",
+            device_id=plug.device_id,
+            translation_key="evse_discharging_status",
+        )
+    )
+    hass.states.set(discharge.entity_id, "on")
+    module = importlib.import_module("custom_components.chargeutils.config_flow")
+    flow = module.ChargeutilsFlow()
+    flow.hass = hass
+    result = asyncio.run(flow.async_step_matter({"plug": plug.entity_id}))
+    assert result["data"]["sources"]["discharging"] == discharge.id
+    entry = FakeConfigEntry(
+        entry_id="test",
+        unique_id=plug.id,
+        title="Carport",
+        data=result["data"],
+    )
+    hass.config_entries.entries[entry.entry_id] = entry
+    assert asyncio.run(component.async_setup_entry(hass, entry))
+    activity = _all_entities(hass, entry)["charging_activity"]
+    assert activity.available and activity.native_value is None
+    hass.states.set(items["charging"].entity_id, "off")
+    assert activity.native_value == "discharging"
+    hass.states.set(discharge.entity_id, "off")
+    assert activity.available and activity.native_value is None
+    del hass.entity_registry.entities[items["charging"].id]
+    hass.bus.fire("entity_registry_updated", {"entity_id": items["charging"].entity_id})
+    assert not activity.available
+    assert activity.native_value is None
