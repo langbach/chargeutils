@@ -66,8 +66,22 @@ class OutletActivity(OutletEntity, SensorEntity):
             return
         now = now or datetime.now(UTC)
         snapshot = outlet.data.snapshot
+        if outlet.mapped:
+            # The coordinator expires each mapped role on the adapter's schedule.
+            watts = outlet.data.reported_power_w
+            if watts is not None and watts < 0:
+                return
+            meters = {} if watts is None else {"power": watts > 0}
+            self._attr_native_value = _flow(
+                snapshot.connected, snapshot.charging, meters
+            )
+            return
         primary = outlet.spec.primary
+        if primary not in outlet.ids:
+            return
         anchor = self.hass.states.get(outlet.ids[primary])
+        if anchor is None:
+            return
         deadlines = []
         meters = {}
         for role in {

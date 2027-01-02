@@ -14,12 +14,15 @@ from datetime import datetime
 from enum import StrEnum
 
 from .home_assistant import (
+    EntityContext,
+    EntityReading,
     Handoff,
     HASnapshot,
-    MatterSnapshot,
     OcppSnapshot,
+    PermissionSnapshot,
     ProfileType,
     Reading,
+    _whole_watts,
 )
 from .model import Action, Context, Outcome, Snapshot, _aware
 
@@ -76,6 +79,10 @@ class Sample:
     transaction_at: datetime | None = None
     transaction_conflict: bool = False
     connection_epoch: str | None = None
+    phase_setting: int | None = None
+    phase_updated_at: datetime | None = None
+    phase_count_unconfirmed: bool = False
+    phase_control_state: str | None = None
 
     def __post_init__(self) -> None:
         for stamp in (
@@ -84,6 +91,7 @@ class Sample:
             self.power_source_at,
             self.changed_at,
             self.transaction_at,
+            self.phase_updated_at,
         ):
             if stamp is not None:
                 _aware(stamp)
@@ -101,6 +109,27 @@ def sample_from_reading(reading: Reading, *, for_action: bool = False) -> Sample
     """Convert a Home Assistant Reading into a Sample with explicit timestamps."""
     # A status event cannot date either limit. The selected number dates only
     # its own unit. Keep the meter timestamp independent of the context read.
+    if isinstance(reading, EntityReading):
+        # Only the actual write target can acknowledge a mapped request.
+        # An independent site limit or permission sensor is display-only.
+        return Sample(
+            snapshot=replace(
+                reading.snapshot,
+                limits=(),
+                current_limit_ma=reading.control_ma,
+                enabled=reading.control_enabled,
+                power_w=reading.reported_power_w,
+            ),
+            source_at=(
+                reading.status_updated_at if for_action else reading.limit_updated_at
+            ),
+            offered_power_w=reading.confirmed_power_limit_w,
+            power_source_at=reading.power_source_at,
+            phase_setting=reading.phase_setting,
+            phase_control_state=reading.phase_control_state,
+            phase_updated_at=reading.phase_updated_at,
+            phase_count_unconfirmed=reading.phase_count_unconfirmed,
+        )
     watts = reading.profile_type is ProfileType.WATTS
     return Sample(
         snapshot=replace(
@@ -138,7 +167,7 @@ def sample_from_reading(reading: Reading, *, for_action: bool = False) -> Sample
 
 @dataclass(frozen=True)
 class Request:
-    """What was asked. Exactly one of action, milliamps or watts is set."""
+    """The actual setpoint or switch operation handed to HA."""
 
     context: Context
     sent_at: datetime
@@ -150,15 +179,22 @@ class Request:
     expected_session_id: str | None = None
     charger_generation: int | None = None
     baseline: Sample | Snapshot | None = None
+    phases: int | None = None
+    converted_w: int | None = None
 
     def __post_init__(self) -> None:
         _aware(self.sent_at)
         _aware(self.deadline)
         chosen = sum(
-            item is not None for item in (self.action, self.milliamps, self.watts)
+            item is not None
+            for item in (self.action, self.milliamps, self.watts, self.phases)
         )
         if chosen != 1:
-            raise ValueError("Set exactly one of action, milliamps and watts")
+            raise ValueError("Set one action, current, power or phase count")
+        if self.phases is not None and (
+            type(self.phases) is not int or self.phases not in (1, 3)
+        ):
+            raise ValueError("Expected 1 or 3 phases")
         if self.action is not None and self.action not in (Action.START, Action.STOP):
             raise ValueError("Expected start or stop")
         if self.milliamps is not None and (
@@ -167,6 +203,10 @@ class Request:
             raise ValueError("Milliamps must be positive")
         if self.watts is not None and (type(self.watts) is not int or self.watts <= 0):
             raise ValueError("Watts must be positive")
+        if self.converted_w is not None and (
+            type(self.converted_w) is not int or self.converted_w <= 0
+        ):
+            raise ValueError("Converted watts must be positive")
         if self.deadline <= self.sent_at:
             raise ValueError("The deadline must follow the send time")
         if self.charger_generation is not None and (
@@ -178,6 +218,38 @@ class Request:
             and not self.expected_session_id.strip()
         ):
             raise ValueError("Expected session ID cannot be blank")
+
+    @classmethod
+    def for_entity(
+        cls,
+        before: EntityReading,
+        sent_at: datetime,
+        deadline: datetime,
+        native: int | bool,
+        action: Action | None,
+        phases: int | None = None,
+    ) -> Request:
+        """Date the actual write target, including the native limit for clear."""
+        operation = action if action in (Action.START, Action.STOP) else None
+        ma = watts = converted = None
+        if operation is None and phases is None:
+            if before.adjustable_current:
+                ma = native
+                if before.watts_per_amp:
+                    converted = _whole_watts(ma, before.watts_per_amp) or None
+            else:
+                watts = native
+        return cls(
+            before.snapshot.context,
+            sent_at,
+            deadline,
+            action=operation,
+            milliamps=ma,
+            watts=watts,
+            phases=phases,
+            converted_w=converted,
+            baseline=sample_from_reading(before, for_action=operation is not None),
+        )
 
 
 @dataclass(frozen=True)
@@ -204,11 +276,13 @@ def _as_sample(item: Snapshot | Sample) -> Sample:
 
 
 def _target_value(request: Request, sample: Sample) -> int | bool | None:
+    if request.phases is not None:
+        return sample.phase_setting
     if request.milliamps is not None:
         return sample.snapshot.current_limit_ma
     if request.watts is not None:
         return sample.offered_power_w
-    if isinstance(sample.snapshot, MatterSnapshot):
+    if isinstance(sample.snapshot, PermissionSnapshot):
         return sample.snapshot.enabled
     if isinstance(sample.snapshot, OcppSnapshot):
         # _bind_start already checked session identity, generation and timing.
@@ -230,6 +304,11 @@ class ObservationWindow:
     def __init__(self, request: Request, pre: Sequence[Sample] = ()) -> None:
         self.request = request
         self.context: Context | None = request.context
+        self._active_phases = (
+            request.context.active_phases
+            if isinstance(request.context, EntityContext)
+            else None
+        )
         self._generation = request.charger_generation
         self._prior = set(request.prior_session_ids)
         self._baseline = (
@@ -254,8 +333,11 @@ class ObservationWindow:
         self._ocpp = bool(
             self._baseline and isinstance(self._baseline.snapshot, OcppSnapshot)
         )
-        self._matter = bool(
-            self._baseline and isinstance(self._baseline.snapshot, MatterSnapshot)
+        self._permission_switch = (
+            type(self._baseline.snapshot)
+            if self._baseline
+            and isinstance(self._baseline.snapshot, PermissionSnapshot)
+            else None
         )
         self._reset_evidence()
 
@@ -265,18 +347,52 @@ class ObservationWindow:
         self._limit_time = self._power_time = self.request.sent_at
         self._power: int | None = None
 
+    def _bind_switch_phases(self, sample: Sample, active: int | None) -> bool:
+        baseline = self._baseline
+        if (
+            baseline is None
+            or baseline.phase_count_unconfirmed
+            or sample.phase_count_unconfirmed
+            or sample.phase_setting != baseline.phase_setting
+            or sample.phase_control_state != baseline.phase_control_state
+        ):
+            return False
+
+        # Idle and unknown both read as None. START can gain a count once,
+        # STOP can lose it once. Remember the transition for later samples.
+        if active == self._active_phases:
+            return True
+        if self.request.action is Action.START:
+            if self._active_phases is not None:
+                return False
+        elif active is not None:
+            return False
+        self._active_phases = active
+        return True
+
     def _bind(self, sample: Sample) -> Context | None:
         req = self.request
         ctx = sample.snapshot.context
+        if isinstance(ctx, EntityContext) and isinstance(req.context, EntityContext):
+            if req.action is not None and not self._bind_switch_phases(
+                sample, ctx.active_phases
+            ):
+                return None
+            if req.phases is not None or req.action is not None:
+                # Compare the rest of the dispatch context, including its epoch.
+                ctx = replace(ctx, active_phases=req.context.active_phases)
         if sample.transaction_conflict or (
             self._connection_epoch is not None
             and sample.connection_epoch != self._connection_epoch
         ):
             return None
-        if self._matter and not isinstance(sample.snapshot, MatterSnapshot):
+        if (
+            self._permission_switch
+            and type(sample.snapshot) is not self._permission_switch
+        ):
             return None
-        if isinstance(sample.snapshot, MatterSnapshot):
-            self._matter = True
+        if isinstance(sample.snapshot, PermissionSnapshot):
+            self._permission_switch = type(sample.snapshot)
         if isinstance(sample.snapshot, OcppSnapshot):
             self._ocpp = True
         if self._ocpp and not isinstance(sample.snapshot, OcppSnapshot):
@@ -294,7 +410,7 @@ class ObservationWindow:
         if self._generation is None:
             self._generation = sample.charger_generation
         if (
-            self._matter
+            self._permission_switch
             or req.action is not Action.START
             or req.context.session_id is not None
         ):
@@ -394,6 +510,8 @@ class ObservationWindow:
             and sample.snapshot.charging == self._baseline.snapshot.charging
         )
         stamp = sample.transaction_at if transaction_start else sample.source_at
+        if req.phases is not None:
+            stamp = sample.phase_updated_at
         if stamp is None:
             # Only a state transition can use last_changed. Attribute updates
             # never date a confirmed limit or a meter reading.
@@ -411,13 +529,16 @@ class ObservationWindow:
             return
         self._limit_time = stamp
         self._latest = sample
-        expected = req.milliamps or req.watts or (req.action is Action.START)
+        expected = (
+            req.milliamps or req.watts or req.phases or (req.action is Action.START)
+        )
         self._matched = value == expected
 
     def _power_evidence(self) -> PowerEvidence:
         if self._power is not None:
-            if self.request.watts is not None:
-                if self._power <= self.request.watts:
+            watts = self.request.watts or self.request.converted_w
+            if watts is not None:
+                if self._power <= watts:
                     return PowerEvidence.WITHIN_LIMIT
                 return PowerEvidence.ABOVE_LIMIT
             if self.request.action is not None:

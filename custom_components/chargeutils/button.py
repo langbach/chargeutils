@@ -1,4 +1,4 @@
-"""Explicit manual start and stop buttons per outlet."""
+"""Explicit manual charging buttons per outlet."""
 
 from homeassistant.components.button import ButtonEntity
 
@@ -8,20 +8,38 @@ from .lib.model import Action
 
 async def async_setup_entry(hass, entry, async_add_entities):
     outlet = entry.runtime_data
-    if not outlet.manual_configured or "charge_control" not in outlet.control_sources:
+    if not outlet.manual_configured:
         return
-    async_add_entities(
-        [
-            ManualActionButton(
-                outlet, "start_charging", "charge_control", Action.START
-            ),
-            ManualActionButton(outlet, "stop_charging", "charge_control", Action.STOP),
-        ]
-    )
+    buttons = []
+    if "charge_control" in outlet.control_sources:
+        for action in (Action.START, Action.STOP):
+            buttons.append(
+                ManualActionButton(
+                    outlet, f"{action.value}_charging", "charge_control", action
+                )
+            )
+    if outlet.mapped and "limit_control" in outlet.sources:
+        buttons.append(
+            ManualActionButton(outlet, "clear_limit", "limit_control", Action.CLEAR)
+        )
+    if outlet.mapped and "phase_control" in outlet.sources:
+        buttons.extend(PhaseButton(outlet, count) for count in (1, 3))
+    async_add_entities(buttons)
+
+
+class PhaseButton(OutletEntity, ButtonEntity):
+    """Select a phase mode explicitly, independently of limit requests."""
+
+    def __init__(self, outlet, count: int):
+        super().__init__(outlet, f"phases_{count}", "phase_control")
+        self._count = count
+
+    async def async_press(self):
+        require_sent(await self.coordinator.async_request_phases(self._count))
 
 
 class ManualActionButton(OutletEntity, ButtonEntity):
-    """Trigger one manual start or stop request through the guarded adapter."""
+    """Send a switch or clear request through the guarded adapter."""
 
     def __init__(self, outlet, key, role, action):
         super().__init__(outlet, key, role)

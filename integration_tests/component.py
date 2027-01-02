@@ -193,6 +193,273 @@ async def test_matter(hass):
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
+async def add_test_controls(hass):
+    """Provide number and switch platforms with feedback in the test instance."""
+    from homeassistant.setup import async_setup_component
+
+    store = {"min": 6, "max": 16, "step": 1, "initial": 8}
+    assert await async_setup_component(
+        hass, "input_number", {"input_number": {"test_amps": store}}
+    )
+    number = {
+        "name": "Test current",
+        "unique_id": "test_current",
+        "unit_of_measurement": "A",
+        "min": 6,
+        "max": 16,
+        "step": 1,
+        "state": "{{ states('input_number.test_amps') }}",
+        "set_value": [
+            {
+                "action": "input_number.set_value",
+                "target": {"entity_id": "input_number.test_amps"},
+                "data": {"value": "{{ value }}"},
+            }
+        ],
+    }
+    toggles = {"test_pause": {"initial": False}, "test_single": {"initial": False}}
+    assert await async_setup_component(
+        hass, "input_boolean", {"input_boolean": toggles}
+    )
+    switches = []
+    for key in toggles:
+        source = f"input_boolean.{key}"
+        switches.append(
+            {
+                "name": key.replace("_", " "),
+                "unique_id": key,
+                "state": "{{ is_state('" + source + "', 'on') }}",
+                **{
+                    service: [
+                        {
+                            "action": f"input_boolean.{service}",
+                            "target": {"entity_id": source},
+                        }
+                    ]
+                    for service in ("turn_on", "turn_off")
+                },
+            }
+        )
+    assert await async_setup_component(
+        hass, "template", {"template": [{"number": [number], "switch": switches}]}
+    )
+    await hass.async_block_till_done()
+    assert float(hass.states.get("number.test_current").state) == 8
+
+
+async def exercise_mapped_control(hass, entry, registry, targets, delayed):
+    from homeassistant.exceptions import HomeAssistantError
+
+    guard = registry.async_get_or_create(
+        "input_boolean", "input_boolean", "handover", suggested_object_id="handover"
+    )
+    hass.states.async_set(guard.entity_id, "on")
+    options = hass.config_entries.options
+    form = await options.async_init(entry.entry_id)
+    result = await options.async_configure(
+        form["flow_id"], {"manual_enabled": True, "manual_guard": guard.entity_id}
+    )
+    assert result["type"] == "create_entry", result
+    await hass.async_block_till_done()
+    controls = {
+        item.translation_key: item.entity_id
+        for item in er.async_entries_for_config_entry(registry, entry.entry_id)
+    }
+
+    async def act(domain, service, key, **data):
+        await hass.services.async_call(
+            domain, service, {"entity_id": controls[key], **data}, blocking=True
+        )
+        await hass.async_block_till_done()
+
+    assert view(hass, entry)["manual_control"] == "off"
+    with pytest.raises(HomeAssistantError, match="manual_disabled"):
+        await act("number", "set_value", "current_limit_request", value=10)
+    hass.states.async_set(guard.entity_id, "off")
+    await hass.async_block_till_done()
+    with pytest.raises(HomeAssistantError, match="guard_not_on"):
+        await act("switch", "turn_on", "manual_control")
+    assert float(hass.states.get("number.test_current").state) == 8
+    hass.states.async_set(guard.entity_id, "on")
+    await hass.async_block_till_done()
+    await act("switch", "turn_on", "manual_control")
+    await act("number", "set_value", "current_limit_request", value=10)
+    assert float(hass.states.get("number.test_current").state) == 10
+    assert view(hass, entry)["last_request"] == "confirmed"
+    await act("button", "press", "phases_1")
+    assert hass.states.is_state("switch.test_single", "on")
+    assert view(hass, entry)["last_request"] == "confirmed"
+    if delayed:
+        # Confirm one phase so the last valid range differs from the initial one.
+        hass.states.async_set("sensor.phase_count", "1")
+        await hass.async_block_till_done()
+        kw = controls["power_limit_request_kw"]
+        assert float(hass.states.get(kw).state) == 2.4
+        bounds = ("min", "max", "step")
+        previous = {key: hass.states.get(kw).attributes[key] for key in bounds}
+        await act("button", "press", "phases_3")
+        assert hass.states.is_state("switch.test_single", "off")
+        assert hass.states.is_state(kw, "unknown")
+        assert {key: hass.states.get(kw).attributes[key] for key in bounds} == previous
+        start = len(targets)
+        with pytest.raises(HomeAssistantError, match="phase_count_unconfirmed"):
+            await hass.services.async_call(
+                "number", "set_value", {"entity_id": kw, "value": 2.88}, blocking=True
+            )
+        await hass.async_block_till_done()
+        assert "number.test_current" not in targets[start:]
+        assert float(hass.states.get("number.test_current").state) == 10
+        last = hass.states.get(controls["last_request"])
+        assert last.state == "not_sent"
+        assert last.attributes["reason"] == "phase_count_unconfirmed"
+        assert last.attributes["requested_watts"] == 2880
+        hass.states.async_set("sensor.phase_count", "3")
+    else:
+        # The template can update during the phase call. Report again after it ends.
+        phase = hass.states.get("switch.test_single")
+        hass.states.async_set(
+            phase.entity_id, phase.state, phase.attributes, force_update=True
+        )
+    await hass.async_block_till_done()
+    await act("button", "press", "stop_charging")
+    assert hass.states.is_state("switch.test_pause", "on")
+    assert view(hass, entry)["last_request"] == "confirmed"
+    assert view(hass, entry)["site_current_limit"] == "6.25"
+    hass.states.async_set(guard.entity_id, "off")
+    await hass.async_block_till_done()
+    assert view(hass, entry)["manual_control"] == "off"
+    with pytest.raises(HomeAssistantError, match="guard_not_on"):
+        await act("button", "press", "start_charging")
+    assert hass.states.is_state("switch.test_pause", "on")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["outlet", "site", "control", "delayed_feedback"])
+async def test_entities(hass, scope):
+    from homeassistant.const import EVENT_CALL_SERVICE
+    from homeassistant.core import callback
+    from homeassistant.helpers.selector import EntitySelector
+
+    sources = {
+        "connected": "sensor.status",
+        "charging": "sensor.status",
+        "enabled": "switch.paused",
+        "limit": "number.limit",
+        "power": "sensor.power",
+        "energy": "sensor.energy",
+    }
+    delayed = scope == "delayed_feedback"
+    control = scope == "control" or delayed
+    if control:
+        scope = "site"
+        await add_test_controls(hass)
+        sources.update(
+            limit_control="number.test_current",
+            charge_control="switch.test_pause",
+            phase_control="switch.test_single",
+            active_phases="sensor.phase_count" if delayed else "switch.test_single",
+        )
+    targets = []
+
+    @callback
+    def record(event):
+        ids = event.data["service_data"].get("entity_id") or []
+        targets.extend([ids] if isinstance(ids, str) else ids)
+
+    hass.bus.async_listen(EVENT_CALL_SERVICE, record)
+    add_sources(
+        hass,
+        "ocpp",
+        "Garage",
+        [
+            *([("sensor.phase_count", "3", {})] if delayed else []),
+            ("sensor.status", "Charging", {}),
+            ("switch.paused", "off", {}),
+            ("number.limit", "6.25", {"unit_of_measurement": "A"}),
+            ("sensor.power", "1200", {"unit_of_measurement": "W"}),
+            ("sensor.energy", "3750", {"unit_of_measurement": "Wh"}),
+        ],
+    )
+    form = await begin(hass, "entities")
+    schema = form["data_schema"]
+    for role in sources:
+        assert isinstance(schema.schema[role], EntitySelector)
+    with pytest.raises(vol.Invalid):
+        schema({"connected": "not an entity id"})
+
+    submit = hass.config_entries.flow.async_configure
+    values = {
+        **sources,
+        "connected_states": "Waiting, Charging",
+        "charging_states": "Charging",
+        "inverted": True,
+        "phases": "3",
+        "voltage": 240,
+    }
+    if control:
+        del values["phases"]
+        values.update(control_scope="outlet", phase_one="on", phase_three="off")
+    retry = await submit(form["flow_id"], values)
+    assert retry["errors"] == {"limit_scope": "missing_scope"}
+    suggested = {
+        key.schema: key.description["suggested_value"]
+        for key in retry["data_schema"].schema
+        if key.schema in values
+    }
+    assert suggested == values
+    result = await submit(retry["flow_id"], {**suggested, "limit_scope": scope})
+    assert result["type"] == "create_entry"
+    await hass.async_block_till_done()
+    entry = result["result"]
+    registry = er.async_get(hass)
+    assert entry.data["backend"] == "entities"
+    assert entry.data["sources"] == {
+        role: registry.async_get(entity).id for role, entity in sources.items()
+    }
+    prefix = "site_" if scope == "site" else ""
+    units = {
+        f"{prefix}current_limit": "A",
+        f"{prefix}power_limit": "kW",
+        "power": "kW",
+        "energy": "kWh",
+    }
+    items = er.async_entries_for_config_entry(registry, entry.entry_id)
+    assert {
+        item.translation_key: hass.states.get(item.entity_id).attributes[
+            "unit_of_measurement"
+        ]
+        for item in items
+        if item.translation_key in units
+    } == units
+    assert view(hass, entry) == {
+        "connected": "on",
+        "charging": "on",
+        "enabled": "on",
+        "charging_activity": "charging",
+        f"{prefix}current_limit": "6.25",
+        f"{prefix}power_limit": "4.5",
+        "power": "1.2",
+        "energy": "3.75",
+        **({"active_phases": "3"} if control else {}),
+    }
+    if control:
+        assert set(targets).isdisjoint(sources.values())
+        await exercise_mapped_control(hass, entry, registry, targets, delayed)
+        assert set(targets).intersection(sources.values()) == {
+            "number.test_current",
+            "switch.test_pause",
+            "switch.test_single",
+        }
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        return
+    for entity in set(sources.values()):
+        hass.states.async_set(entity, "unavailable")
+    await hass.async_block_till_done()
+    assert set(view(hass, entry).values()) == {"unknown"}
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert set(targets).isdisjoint(sources.values())
+
+
 def choices(form, role):
     return {
         item["value"]: item["label"]

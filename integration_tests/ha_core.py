@@ -8,11 +8,18 @@ import pytest
 from homeassistant.core import HomeAssistant, ServiceCall
 
 from chargeutils.energy import ExternalManager, Supply, hsem, negotiate
-from chargeutils.home_assistant import Handoff, MatterAdapter, OcppAdapter
+from chargeutils.home_assistant import (
+    EntityAdapter,
+    Handoff,
+    MatterAdapter,
+    OcppAdapter,
+)
 from chargeutils.model import Action, DeclinedBudget, Reason, Target
 
 
-@pytest.mark.parametrize("backend", ["ocpp", "matter_read", "matter_number"])
+@pytest.mark.parametrize(
+    "backend", ["ocpp", "matter_read", "matter_number", "entities"]
+)
 def test_common_automation(tmp_path: Path, backend: str) -> None:
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
@@ -36,7 +43,28 @@ async def exercise(hass: HomeAssistant, backend: str) -> None:
     hass.states.async_set("switch.control", "on")
     hass.states.async_set("input_boolean.manual", "on")
     attrs = {"min": 6, "max": 16, "step": 1, "unit_of_measurement": "A"}
-    if backend == "ocpp":
+    if backend == "entities":
+        hass.states.async_set("sensor.status", "charging")
+        hass.states.async_set("number.limit", "12", attrs)
+        adapter = EntityAdapter(
+            hass.states,
+            target,
+            {
+                "connected": "sensor.status",
+                "charging": "sensor.status",
+                "limit": "number.limit",
+                "limit_control": "number.limit",
+                "charge_control": "switch.control",
+            },
+            connected_states=frozenset({"charging"}),
+            charging_states=frozenset({"charging"}),
+            limit_scope="outlet",
+            control_scope="outlet",
+            services=hass.services,
+            manual_guard="input_boolean.manual",
+            allow_manual=True,
+        )
+    elif backend == "ocpp":
         hass.states.async_set("sensor.status", "Charging")
         hass.states.async_set(
             "number.limit",

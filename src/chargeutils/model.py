@@ -245,6 +245,7 @@ class Reason(StrEnum):
     UNSUPPORTED = "unsupported"
     OUT_OF_RANGE = "out_of_range"
     UNGUARDED = "unguarded"
+    PHASE_COUNT_UNCONFIRMED = "phase_count_unconfirmed"
 
 
 class Outcome(StrEnum):

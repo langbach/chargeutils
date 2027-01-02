@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import inspect
 import json
 import sys
 import types
@@ -18,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import pytest
@@ -39,6 +41,10 @@ class FakeState:
     attributes: dict[str, Any] = field(default_factory=dict)
     last_changed: datetime = field(default_factory=lambda: datetime.now(UTC))
     last_updated: datetime | None = None
+
+    @property
+    def last_reported(self) -> datetime:
+        return self.last_updated or self.last_changed
 
 
 @dataclass
@@ -138,6 +144,10 @@ class FakeStates:
     def require(self, entity_id: str) -> FakeState:
         return self._states[entity_id]
 
+    def is_state(self, entity_id: str, state: str) -> bool:
+        current = self.get(entity_id)
+        return current is not None and current.state == state
+
     def set(
         self,
         entity_id: str,
@@ -225,6 +235,9 @@ class FakeConfigEntries:
     def register_component(self, component: Any) -> None:
         self._component = component
 
+    def async_get_entry(self, entry_id: str) -> FakeConfigEntry | None:
+        return self.entries.get(entry_id)
+
     async def async_forward_entry_setups(
         self, entry: FakeConfigEntry, platforms: list[str]
     ) -> None:
@@ -261,6 +274,7 @@ class FakeHomeAssistant:
     timer: tuple[float, Callable[[datetime], None]] | None = None
 
     def __init__(self) -> None:
+        self.data: dict[str, Any] = {}
         self.saved: dict[str, Any] = {}
         self.bus = FakeBus()
         self.states = FakeStates(self.bus)
@@ -365,6 +379,10 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
 
     class UnitOfPower(StrEnum):
         WATT = "W"
+        KILO_WATT = "kW"
+
+    class UnitOfEnergy(StrEnum):
+        KILO_WATT_HOUR = "kWh"
 
     class UnitOfElectricCurrent(StrEnum):
         AMPERE = "A"
@@ -372,6 +390,7 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
     const.STATE_UNAVAILABLE = "unavailable"  # type: ignore[attr-defined]
     const.Platform = Platform  # type: ignore[attr-defined]
     const.UnitOfPower = UnitOfPower  # type: ignore[attr-defined]
+    const.UnitOfEnergy = UnitOfEnergy  # type: ignore[attr-defined]
     const.UnitOfElectricCurrent = UnitOfElectricCurrent  # type: ignore[attr-defined]
 
     core.callback = lambda fn: fn  # type: ignore[attr-defined]
@@ -383,6 +402,15 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
 
         def __init_subclass__(cls, domain: str | None = None, **kwargs: Any) -> None:
             cls.domain = domain
+
+        @staticmethod
+        def add_suggested_values_to_schema(
+            schema: _Schema, values: dict[str, Any]
+        ) -> _Schema:
+            for key in schema.schema:
+                if key.schema in values:
+                    key.description = {"suggested_value": values[key.schema]}
+            return schema
 
         def async_show_menu(
             self, *, step_id: str, menu_options: list[str]
@@ -471,7 +499,8 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
 
     @dataclass
     class SelectSelectorConfig:
-        options: list[dict[str, str]]
+        options: list[dict[str, str]] | list[str]
+        translation_key: str | None = None
 
     class SelectSelector:
         def __init__(self, config: SelectSelectorConfig) -> None:
@@ -493,6 +522,9 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
             self.config_entry = config_entry
             self.data: Any = None
             self.listeners: list[Callable[[], None]] = []
+
+        def _schedule_refresh(self) -> None:
+            """HA calls this without arguments on first listener registration."""
 
         def async_add_listener(
             self, listener: Callable[[], None]
@@ -520,6 +552,7 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
     class SensorDeviceClass(StrEnum):
         ENUM = "enum"
         POWER = "power"
+        ENERGY = "energy"
         CURRENT = "current"
 
     class NumberDeviceClass(StrEnum):
@@ -583,6 +616,15 @@ def built_component(
     assert component.__file__ is not None
     assert Path(component.__file__).resolve().is_relative_to(extract_dir.resolve())
     return archive, component
+
+
+def test_outlet_coordinator_signatures(built_component: tuple[Path, Any]) -> None:
+    _, component = built_component
+    for name, method in vars(component.DataUpdateCoordinator).items():
+        if name != "__init__" and callable(method):
+            assert inspect.signature(
+                getattr(component.Outlet, name)
+            ) == inspect.signature(method), name
 
 
 def _nested_keys(obj: Any, prefix: str = "") -> set[str]:
@@ -2854,3 +2896,1274 @@ def test_open_setup_pins_outlet_and_measurements(
             )
         )
     assert result == {"type": "abort", "reason": "device_changed"}
+
+
+def _register_source(
+    hass: FakeHomeAssistant,
+    entity_id: str,
+    state: str,
+    unit: str | None = None,
+    *,
+    platform: str = "charger",
+    device: str | None = "garage",
+) -> FakeRegistryEntry:
+    item = FakeRegistryEntry(
+        id=f"uid-{entity_id}",
+        entity_id=entity_id,
+        domain=entity_id.split(".")[0],
+        platform=platform,
+        unique_id=entity_id,
+        device_id=device,
+    )
+    hass.states.set(entity_id, state, {"unit_of_measurement": unit} if unit else {})
+    return hass.entity_registry.add(item)
+
+
+async def _mapped_outlet(
+    hass: FakeHomeAssistant, component: Any, **values: Any
+) -> FakeConfigEntry:
+    module = importlib.import_module("custom_components.chargeutils.config_flow")
+    setup = module.ChargeutilsFlow()
+    setup.hass = hass
+    assert "entities" in (await setup.async_step_user())["menu_options"]
+    form = await setup.async_step_entities()
+    schema = form["data_schema"].schema
+    assert schema["connected"].config.domain == ["binary_sensor", "sensor"]
+    assert schema["limit"].config.domain == ["sensor", "number"]
+    assert schema["limit_scope"].config.options == ["outlet", "site"]
+    result = await setup.async_step_entities(values)
+    assert result["type"] == "create_entry", result.get("errors")
+    entry = FakeConfigEntry(
+        entry_id="mapped",
+        unique_id=setup._unique_id,
+        title=result["title"],
+        data=result["data"],
+        # Even stale options cannot enable manual control on a mapping.
+        options={"manual_enabled": True, "manual_guard": "input_boolean.manual"},
+    )
+    options = module.ChargeutilsOptionsFlow()
+    options.config_entry = entry
+    assert (await options.async_step_init())["reason"] == "read_only"
+    hass.config_entries.register_component(component)
+    hass.config_entries.entries[entry.entry_id] = entry
+    assert await component.async_setup_entry(hass, entry)
+    assert not entry.runtime_data.manual_configured
+    return entry
+
+
+async def _reject_mapped_tagged_start(
+    hass: FakeHomeAssistant, entry: FakeConfigEntry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale but otherwise valid start button must fail the backend check."""
+    from unittest.mock import Mock
+
+    register = Mock()
+    service = types.ModuleType("homeassistant.helpers.service")
+    monkeypatch.setattr(
+        service, "async_register_admin_service", register, raising=False
+    )
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.service", service)
+    monkeypatch.setattr(
+        sys.modules["homeassistant.helpers"], "config_validation", Mock(), raising=False
+    )
+    for name in ("All", "Length"):
+        monkeypatch.setattr(sys.modules["probatio"], name, Mock(), raising=False)
+    loaded = object()
+    monkeypatch.setattr(
+        sys.modules["homeassistant.config_entries"],
+        "ConfigEntryState",
+        types.SimpleNamespace(LOADED=loaded),
+        raising=False,
+    )
+    monkeypatch.setattr(entry, "state", loaded, raising=False)
+    button = _register_source(hass, "button.start", "unknown", platform="chargeutils")
+    button.translation_key = "start_charging"
+    monkeypatch.setattr(button, "config_entry_id", entry.entry_id, raising=False)
+
+    tagged = importlib.import_module("custom_components.chargeutils.tagged_start")
+    tagged.register(hass)
+    register.assert_called_once()
+    assert register.call_args.args[:3] == (hass, "chargeutils", "start_transaction")
+    start = register.call_args.args[3]
+    call = types.SimpleNamespace(data={"outlet": button.entity_id, "id_tag": "test"})
+    with pytest.raises(FakeHomeAssistantError, match="loaded OCPP outlet"):
+        await start(call)
+
+
+def test_mapping_shaped_after_v2c(
+    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shaped after V2C. A paused switch is never a control path."""
+    from unittest.mock import AsyncMock
+
+    _, component = built_component
+    hass = FakeHomeAssistant()
+    call = AsyncMock(side_effect=AssertionError("Unexpected HA service call"))
+    monkeypatch.setattr(hass.services, "async_call", call)
+    _register_source(hass, "binary_sensor.connected", "on")
+    _register_source(hass, "binary_sensor.charging", "off")
+    switch = _register_source(hass, "switch.paused", "on")
+    _register_source(hass, "number.max_intensity", "16", "A")
+    _register_source(hass, "sensor.power", "0", "W")
+    _register_source(hass, "sensor.energy", "1234", "Wh")
+    hass.states.set("input_boolean.manual", "on")
+
+    async def run() -> None:
+        entry = await _mapped_outlet(
+            hass,
+            component,
+            connected="binary_sensor.connected",
+            charging="binary_sensor.charging",
+            enabled="switch.paused",
+            inverted=True,
+            limit="number.max_intensity",
+            limit_scope="outlet",
+            phases="3",
+            voltage=240,
+            power="sensor.power",
+            energy="sensor.energy",
+        )
+        entities = _all_entities(hass, entry)
+        assert set(entities) == {
+            "connected",
+            "charging",
+            "enabled",
+            "charging_activity",
+            "current_limit",
+            "power_limit",
+            "power",
+            "energy",
+        }
+        assert entities["connected"].is_on is True
+        assert entities["charging"].is_on is False
+        assert entities["enabled"].is_on is False
+        assert entities["current_limit"].native_value == 16
+        assert entities["power_limit"].native_value == 11.52
+        assert entities["power"].native_value == 0
+        assert entities["energy"].native_value == 1.234
+        assert entities["energy"]._attr_native_unit_of_measurement == "kWh"
+        assert entities["power_limit"]._attr_native_unit_of_measurement == "kW"
+        with monkeypatch.context() as patch:
+            patch.setattr(entry.runtime_data, "data", None)
+            for key in ("current_limit", "power_limit", "power", "energy"):
+                assert entities[key].native_value is None
+        hass.states.set("switch.paused", "off")
+        hass.states.set("binary_sensor.charging", "on")
+        hass.states.set("sensor.power", "5600", {"unit_of_measurement": "W"})
+        assert entities["enabled"].is_on is True
+        assert entities["charging"].is_on is True
+        assert entities["power"].native_value == 5.6
+        activity = entities["charging_activity"]
+        activity._refresh()
+        assert activity._attr_native_value == "charging"
+        hass.states.remove("number.max_intensity")
+        assert entities["power_limit"].available
+        assert entities["power_limit"].native_value is None
+        assert entities["current_limit"].native_value is None
+        hass.states.remove("binary_sensor.connected")
+        assert entities["connected"].available
+        assert entities["connected"].is_on is None
+        activity._refresh()
+        assert activity._attr_native_value is None
+        assert entities["power"].native_value == 5.6
+        switch.entity_id = "switch.renamed"
+        hass.bus.fire("entity_registry_updated", {"entity_id": switch.entity_id})
+        hass.states.set("switch.renamed", "on")
+        assert entities["enabled"].is_on is False
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        outlet = entry.runtime_data
+        with pytest.raises(FakeHomeAssistantError, match="not_configured"):
+            outlet.arm()
+        assert (await outlet.async_request_current(6000)).reason == "not_configured"
+        assert (await outlet.async_request_power(3000)).reason == "not_configured"
+        for action in (component.Action.START, component.Action.STOP):
+            record = await outlet.async_request_switch(action)
+            assert record.reason == "not_configured"
+        await _reject_mapped_tagged_start(hass, entry, monkeypatch)
+        assert await component.async_unload_entry(hass, entry)
+
+    asyncio.run(run())
+    call.assert_not_called()
+
+
+def test_mapping_shaped_after_wallbox(built_component: tuple[Path, Any]) -> None:
+    """Shaped after Wallbox. The simulated paused switch is on for resume."""
+    _, component = built_component
+    hass = FakeHomeAssistant()
+    status = _register_source(hass, "sensor.status_description", "Paused")
+    _register_source(hass, "switch.paused", "on")
+    _register_source(hass, "number.max_charging_current", "7", "A")
+    entry = asyncio.run(
+        _mapped_outlet(
+            hass,
+            component,
+            connected=status.entity_id,
+            connected_states="Paused, Charging, Waiting for car",
+            charging_states="Charging",
+            enabled="switch.paused",
+            limit="number.max_charging_current",
+            limit_scope="outlet",
+        )
+    )
+    entities = _all_entities(hass, entry)
+    assert entities["connected"].is_on is True
+    assert entities["charging"].is_on is False
+    assert entities["enabled"].is_on is True
+    assert entities["current_limit"].native_value == 7
+    assert entities["power_limit"].native_value is None
+    hass.states.set(status.entity_id, "Charging")
+    assert entities["charging"].is_on is True
+    hass.states.set(status.entity_id, "unavailable")
+    assert entities["connected"].available
+    assert entities["connected"].is_on is None
+    assert entities["charging"].is_on is None
+    hass.states.set(status.entity_id, "Waiting for car")
+    assert entities["connected"].is_on is True
+    del hass.entity_registry.entities[status.id]
+    hass.bus.fire("entity_registry_updated", {"entity_id": status.entity_id})
+    assert entities["connected"].is_on is None
+    entities["charging_activity"]._refresh()
+    assert entities["charging_activity"]._attr_native_value is None
+    assert not hass.services.calls
+
+
+@pytest.mark.parametrize("scope", ["site", "outlet"])
+def test_mapping_shaped_after_zaptec(
+    built_component: tuple[Path, Any], scope: str
+) -> None:
+    """Shaped after Zaptec, with a synthetic site limit on a separate device."""
+    _, component = built_component
+    hass = FakeHomeAssistant()
+    status = _register_source(hass, "sensor.charger_operation_mode", "Charging")
+    site = _register_source(hass, "sensor.site_limit", "32", device="site")
+    charger = _register_source(hass, "number.charger_max_current", "16", "A")
+    entry = asyncio.run(
+        _mapped_outlet(
+            hass,
+            component,
+            connected=status.entity_id,
+            connected_states="Connected,Charging",
+            charging=status.entity_id,
+            charging_states="Charging",
+            limit=site.entity_id if scope == "site" else charger.entity_id,
+            limit_scope=scope,
+            limit_unit="A",
+        )
+    )
+    entities = _all_entities(hass, entry)
+    assert entities["charging"].is_on is True
+    assert entities["enabled"].is_on is None
+    if scope == "site":
+        assert "current_limit" not in entities and "power_limit" not in entities
+        assert entities["site_current_limit"].native_value == 32
+        assert entities["site_power_limit"].native_value is None
+        hass.states.set(site.entity_id, "6400", {"unit_of_measurement": "W"})
+        assert entities["site_current_limit"].native_value is None
+        assert entities["site_power_limit"].native_value == 6.4
+        assert entry.runtime_data.data.snapshot.current_limit_ma is None
+    else:
+        assert "site_current_limit" not in entities
+        assert entities["current_limit"].native_value == 16
+        hass.states.set(site.entity_id, "0")
+        assert entities["current_limit"].native_value == 16
+    assert not hass.services.calls
+
+
+def test_mapping_validation_and_minimal_entry(
+    built_component: tuple[Path, Any],
+) -> None:
+    _, component = built_component
+    hass = FakeHomeAssistant()
+    plug = _register_source(hass, "binary_sensor.plug", "off", device=None)
+    _register_source(hass, "sensor.status", "Idle")
+    _register_source(hass, "sensor.own", "0", platform="chargeutils")
+    module = importlib.import_module("custom_components.chargeutils.config_flow")
+    setup = module.ChargeutilsFlow()
+    setup.hass = hass
+    base = {"connected": plug.entity_id}
+    cases: list[tuple[dict[str, object], str]] = [
+        ({}, "connected"),
+        ({"connected": "sensor.status"}, "connected_states"),
+        ({**base, "charging": "sensor.status"}, "charging_states"),
+        ({**base, "connected_states": "on"}, "connected_states"),
+        (
+            {"connected": "sensor.status", "connected_states": "unknown"},
+            "connected_states",
+        ),
+        ({**base, "enabled": "sensor.status"}, "enabled"),
+        ({**base, "power": "sensor.own"}, "power"),
+        ({**base, "power": "sensor.missing"}, "power"),
+        ({**base, "limit": "sensor.status"}, "limit_scope"),
+        ({**base, "power": "sensor.status", "energy": "sensor.status"}, "energy"),
+        ({**base, "voltage": 0}, "voltage"),
+    ]
+    for values, error_key in cases:
+        result = asyncio.run(setup.async_step_entities(values))
+        assert error_key in result["errors"]
+        for key in result["data_schema"].schema:
+            if key.schema in values:
+                assert key.description == {"suggested_value": values[key.schema]}
+    entry = asyncio.run(_mapped_outlet(hass, component, **base, phases=None))
+    assert entry.data["mapping"]["phases"] is None
+    assert entry.unique_id == plug.id
+    entities = _all_entities(hass, entry)
+    assert entities["connected"].is_on is False
+    assert entities["enabled"].is_on is entities["charging"].is_on is None
+    assert "power" not in entities and "energy" not in entities
+    del hass.entity_registry.entities[plug.id]
+    plug.id = "replacement"
+    hass.entity_registry.add(plug)
+    assert asyncio.run(setup.async_step_entities(base))["reason"] == "device_changed"
+
+
+async def _control_mapping(
+    component: Any, hass: FakeHomeAssistant, **values: Any
+) -> tuple[Any, dict[str, Any]]:
+    """Exercise setup, hand-over, opt-in and reload using only the packaged code."""
+    module = importlib.import_module("custom_components.chargeutils.config_flow")
+    setup = module.ChargeutilsFlow()
+    setup.hass = hass
+    _register_source(hass, "binary_sensor.connected", "on")
+    hass.states.set("input_boolean.manual", "on")
+    await setup.async_step_entities()
+    result = await setup.async_step_entities(
+        {"connected": "binary_sensor.connected", **values}
+    )
+    assert result["type"] == "create_entry", result.get("errors")
+    entry = FakeConfigEntry(
+        entry_id="control",
+        unique_id=setup._unique_id,
+        title=result["title"],
+        data=result["data"],
+    )
+    hass.config_entries.register_component(component)
+    hass.config_entries.entries[entry.entry_id] = entry
+    assert await component.async_setup_entry(hass, entry)
+    assert "manual_control" not in _all_entities(hass, entry)
+    with pytest.raises(FakeHomeAssistantError, match="not_configured"):
+        entry.runtime_data.arm()
+    await entry.runtime_data.async_request_current(10000)
+    await entry.runtime_data.async_request_switch(component.Action.START)
+    options = module.ChargeutilsOptionsFlow()
+    options.config_entry = entry
+    options.hass = hass
+    form = await options.async_step_init()
+    assert set(k.schema for k in form["data_schema"].schema) == {
+        "manual_enabled",
+        "manual_guard",
+    }
+    invalid = await options.async_step_init(
+        {"manual_enabled": True, "manual_guard": "binary_sensor.connected"}
+    )
+    assert invalid["errors"] == {"manual_guard": "invalid_guard"}
+    result = await options.async_step_init(
+        {"manual_enabled": True, "manual_guard": "input_boolean.manual"}
+    )
+    assert result["type"] == "create_entry"
+    entry.options = result["data"]
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    outlet = entry.runtime_data
+    entities = _all_entities(hass, entry)
+    assert outlet.manual_configured and not outlet.manual_armed
+    for key in ("start_charging", "stop_charging", "phases_1", "clear_limit"):
+        if key in entities:
+            with pytest.raises(FakeHomeAssistantError, match="manual_disabled"):
+                await entities[key].async_press()
+    if "current_limit_request" in entities:
+        with pytest.raises(FakeHomeAssistantError, match="manual_disabled"):
+            await entities["current_limit_request"].async_set_native_value(10.0)
+    assert not hass.services.calls
+    await entities["manual_control"].async_turn_on()
+    assert not hass.services.calls
+    return outlet, entities
+
+
+@pytest.mark.parametrize("inverted", [True, False], ids=["V2C", "Wallbox"])
+def test_mapped_switch_directions(
+    built_component: tuple[Path, Any], inverted: bool
+) -> None:
+    """Shaped after V2C and Wallbox, with opposite meanings of paused."""
+    hass = FakeHomeAssistant()
+    _register_source(hass, "switch.paused", "on" if inverted else "off")
+
+    async def run() -> None:
+        outlet, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            enabled="switch.paused",
+            charge_control="switch.paused",
+            inverted=inverted,
+        )
+        assert "current_limit_request" not in entities
+        await entities["start_charging"].async_press()
+        assert entities["last_request"].native_value == "pending"
+        expected = "off" if inverted else "on"
+        assert hass.services.calls == [
+            ("switch", f"turn_{expected}", {"entity_id": "switch.paused"})
+        ]
+        hass.states.set("switch.paused", expected)
+        assert entities["enabled"].is_on
+        assert entities["last_request"].native_value == "confirmed"
+        await entities["stop_charging"].async_press()
+        assert hass.services.calls[-1][1] == ("turn_on" if inverted else "turn_off")
+        hass.states.set("input_boolean.manual", "off")
+        hass.states.set("input_boolean.manual", "on")
+        assert not outlet.manual_armed
+        with pytest.raises(FakeHomeAssistantError, match="manual_disabled"):
+            await entities["start_charging"].async_press()
+        assert len(hass.services.calls) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("replacement", ["bind", "reload", "pending"])
+def test_shared_phase_barrier_survives_replacement(
+    built_component: tuple[Path, Any], replacement: str
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.phase_count", "1")
+    _register_source(hass, "number.current_set", "10", "A")
+    hass.states.require("number.current_set").attributes.update(min=6, max=32, step=1)
+
+    async def run() -> None:
+        outlet, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            limit_control="number.current_set",
+            control_scope="outlet",
+            active_phases="number.phase_count",
+            phase_control="number.phase_count",
+            voltage=240,
+        )
+        old = outlet.adapter
+        write = None
+        if replacement == "pending":
+            hass.services.gate.clear()
+            write = asyncio.create_task(entities["phases_3"].async_press())
+            await asyncio.sleep(0)
+        else:
+            await entities["phases_3"].async_press()
+        assert len(hass.services.calls) == 1
+        if replacement == "reload":
+            entry = outlet.entry
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            outlet = entry.runtime_data
+            entities = _all_entities(hass, entry)
+        else:
+            outlet.bind()
+        assert outlet.adapter is not old
+        await entities["manual_control"].async_turn_on()
+        if write is not None:
+            # A poll during the call still cannot confirm the new count.
+            hass.states.set("number.phase_count", "1")
+            hass.services.gate.set()
+            assert outlet.adapter.read().phase_count_unconfirmed
+            await write
+        # On reload HA only creates the kW number once phases are confirmed.
+        refused = await outlet.async_request_power(4320)
+        assert refused.reason == "phase_count_unconfirmed"
+        assert len(hass.services.calls) == 1
+        hass.states.set("number.phase_count", "3")
+        await outlet.async_request_power(4320)
+        assert hass.services.calls[-1][2] == {
+            "entity_id": "number.current_set",
+            "value": 6,
+        }
+
+    asyncio.run(run())
+
+
+def test_phase_refusal_reaches_service_and_last_request(
+    built_component: tuple[Path, Any],
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.phase_count", "1")
+    _register_source(hass, "number.current_set", "10", "A")
+    hass.states.require("number.current_set").attributes.update(min=6, max=32, step=1)
+
+    async def run() -> None:
+        outlet, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            limit_control="number.current_set",
+            control_scope="outlet",
+            active_phases="number.phase_count",
+            phase_control="number.phase_count",
+            voltage=240,
+        )
+        await entities["phases_3"].async_press()
+        with pytest.raises(
+            FakeHomeAssistantError,
+            match=r"phase_count_unconfirmed\. The phase count has not been confirmed since "
+            r"the last phase change\. Retry after the next phase report or request amps\.",
+        ):
+            await entities["power_limit_request_kw"].async_set_native_value(2.4)
+        assert outlet.last_record.reason == "phase_count_unconfirmed"
+        attrs = entities["last_request"].extra_state_attributes
+        assert attrs["ha_reply"] == "not_sent"
+        assert attrs["reason"] == "phase_count_unconfirmed"
+        assert attrs["trace"] == [
+            {"step": "refusal", "detail": "phase_count_unconfirmed"}
+        ]
+        assert attrs["requested_watts"] == 2400
+        assert len(hass.services.calls) == 1
+
+    asyncio.run(run())
+
+
+def test_mapped_nrgkick_control(
+    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shaped after NRGkick. Only a fresh current setting confirms the limit."""
+    hass = FakeHomeAssistant()
+    _register_source(hass, "switch.charging_enabled", "off")
+    _register_source(hass, "number.current_set", "10", "A")
+    _register_source(hass, "number.phase_count", "3")
+    _register_source(hass, "sensor.power", "0", "W")
+    attrs = {"min": 6, "max": 16, "step": 1, "unit_of_measurement": "A"}
+    hass.states.set("number.current_set", "10", attrs)
+
+    async def run() -> None:
+        outlet, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            charge_control="switch.charging_enabled",
+            limit_control="number.current_set",
+            control_scope="outlet",
+            active_phases="number.phase_count",
+            phase_control="number.phase_count",
+            voltage=230,
+            power="sensor.power",
+        )
+        assert entities["active_phases"].native_value == 3
+        assert entities["current_limit_request"].native_value == 10
+        power = entities["power_limit_request_kw"]
+        assert power.available and power._attr_native_unit_of_measurement == "kW"
+        assert (power.native_min_value, power.native_max_value) == (4.14, 11.04)
+        assert power.native_step == 0.69 and power.native_value == 6.9
+        await power.async_set_native_value(7.0)
+        assert hass.services.calls == [
+            ("number", "set_value", {"entity_id": "number.current_set", "value": 10})
+        ]
+        assert outlet.last_record.state == "pending"
+        stamp = datetime.now(UTC).isoformat()
+        hass.states.set(
+            "sensor.power", "6950", {"unit_of_measurement": "W", "measured_at": stamp}
+        )
+        assert outlet.last_record.power_evidence == "above_limit"
+        assert outlet.last_record.state == "pending"
+        hass.states.set("number.current_set", "10.0", attrs)
+        assert outlet.last_record.state == "confirmed"
+        await entities["phases_1"].async_press()
+        assert hass.services.calls[-1][2] == {
+            "entity_id": "number.phase_count",
+            "value": 1,
+        }
+        hass.states.set("number.phase_count", "1")
+        assert outlet.last_record.state == "confirmed"
+        assert entities["active_phases"].native_value == 1
+        await entities["start_charging"].async_press()
+        assert hass.services.calls[-1][2] == {"entity_id": "switch.charging_enabled"}
+
+        async def change_then_timeout(
+            domain: str, service: str, data: dict[str, Any], *, blocking: bool
+        ) -> None:
+            await original_call(domain, service, data, blocking=blocking)
+            hass.states.set(data["entity_id"], str(data["value"]), attrs)
+            raise TimeoutError
+
+        original_call = hass.services.async_call
+        monkeypatch.setattr(hass.services, "async_call", change_then_timeout)
+        with pytest.raises(FakeHomeAssistantError, match="unknown outcome"):
+            await entities["clear_limit"].async_press()
+        assert float(hass.states.require("number.current_set").state) == 16
+        assert outlet.last_record.ha_reply == "unknown"
+        assert outlet.last_record.state == "unknown"
+
+    asyncio.run(run())
+
+
+def test_mapped_go_e_control(built_component: tuple[Path, Any]) -> None:
+    """Shaped after go-e. The auto setting cannot supply a phase count."""
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.amp", "8", "A")
+    hass.states.require("number.amp").attributes.update(min=6, max=32, step=1)
+    _register_source(hass, "select.psm", "0")
+    options = {"options": ["0", "1", "2"]}
+    hass.states.set("select.psm", "0", options)
+
+    async def run() -> None:
+        outlet, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            limit_control="number.amp",
+            control_scope="outlet",
+            active_phases="select.psm",
+            phase_control="select.psm",
+            phase_one="1",
+            phase_three="2",
+            voltage=230,
+        )
+        assert entities["active_phases"].native_value is None
+        assert (await outlet.async_request_power(6900)).reason == "unknown_phases"
+        assert not hass.services.calls
+        await entities["phases_3"].async_press()
+        assert hass.services.calls == [
+            ("select", "select_option", {"entity_id": "select.psm", "option": "2"})
+        ]
+        hass.states.set("select.psm", "2", options)
+        assert entities["active_phases"].native_value == 3
+        assert outlet.last_record.state == "confirmed"
+        await entities["current_limit_request"].async_set_native_value(12)
+        assert hass.services.calls[-1][2] == {"entity_id": "number.amp", "value": 12}
+
+    asyncio.run(run())
+
+
+def test_mapped_zaptec_control(built_component: tuple[Path, Any]) -> None:
+    """Shaped after Zaptec. The installation limit is always read-only."""
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.installation", "32", "A")
+    _register_source(hass, "number.charger", "8", "A")
+    hass.states.require("number.charger").attributes.update(min=6, max=16, step=1)
+    module = importlib.import_module("custom_components.chargeutils.config_flow")
+    setup = module.ChargeutilsFlow()
+    setup.hass = hass
+
+    async def run() -> None:
+        outlet, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            limit="number.installation",
+            limit_scope="site",
+            limit_control="number.charger",
+            control_scope="outlet",
+            limit_max_age=10,
+        )
+        assert "start_charging" not in entities
+        assert entities["site_current_limit"].native_value == 32
+        assert entities["current_limit_request"].native_value == 8
+        await entities["clear_limit"].async_press()
+        assert hass.services.calls == [
+            ("number", "set_value", {"entity_id": "number.charger", "value": 16})
+        ]
+        hass.states.set("number.installation", "16", {"unit_of_measurement": "A"})
+        assert outlet.last_record.state == "pending"
+        now = datetime.now(UTC) + timedelta(seconds=11)
+        outlet._clock = lambda: now
+        outlet._expire_sources(now)
+        assert entities["site_current_limit"].native_value is None
+        assert entities["current_limit_request"].native_value == 8
+        retry = await setup.async_step_entities(
+            {
+                "connected": "binary_sensor.connected",
+                "limit_control": "number.installation",
+                "control_scope": "site",
+                "limit_control_max_age": 0,
+            }
+        )
+        assert retry["errors"] == {
+            "control_scope": "outlet_only",
+            "limit_control_max_age": "invalid_age",
+        }
+
+    asyncio.run(run())
+
+
+def test_mapped_native_watts_and_disabling(built_component: tuple[Path, Any]) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.watts", "4000", "W")
+    attrs = {"min": 1000, "max": 7600, "step": 100, "unit_of_measurement": "W"}
+    hass.states.set("number.watts", "4000", attrs)
+
+    async def run() -> None:
+        outlet, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            limit_control="number.watts",
+            control_scope="outlet",
+        )
+        assert "current_limit_request" not in entities
+        power = entities["power_limit_request_kw"]
+        assert power.native_value == 4 and power.native_step == 0.1
+        await power.async_set_native_value(4.59)
+        assert hass.services.calls == [
+            ("number", "set_value", {"entity_id": "number.watts", "value": 4500})
+        ]
+        hass.states.set("number.watts", "4500", attrs, fire=False)
+        outlet._expire_sources(datetime.now(UTC))
+        assert outlet.last_record.state == "confirmed"
+        assert outlet.last_record.sent_watts == 4500
+        assert outlet.last_record.requested_watts == 4590
+        assert (await outlet.async_request_power(7601)).reason == "out_of_range"
+        entry = outlet.entry
+        entry.options["manual_enabled"] = False
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        assert "manual_control" not in _all_entities(hass, entry)
+        for instance in (outlet, entry.runtime_data):
+            await instance.async_request_power(5000)
+        assert len(hass.services.calls) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("age", "elapsed", "expected"), [(10, 30, None), (120, 90, "charging")]
+)
+def test_activity_uses_role_age(
+    built_component: tuple[Path, Any], age: int, elapsed: int, expected: str | None
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "binary_sensor.plug", "on")
+    _register_source(hass, "binary_sensor.charging", "on")
+    _register_source(hass, "sensor.power", "2300", "W")
+    entry = asyncio.run(
+        _mapped_outlet(
+            hass,
+            built_component[1],
+            connected="binary_sensor.plug",
+            charging="binary_sensor.charging",
+            power="sensor.power",
+            charging_max_age=10,
+            power_max_age=age,
+        )
+    )
+    now = datetime.now(UTC) + timedelta(seconds=elapsed)
+    outlet = entry.runtime_data
+    outlet._clock = lambda: now
+    outlet._expire_sources(now)
+    entities = _all_entities(hass, entry)
+    activity = entities["charging_activity"]
+    activity._refresh(now)
+    assert entities["charging"].is_on is None
+    assert entities["power"].native_value == (2.3 if expected else None)
+    assert activity._attr_native_value == expected
+    assert activity._cancel is None
+
+
+def test_phase_change_invalidates_converted_limit(
+    built_component: tuple[Path, Any],
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.amps", "8", "A")
+    _register_source(hass, "sensor.phases", "1")
+    attrs = hass.states.require("number.amps").attributes
+    attrs.update(min=6, max=16, step=1)
+
+    async def run() -> None:
+        outlet, _ = await _control_mapping(
+            built_component[1],
+            hass,
+            limit_control="number.amps",
+            control_scope="outlet",
+            active_phases="sensor.phases",
+            voltage=230,
+        )
+        result = await outlet.async_request_power(2300)
+        assert result.sent_ma == 10000
+        hass.states.set("number.amps", "10", attrs, last_updated=result.sent_at)
+        assert outlet.last_record.state == "pending"
+        hass.states.set("sensor.phases", "3")
+        hass.states.set("number.amps", "10", attrs)
+        assert outlet.last_record.state == "context_changed"
+
+    asyncio.run(run())
+
+
+def test_kw_request_ignores_float_noise(built_component: tuple[Path, Any]) -> None:
+    hass = FakeHomeAssistant()
+    watts = _register_source(hass, "number.watts", "4000", "W")
+    hass.states.require(watts.entity_id).attributes.update(min=0, max=7600, step=100)
+
+    async def run() -> None:
+        outlet, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            limit_control=watts.entity_id,
+            control_scope="outlet",
+        )
+        power = entities["power_limit_request_kw"]
+        with patch.object(
+            outlet, "async_request_power", wraps=outlet.async_request_power
+        ) as request:
+            await power.async_set_native_value(4600 * (1 / 1000))
+            request.assert_awaited_once_with(4600)
+
+    asyncio.run(run())
+
+
+def test_kw_request_missing_data(built_component: tuple[Path, Any]) -> None:
+    hass = FakeHomeAssistant()
+    watts = _register_source(hass, "number.watts", "4000", "W")
+    hass.states.require(watts.entity_id).attributes.update(min=0, max=7600, step=100)
+
+    async def run() -> None:
+        outlet, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            limit_control=watts.entity_id,
+            control_scope="outlet",
+        )
+        power = next(
+            entity
+            for key, entity in entities.items()
+            if "request" in key
+            and getattr(entity, "_attr_native_unit_of_measurement", None) == "kW"
+        )
+        outlet.async_set_updated_data(None)
+        assert not power.available and power.native_value is None
+        assert (power.native_min_value, power.native_max_value) == (0, 0)
+        assert power.native_step == 0.001
+        for invalid in ("invalid", "NaN", "1.0001"):
+            with pytest.raises(FakeHomeAssistantError):
+                await power.async_set_native_value(invalid)
+        assert not hass.services.calls
+
+    asyncio.run(run())
+
+
+def test_mapped_registry_disarms_and_keeps_feedback(
+    built_component: tuple[Path, Any],
+) -> None:
+    hass = FakeHomeAssistant()
+    control = _register_source(hass, "number.phases", "1")
+    _register_source(hass, "select.active", "2")
+
+    async def run() -> None:
+        outlet, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            active_phases="select.active",
+            phase_control=control.entity_id,
+            phase_one="1",
+            phase_three="2",
+        )
+        assert entities["active_phases"].native_value == 3
+        control.disabled = True
+        outlet.bind(types.SimpleNamespace(data={"entity_id": control.entity_id}))
+        assert not outlet.manual_armed
+        assert entities["active_phases"].native_value == 3
+        with pytest.raises(FakeHomeAssistantError):
+            await entities["phases_1"].async_press()
+        assert not hass.services.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_mapped_command_across_connected_modes(
+    built_component: tuple[Path, Any], disconnect: bool
+) -> None:
+    model = importlib.import_module("custom_components.chargeutils.lib.model")
+    hass = FakeHomeAssistant()
+    _register_source(hass, "sensor.status", "Paused")
+    _register_source(hass, "switch.enable", "off")
+
+    async def run() -> None:
+        outlet, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            connected="sensor.status",
+            connected_states="Paused, Charging",
+            charge_control="switch.enable",
+        )
+        snapshot = outlet.adapter.read().snapshot
+        command = model.Command(
+            snapshot.context,
+            1,
+            model.Action.START,
+            snapshot.observed_at + timedelta(seconds=60),
+        )
+        if disconnect:
+            hass.states.set("sensor.status", "Disconnected", fire=False)
+            loss = hass.states.require("sensor.status")
+            hass.states.set("sensor.status", "Charging", fire=False)
+            hass.bus.fire(
+                "state_changed", {"entity_id": "sensor.status", "new_state": loss}
+            )
+            assert not outlet.manual_armed
+            await entities["manual_control"].async_turn_on()
+            result = await outlet.adapter.apply(command)
+            assert result.reason is model.Reason.STALE_CONTEXT
+            assert not hass.services.calls
+        else:
+            hass.states.set("sensor.status", "Charging")
+            assert outlet.manual_armed
+            assert outlet.adapter.read().snapshot.context == command.context
+
+    asyncio.run(run())
+
+
+def test_mapped_queued_status_and_independent_meter(
+    built_component: tuple[Path, Any],
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "sensor.status", "connected")
+    _register_source(hass, "sensor.energy", "10", "kWh")
+    _register_source(hass, "number.site", "16", "A")
+    _register_source(hass, "switch.enable", "off")
+
+    async def run() -> None:
+        outlet, _ = await _control_mapping(
+            built_component[1],
+            hass,
+            connected="sensor.status",
+            connected_states="connected, charging",
+            energy="sensor.energy",
+            limit="number.site",
+            limit_scope="site",
+            charge_control="switch.enable",
+        )
+        await outlet.async_request_switch(built_component[1].Action.START)
+        first = hass.states.require("sensor.status")
+        hass.states.set("sensor.status", "charging", fire=False)
+        event = {"entity_id": "sensor.status", "new_state": first}
+        hass.bus.fire("state_changed", event)
+        assert outlet.manual_armed
+        for meter in ("sensor.energy", "number.site"):
+            hass.states.set(meter, "unavailable")
+            assert outlet.manual_armed
+            assert outlet.last_record.state == "pending"
+        hass.states.set("switch.enable", "on")
+        assert outlet.last_record.state == "confirmed"
+        event["new_state"] = FakeState("idle")
+        hass.bus.fire("state_changed", event)
+        assert not outlet.manual_armed
+        assert outlet.last_record.state == "context_changed"
+
+    asyncio.run(run())
+
+
+def test_blank_phase_values(built_component: tuple[Path, Any]) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.phases", "1")
+    outlet, _ = asyncio.run(
+        _control_mapping(
+            built_component[1],
+            hass,
+            phase_control="number.phases",
+            phase_one="",
+            phase_three="",
+        )
+    )
+    assert outlet.data.phase_setting == 1
+    assert outlet.entry.data["mapping"]["phase_values"] == ["1", "3"]
+
+
+@pytest.mark.parametrize(
+    ("entity", "attrs", "reason"),
+    [
+        ("select.phase", {"options": ["1"]}, "unsupported"),
+        ("number.phase", {"min": 1, "max": 2, "step": 1}, "out_of_range"),
+        ("number.limit", {"unit_of_measurement": "A", "step": 0}, "unsupported"),
+    ],
+)
+def test_mapped_refusal_reason(
+    built_component: tuple[Path, Any],
+    entity: str,
+    attrs: dict[str, Any],
+    reason: str,
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, entity, "1")
+    hass.states.require(entity).attributes.update(attrs)
+    clear = entity == "number.limit"
+    values = (
+        {"limit_control": entity, "control_scope": "outlet"}
+        if clear
+        else {"phase_control": entity}
+    )
+
+    async def run() -> None:
+        _, entities = await _control_mapping(built_component[1], hass, **values)
+        with pytest.raises(FakeHomeAssistantError, match=reason):
+            await entities["clear_limit" if clear else "phases_3"].async_press()
+        assert not hass.services.calls
+
+    asyncio.run(run())
+
+
+def test_legacy_invalid_phase_feedback_on_rebind(
+    built_component: tuple[Path, Any],
+) -> None:
+    hass = FakeHomeAssistant()
+    control = _register_source(hass, "number.phases", "1")
+    switch = _register_source(hass, "switch.single", "on")
+    outlet, _ = asyncio.run(
+        _control_mapping(built_component[1], hass, phase_control=control.entity_id)
+    )
+    # Recreate an entry saved when only the control labels were checked.
+    outlet.sources["active_phases"] = switch.id
+    control.disabled = True
+    hass.bus.fire("entity_registry_updated", {"entity_id": control.entity_id})
+    assert not outlet.manual_armed
+    assert outlet.data.snapshot.connected
+    assert outlet.data.active_phases is None
+    assert "phase_control" not in outlet.ids
+    assert not hass.services.calls
+
+
+@pytest.mark.parametrize("check", ["options", "runtime"])
+def test_guard_on_secondary_control_device(
+    built_component: tuple[Path, Any], check: str
+) -> None:
+    hass = FakeHomeAssistant()
+    control = _register_source(hass, "switch.charge", "on", device="secondary")
+    guard = _register_source(hass, "switch.other", "on", device="secondary")
+
+    async def run() -> None:
+        outlet, _ = await _control_mapping(
+            built_component[1], hass, charge_control=control.entity_id
+        )
+        assert outlet._resolve_guard(hass.entity_registry) == "input_boolean.manual"
+        if check == "options":
+            module = importlib.import_module(
+                "custom_components.chargeutils.config_flow"
+            )
+            options = module.ChargeutilsOptionsFlow()
+            options.config_entry = outlet.entry
+            options.hass = hass
+            await options.async_step_init()
+            result = await options.async_step_init(
+                {"manual_enabled": True, "manual_guard": guard.entity_id}
+            )
+            assert result.get("errors") == {"manual_guard": "invalid_guard"}
+        else:
+            outlet.guard_entity_id = guard.entity_id
+            outlet.guard_id = guard.id
+            registry = hass.entity_registry
+            assert outlet._resolve_guard(registry) is None
+            guard.device_id = "garage"
+            assert outlet._resolve_guard(registry) is None
+            guard.device_id = "independent"
+            assert outlet._resolve_guard(registry) == guard.entity_id
+            control.device_id = None
+            outlet.guard_entity_id = control.entity_id
+            outlet.guard_id = control.id
+            assert outlet._resolve_guard(registry) is None
+            del registry.entities[control.id]
+            assert not built_component[1].mapped_control_devices(
+                registry, outlet.sources
+            )
+
+    asyncio.run(run())
+
+
+def test_mapped_fractional_sent_watts(built_component: tuple[Path, Any]) -> None:
+    hass = FakeHomeAssistant()
+    limit = _register_source(hass, "number.amps", "8", "A", device=None)
+    hass.states.require(limit.entity_id).attributes.update(min=6, max=16, step=0.25)
+
+    async def run() -> None:
+        outlet, _ = await _control_mapping(
+            built_component[1],
+            hass,
+            limit_control=limit.entity_id,
+            control_scope="outlet",
+            phases="1",
+            voltage=230,
+        )
+        result = await outlet.async_request_power(1438)
+        assert result.sent_ma == 6250
+        assert result.sent_watts == 1438
+        assert hass.services.calls[-1][2]["value"] == 6.25
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("unit", "step", "key", "minimum"),
+    [
+        ("W", 100, "power_limit_request_kw", 0.1),
+        ("A", 0.5, "current_limit_request", 0.5),
+        ("A", 0.5, "power_limit_request_kw", 0.115),
+    ],
+)
+def test_mapped_positive_minimum(
+    built_component: tuple[Path, Any], unit: str, step: float, key: str, minimum: float
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.setting", "10", unit)
+    hass.states.require("number.setting").attributes.update(
+        min=0, max=7600 if unit == "W" else 16, step=step
+    )
+    _, entities = asyncio.run(
+        _control_mapping(
+            built_component[1],
+            hass,
+            limit_control="number.setting",
+            control_scope="outlet",
+            phases="1",
+            voltage=230,
+        )
+    )
+    number = entities[key]
+    assert number.native_min_value == minimum
+    asyncio.run(number.async_set_native_value(minimum))
+    assert hass.services.calls[-1][2]["value"] == step
+
+
+@pytest.mark.parametrize(
+    ("setting", "expected"), [("6.25", 1.438), ("16.249", 3.737), ("16.25", 3.737)]
+)
+def test_mapped_fractional_endpoints(
+    built_component: tuple[Path, Any], setting: str, expected: float
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.setting", setting, "A")
+    hass.states.require("number.setting").attributes.update(
+        min=6.25, max=16.25, step=0.001
+    )
+    _, entities = asyncio.run(
+        _control_mapping(
+            built_component[1],
+            hass,
+            limit_control="number.setting",
+            control_scope="outlet",
+            phases="1",
+            voltage=230,
+        )
+    )
+    power = entities["power_limit_request_kw"]
+    assert power.native_value == expected
+    assert power.native_min_value <= expected <= power.native_max_value
+
+
+@pytest.mark.parametrize(("low", "high", "step"), [(0, 10, 16), (0.001, 0.002, 0.001)])
+def test_mapped_empty_interval(
+    built_component: tuple[Path, Any], low: float, high: float, step: float
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.setting", "10", "A")
+    hass.states.require("number.setting").attributes.update(min=0, max=16, step=1)
+
+    async def run() -> None:
+        _, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            limit_control="number.setting",
+            control_scope="outlet",
+            phases="1",
+            voltage=230,
+        )
+        current = entities["current_limit_request"]
+        power = entities["power_limit_request_kw"]
+        assert current.available and power.available
+        hass.states.set(
+            "number.setting",
+            str(high),
+            {"unit_of_measurement": "A", "min": low, "max": high, "step": step},
+        )
+        assert current.available == (low > 0)
+        assert current.native_min_value <= current.native_max_value
+        assert not power.available and power.native_value is None
+
+    asyncio.run(run())
+
+
+def _capture_timers(
+    component: Any, monkeypatch: pytest.MonkeyPatch
+) -> dict[Callable[[datetime], None], float]:
+    timers: dict[Callable[[datetime], None], float] = {}
+
+    def schedule(
+        hass: Any, delay: float, callback: Callable[[datetime], None]
+    ) -> Callable[[], None]:
+        timers[callback] = delay
+
+        def cancel() -> None:
+            timers.pop(callback, None)
+
+        return cancel
+
+    monkeypatch.setattr(component, "async_call_later", schedule)
+    return timers
+
+
+def test_same_phase_report_restores_kw_without_window(
+    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.phase_count", "1")
+    _register_source(hass, "sensor.phases", "1")
+    _register_source(hass, "number.current_set", "10", "A")
+    hass.states.require("number.current_set").attributes.update(min=6, max=32, step=1)
+    component = built_component[1]
+    timers = _capture_timers(component, monkeypatch)
+    outlet, entities = asyncio.run(
+        _control_mapping(
+            component,
+            hass,
+            limit_control="number.current_set",
+            control_scope="outlet",
+            active_phases="sensor.phases",
+            phase_control="number.phase_count",
+            voltage=240,
+        )
+    )
+    now = datetime.now(UTC)
+    outlet._clock = lambda: now
+    power = entities["power_limit_request_kw"]
+    assert power.available and power.native_value == 2.4
+    hass.states.set("number.phase_count", "3", last_changed=now)
+    assert outlet._window is None
+    for _ in range(2):
+        assert power.available and power.native_value is None
+        assert (power.native_min_value, power.native_max_value, power.native_step) == (
+            1.44,
+            7.68,
+            0.24,
+        )
+        assert timers.pop(outlet._expire_sources) == 1
+        now += timedelta(seconds=1)
+        outlet._expire_sources(now)
+
+    # Same value, no state_changed event.
+    hass.states.require("sensor.phases").last_updated = now
+    assert power.available and power.native_value is None
+    assert timers.pop(outlet._expire_sources) == 1
+    now += timedelta(seconds=1)
+    outlet._expire_sources(now)
+    assert power.available and power.native_value == 2.4
+    assert timers[outlet._expire_sources] > 1
+
+    hass.states.set("number.phase_count", "1", last_changed=now)
+    assert timers[outlet._expire_sources] == 1
+    outlet.close()
+    assert not timers
+
+
+def test_mapped_same_report_during_slow_call(
+    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.setting", "4000", "W")
+    hass.states.require("number.setting").attributes.update(
+        min=1000, max=7600, step=100
+    )
+    component = built_component[1]
+    timers = _capture_timers(component, monkeypatch)
+    outlet, _ = asyncio.run(
+        _control_mapping(
+            component, hass, limit_control="number.setting", control_scope="outlet"
+        )
+    )
+    now = datetime.now(UTC)
+    outlet._clock = lambda: now
+    assert timers[outlet._expire_sources] > 1
+
+    async def slow_call(*args: Any, **kwargs: Any) -> None:
+        nonlocal now
+        now += timedelta(seconds=1)
+        hass.states.require("number.setting").last_updated = now
+        if timers[outlet._expire_sources] <= 1:
+            outlet._expire_sources(now)
+        now = outlet.last_record.deadline + timedelta(seconds=1)
+        outlet._expire_sources(now)
+        assert timers[outlet._expire_sources] > 1
+
+    monkeypatch.setattr(hass.services, "async_call", slow_call)
+    assert asyncio.run(outlet.async_request_power(4000)).state == "confirmed"
+    hass.states.set("number.setting", "unavailable")
+    hass.states.set("binary_sensor.connected", "unavailable")
+    assert outlet._expire_sources not in timers

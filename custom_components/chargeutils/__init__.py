@@ -21,15 +21,24 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 from .lib.home_assistant import (
+    REPORT_POLL_SECONDS,
+    EntityAdapter,
     Handoff,
     MatterAdapter,
     OcppAdapter,
+    PhaseBarrier,
     ProfileType,
     SessionWatts,
     first_limit_pending,
 )
-from .lib.model import Action, Target
-from .lib.sources import SOURCES, matches
+from .lib.model import Action, Reason, Target
+from .lib.sources import (
+    DEFAULT_PHASE_VALUES,
+    ENTITY_CONTROLS,
+    SOURCES,
+    matches,
+    phase_errors,
+)
 from .lib.verify import (
     ObservationWindow,
     PowerEvidence,
@@ -55,6 +64,25 @@ def valid_guard_entity(entity_id: object) -> bool:
     return isinstance(entity_id, str) and bool(_GUARD_RE.fullmatch(entity_id))
 
 
+def mapped_control_devices(registry, sources) -> set[str]:
+    return {
+        item.device_id
+        for role, uid in sources.items()
+        if role in ENTITY_CONTROLS
+        and (item := registry.async_get(uid)) is not None
+        and item.device_id is not None
+    }
+
+
+def valid_mapping(item: er.RegistryEntry | None, role: str) -> bool:
+    return bool(
+        item
+        and not item.disabled
+        and item.platform != DOMAIN
+        and item.domain in SOURCES["entities"].domains[role]
+    )
+
+
 def _utcnow() -> datetime:
     return datetime.now(UTC)
 
@@ -72,6 +100,7 @@ class RequestRecord:
     requested_watts: int | None = None
     sent_watts: int | None = None
     requested_ma: int | None = None
+    sent_ma: int | None = None
     offered_limit_ma: int | None = None
     offered_limit_w: int | None = None
     measured_power_w: int | None = None
@@ -94,9 +123,15 @@ class RequestRecord:
             "protocol_acceptance": self.protocol_acceptance.value,
             "verdict": self.verdict.value if self.verdict is not None else None,
             "reason": self.reason,
+            **(
+                {"trace": [{"step": "refusal", "detail": self.reason}]}
+                if self.ha_reply is Handoff.NOT_SENT
+                else {}
+            ),
             "requested_watts": self.requested_watts,
             "sent_watts": self.sent_watts,
             "requested_ma": self.requested_ma,
+            **({"sent_ma": self.sent_ma} if self.sent_ma is not None else {}),
             "offered_limit_ma": self.offered_limit_ma,
             "offered_limit_w": self.offered_limit_w,
             "measured_power_w": self.measured_power_w,
@@ -112,6 +147,12 @@ class RequestRecord:
 def require_sent(record: RequestRecord) -> None:
     """Fail the caller's action unless Home Assistant completed the command."""
     if record.ha_reply is Handoff.NOT_SENT:
+        if record.reason == Reason.PHASE_COUNT_UNCONFIRMED:
+            raise HomeAssistantError(
+                f"Request not sent: {record.reason}. The phase count has not been "
+                "confirmed since the last phase change. Retry after the next phase "
+                "report or request amps."
+            )
         raise HomeAssistantError(f"Request not sent: {record.reason}")
     if record.ha_reply is Handoff.UNKNOWN:
         raise HomeAssistantError(
@@ -147,7 +188,10 @@ class Outlet(DataUpdateCoordinator):
         self.entry = entry
         self.spec = SOURCES[entry.data["backend"]]
         self.sources = dict(entry.data["sources"])
+        self.mapped = entry.data["backend"] == "entities"
         opts = entry.options or {}
+        if self.mapped and ENTITY_CONTROLS.keys().isdisjoint(self.sources):
+            opts = {}
         self.preparing_connected = opts.get("preparing_connected") is True
         guard = opts.get("manual_guard")
         self.manual_configured = opts.get(
@@ -159,6 +203,12 @@ class Outlet(DataUpdateCoordinator):
         self.control_sources: dict[str, str] = (
             dict(raw_ctrl) if isinstance(raw_ctrl, dict) else {}
         )
+        if self.mapped:
+            self.control_sources = {
+                role: uid
+                for role, uid in self.sources.items()
+                if role in ENTITY_CONTROLS and self.manual_configured
+            }
         raw_phases = opts.get("phases") if self.manual_configured else None
         self.phases: int | None = (
             raw_phases if type(raw_phases) is int and raw_phases in (1, 3) else None
@@ -197,11 +247,12 @@ class Outlet(DataUpdateCoordinator):
         self._clock = clock
         self._verify_timeout = verify_timeout
         self.ids: dict[str, str] = {}
-        self.adapter: OcppAdapter | MatterAdapter | None = None
+        self.adapter: OcppAdapter | MatterAdapter | EntityAdapter | None = None
         self.unsubscribe = None
         self.last_record: RequestRecord | None = None
         self._last_dispatch = None
         self._active_handoff: Handoff | None = None
+        self._cancel_refresh = None
         self._cancel_expiry = None
         self._window: ObservationWindow | None = None
         self._tagged_address = None
@@ -327,12 +378,34 @@ class Outlet(DataUpdateCoordinator):
             or item.disabled
             or item.id != self.guard_id
             or item.platform == DOMAIN
+            or (
+                self.mapped
+                and (
+                    item.id in self.sources.values()
+                    or item.device_id in mapped_control_devices(registry, self.sources)
+                )
+            )
             or item.device_id == self.entry.data["device"]
         ):
             return None
         return self.guard_entity_id
 
+    @property
+    def phase_values(self):
+        mapping = self.entry.data["mapping"]
+        return tuple(mapping.get("phase_values", DEFAULT_PHASE_VALUES))
+
     def _resolve_sources(self, registry, primary):
+        if self.mapped:
+            ids = {
+                role: item.entity_id
+                for role, uid in self.sources.items()
+                if valid_mapping(item := registry.async_get(uid), role)
+            }
+            # Older entries could have incompatible feedback and control labels.
+            for role in phase_errors(ids, self.phase_values):
+                del ids[role]
+            return ids
         anchor = registry.async_get(self.sources[primary])
         ids = {}
         watched = self.all_sources
@@ -385,7 +458,31 @@ class Outlet(DataUpdateCoordinator):
         allow = (
             self.manual_armed and self.manual_configured and effective_guard is not None
         )
-        if primary in ids and self.spec.required <= ids.keys():
+        if self.mapped:
+            mapping = self.entry.data["mapping"]
+            # A reload replaces the Outlet too. Keep only the barrier across unload.
+            barriers = self.hass.data.setdefault(DOMAIN, {})
+            self.adapter = EntityAdapter(
+                self.hass.states,
+                target,
+                ids,
+                connected_states=frozenset(mapping["connected_states"]),
+                charging_states=frozenset(mapping["charging_states"]),
+                inverted=mapping["inverted"],
+                limit_unit=mapping["limit_unit"],
+                limit_scope=mapping["limit_scope"],
+                phases=mapping["phases"],
+                voltage=mapping["voltage"],
+                control_scope=mapping.get("control_scope"),
+                phase_values=self.phase_values,
+                phase_barrier=barriers.setdefault(self.entry.entry_id, PhaseBarrier()),
+                max_age=mapping.get("max_age"),
+                services=self.hass.services if self.manual_configured else None,
+                manual_guard=effective_guard,
+                allow_manual=allow,
+                clock=lambda: self._clock(),
+            )
+        elif primary in ids and self.spec.required <= ids.keys():
             if primary == "status":
                 self.adapter = OcppAdapter(
                     self.hass,
@@ -422,7 +519,7 @@ class Outlet(DataUpdateCoordinator):
                     clock=lambda: self._clock(),
                     **ids,
                 )
-        tracked = list(ids.values())
+        tracked = list(dict.fromkeys(ids.values()))
         if effective_guard and effective_guard not in tracked:
             tracked.append(effective_guard)
         if tracked:
@@ -446,16 +543,19 @@ class Outlet(DataUpdateCoordinator):
             self.adapter.set_manual(False)
         self.manual_armed = bool(armed) and guard is not None
         self._armed_since = guard.last_changed if self.manual_armed else None
-        if isinstance(self.adapter, (OcppAdapter, MatterAdapter)):
+        if self.adapter is not None:
             self.adapter.set_manual(self.manual_armed)
         self.async_set_updated_data(self.data)
 
     @callback
     def close(self):
+        if self._cancel_refresh:
+            self._cancel_refresh()
+            self._cancel_refresh = None
         self._invalidate_window()
         self.manual_armed = False
         self._armed_since = None
-        if isinstance(self.adapter, (OcppAdapter, MatterAdapter)):
+        if self.adapter is not None:
             self.adapter.set_manual(False)
         self.adapter = None
         if self.unsubscribe:
@@ -546,6 +646,18 @@ class Outlet(DataUpdateCoordinator):
                 or bool(reported.attributes.get("restored"))
             )
         current = self.hass.states.get(source)
+        if self.mapped:
+            if source == self.ids.get("connected"):
+                lost = self.adapter.connection_lost
+                if lost(reported) or lost(current):
+                    self.adapter.observe_disconnect()
+                    return True
+                return False
+            return source in (self.ids.get(role) for role in ENTITY_CONTROLS) and (
+                reported is None
+                or reported.state in ("unknown", "unavailable")
+                or reported.attributes.get("restored")
+            )
         if source == self.ids.get("charge_control"):
             for key in ("old_state", "new_state"):
                 if state := event.data.get(key):
@@ -620,6 +732,8 @@ class Outlet(DataUpdateCoordinator):
             self.set_manual_armed(False)
         reading = self.adapter.read() if self.adapter else None
         if reading is not None:
+            if self.mapped:
+                self._schedule_source_refresh(reading.refresh_at)
             self._remember_sources()
             if self._window is not None and not self._expired:
                 self._window.observe(
@@ -629,6 +743,24 @@ class Outlet(DataUpdateCoordinator):
                 )
                 self._evaluate(self._clock())
         self.async_set_updated_data(reading)
+
+    def _schedule_source_refresh(self, refresh_at):
+        if self._cancel_refresh:
+            self._cancel_refresh()
+            self._cancel_refresh = None
+        if refresh_at:
+            delay = (refresh_at - self._clock()).total_seconds()
+            # Identical reports advance last_reported without a state change.
+            if self._window and not self._expired:
+                delay = min(delay, REPORT_POLL_SECONDS)
+            self._cancel_refresh = async_call_later(
+                self.hass, max(0.01, delay), self._expire_sources
+            )
+
+    @callback
+    def _expire_sources(self, _now):
+        self._cancel_refresh = None
+        self.refresh_states()
 
     def arm(self) -> None:
         """Arm for the user, or say why manual control stays off."""
@@ -645,6 +777,7 @@ class Outlet(DataUpdateCoordinator):
         action: Action | None = None,
         ceiling_w: int | None = None,
         milliamps: int | None = None,
+        refusal: Reason | None = None,
     ) -> str:
         if not self.manual_configured or self.adapter is None:
             return "not_configured"
@@ -656,6 +789,15 @@ class Outlet(DataUpdateCoordinator):
             return "manual_disabled"
         if reading is None:
             return "unavailable"
+        if self.mapped:
+            if (
+                refusal is Reason.UNSUPPORTED
+                and ceiling_w is not None
+                and reading.adjustable_current
+                and not reading.watts_per_amp
+            ):
+                return "unknown_phases"
+            return refusal.value if refusal else "not_sent"
         if action is not None:
             if action not in reading.snapshot.capabilities.actions:
                 return "unsupported"
@@ -685,6 +827,9 @@ class Outlet(DataUpdateCoordinator):
     async def async_request_switch(self, action: Action) -> RequestRecord:
         return await self._request(action.value, action=action)
 
+    async def async_request_phases(self, phases: int) -> RequestRecord:
+        return await self._request(f"phases_{phases}", phases=phases)
+
     async def async_request_power(self, ceiling_w: int) -> RequestRecord:
         return await self._request("power", ceiling_w=ceiling_w)
 
@@ -697,6 +842,7 @@ class Outlet(DataUpdateCoordinator):
         *,
         id_tag=None,
         valid_target=None,
+        phases: int | None = None,
         action: Action | None = None,
         ceiling_w: int | None = None,
         milliamps: int | None = None,
@@ -712,7 +858,7 @@ class Outlet(DataUpdateCoordinator):
         window = None
         dispatched = None
 
-        def on_send(before, watts, sent_at):
+        def on_send(before, native_limit, sent_at):
             nonlocal window, dispatched
             # A new transaction can precede its HA state callback while queued.
             self._remember_sources()
@@ -730,33 +876,43 @@ class Outlet(DataUpdateCoordinator):
                 self.set_manual_armed(False)
                 return
             self._stop_observing()
-            request = Request(
-                context=before.snapshot.context,
-                sent_at=sent_at,
-                deadline=sent_at + self._verify_timeout,
-                action=action,
-                milliamps=requested_ma,
-                watts=watts,
-                prior_session_ids=frozenset(self._seen_sessions)
-                if action is Action.START
-                else frozenset(),
-                charger_generation=before.charger_generation,
-                baseline=sample_from_reading(before, for_action=action is not None),
-            )
+            deadline = sent_at + self._verify_timeout
+            if self.mapped:
+                request = Request.for_entity(
+                    before, sent_at, deadline, native_limit, action, phases
+                )
+            else:
+                request = Request(
+                    context=before.snapshot.context,
+                    sent_at=sent_at,
+                    deadline=deadline,
+                    action=action,
+                    milliamps=requested_ma,
+                    watts=native_limit,
+                    prior_session_ids=frozenset(self._seen_sessions)
+                    if action is Action.START
+                    else frozenset(),
+                    charger_generation=before.charger_generation,
+                    baseline=sample_from_reading(before, for_action=action is not None),
+                )
+            operation = request.action
             window = self._window = ObservationWindow(request)
+            if self.mapped:
+                self._schedule_source_refresh(before.refresh_at)
             if id_tag is not None:
                 self._tagged_address = adapter._start_address()
             dispatched = self._last_dispatch = self.last_record = RequestRecord(
                 kind=kind,
-                operation=adapter.snapshot_type.operation_for(action).value
-                if action is not None
+                operation=adapter.snapshot_type.operation_for(operation).value
+                if operation is not None
                 else None,
                 ha_reply=Handoff.UNKNOWN,
                 protocol_acceptance=ProtocolStatus.NOT_OBSERVED,
                 verdict=Verdict.UNKNOWN,
                 requested_watts=requested_w,
                 requested_ma=requested_ma,
-                sent_watts=watts,
+                sent_watts=request.watts or request.converted_w,
+                sent_ma=request.milliamps if self.mapped else None,
                 sent_at=sent_at,
                 deadline=request.deadline,
             )
@@ -773,13 +929,24 @@ class Outlet(DataUpdateCoordinator):
             )
 
         handoff = Handoff.NOT_SENT
+        refusal = None
+
+        def on_refusal(reason):
+            nonlocal refusal
+            refusal = reason
+
         if (
             adapter
             and reading
             and self.manual_armed
             and not (action is not Action.STOP and self._history_full)
             and adapter.yielding()
-            and (ceiling_w is None or self.profile_type is ProfileType.WATTS)
+            and (self.mapped or phases is None)
+            and (
+                self.mapped
+                or ceiling_w is None
+                or self.profile_type is ProfileType.WATTS
+            )
         ):
             try:
                 handoff = await adapter.dispatch(
@@ -789,6 +956,11 @@ class Outlet(DataUpdateCoordinator):
                     ceiling_w=ceiling_w,
                     id_tag=id_tag,
                     on_send=on_send,
+                    **(
+                        {"phases": phases, "on_refusal": on_refusal}
+                        if self.mapped
+                        else {}
+                    ),
                 )
             except asyncio.CancelledError:
                 if window is not None and self._window is window:
@@ -796,6 +968,7 @@ class Outlet(DataUpdateCoordinator):
                     self.async_set_updated_data(self.data)
                 raise
         if handoff is Handoff.NOT_SENT:
+            latest = adapter.read() if adapter else None
             record = RequestRecord(
                 kind=kind,
                 ha_reply=handoff,
@@ -804,7 +977,8 @@ class Outlet(DataUpdateCoordinator):
                 requested_watts=requested_w,
                 requested_ma=requested_ma,
                 reason=self._refusal_reason(
-                    reading=adapter.read() if adapter else None,
+                    reading=latest,
+                    refusal=refusal,
                     action=action,
                     ceiling_w=ceiling_w,
                     milliamps=milliamps,
@@ -840,6 +1014,8 @@ class Outlet(DataUpdateCoordinator):
                 self.async_set_updated_data(self.data)
             return result
         self._active_handoff = handoff
+        if self.mapped:
+            self.refresh_states()
         result = self.evaluate_last_request()
         assert result is not None
         return result
@@ -865,6 +1041,9 @@ class OutletEntity(CoordinatorEntity):
     def available(self):
         if self.coordinator.data is None:
             return False
+        if self.coordinator.mapped:
+            # Missing inputs are unknown independently of the other roles.
+            return True
         for role in {
             self.role,
             self.coordinator.spec.primary,
@@ -924,5 +1103,6 @@ async def async_unload_entry(hass, entry):
 
 
 async def async_remove_entry(hass, entry):
+    hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     if entry.data["backend"] == "ocpp":
         await _history_store(hass, entry).async_remove()
