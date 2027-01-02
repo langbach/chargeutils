@@ -531,10 +531,7 @@ class ObservationWindow:
             ha_reply is Handoff.UNKNOWN or protocol_acceptance is ProtocolStatus.UNKNOWN
         ):
             verdict = Verdict.UNKNOWN
-        elif (
-            protocol_acceptance is ProtocolStatus.REJECTED
-            or ha_reply is Handoff.REJECTED
-        ):
+        elif protocol_acceptance is ProtocolStatus.REJECTED:
             verdict = Verdict.NOT_CONFIRMED
         elif self._matched and self._limit_time <= now:
             verdict = Verdict.CONFIRMED

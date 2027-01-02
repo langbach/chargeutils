@@ -3301,7 +3301,9 @@ def test_mapped_switch_directions(
     asyncio.run(run())
 
 
-def test_mapped_nrgkick_control(built_component: tuple[Path, Any]) -> None:
+def test_mapped_nrgkick_control(
+    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Shaped after NRGkick. Only a fresh current setting confirms the limit."""
     hass = FakeHomeAssistant()
     _register_source(hass, "switch.charging_enabled", "off")
@@ -3352,10 +3354,21 @@ def test_mapped_nrgkick_control(built_component: tuple[Path, Any]) -> None:
         assert entities["active_phases"].native_value == 1
         await entities["start_charging"].async_press()
         assert hass.services.calls[-1][2] == {"entity_id": "switch.charging_enabled"}
-        hass.services.fail = True
-        with pytest.raises(FakeHomeAssistantError, match="rejected"):
+
+        async def change_then_timeout(
+            domain: str, service: str, data: dict[str, Any], *, blocking: bool
+        ) -> None:
+            await original_call(domain, service, data, blocking=blocking)
+            hass.states.set(data["entity_id"], str(data["value"]), attrs)
+            raise TimeoutError
+
+        original_call = hass.services.async_call
+        monkeypatch.setattr(hass.services, "async_call", change_then_timeout)
+        with pytest.raises(FakeHomeAssistantError, match="unknown outcome"):
             await entities["clear_limit"].async_press()
-        assert outlet.last_record.ha_reply == "rejected"
+        assert float(hass.states.require("number.current_set").state) == 16
+        assert outlet.last_record.ha_reply == "unknown"
+        assert outlet.last_record.state == "unknown"
 
     asyncio.run(run())
 

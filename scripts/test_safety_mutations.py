@@ -124,7 +124,7 @@ FAULTS = {
         ("stale phase count", "base.epoch, active_phases=active", "base.epoch"),
         (
             "lost refusal",
-            "if reason is not None and on_refusal is not None:",
+            "if result.reason is not None and on_refusal is not None:",
             "if False:",
         ),
         ("false acceptance", "verdict is Verdict.CONFIRMED", "True"),

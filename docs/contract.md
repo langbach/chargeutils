@@ -86,8 +86,8 @@ meter sample with the sent ceiling when it has a fresh source timestamp.
   count to a number, a select option or the on/off state of a switch. When
   both roles share the entity the mapping also decodes its state.
   A separate switch or select uses the same labels. A separate numeric
-  sensor or number reports the count directly. An unmapped mode such as
-  automatic gives no count. A budget never switches phases.
+  sensor or number reports 1, 2 or 3 active phases directly. An unmapped
+  mode such as automatic gives no count. A budget never switches phases.
 
 The control number supplies its own unit (A or W), min, max and step.
 `EntityCapabilities.current` uses mA and `.power` uses whole W. The reading
@@ -116,16 +116,18 @@ is the HA service call. HA cannot enforce a revision at the charger, so
 `guarded_send` stays false for automatic budget proposals.
 
 An unmapped action returns `not_sent` with `unsupported`. A changed context
-returns `stale_context`. A raised service call returns `rejected`. A completed
-call returns `accepted` only if a newer report from the actual control
-entity shows the sent value in the same context before expiry. Otherwise
-`apply` returns `unknown`. For manual requests, `Handoff.HA_COMPLETED`
-describes only the service call. Both paths use the same observation
-window. The mapped context includes the active phase count. Only an
-explicit phase request may change that count during confirmation. A
-display-only meter dropping out leaves the connection intact. HA can
-confirm a later report and records power evidence separately. A setting cannot
-establish actual charging or sustained enforcement.
+returns `stale_context`. If the service call raises, the entity may already
+have applied the change. Both the handoff and the verification verdict
+remain `unknown`, even with matching feedback. The adapter does not retry.
+After a completed call, `apply` returns `accepted` only if a newer report
+from the control entity shows the sent value in the same context before
+expiry. Otherwise `apply` returns `unknown`. For manual requests,
+`Handoff.HA_COMPLETED` describes only the service call. Both paths use the
+same observation window. The mapped context includes the active phase
+count. Only an explicit phase request may change that count during
+confirmation. A display-only meter dropping out leaves the connection
+intact. HA can confirm a later report and records power evidence separately.
+A setting cannot establish actual charging or sustained enforcement.
 
 ## Decisions and dispatch
 

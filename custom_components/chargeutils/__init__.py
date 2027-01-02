@@ -131,8 +131,6 @@ def require_sent(record: RequestRecord) -> None:
     """Fail the caller's action unless Home Assistant completed the command."""
     if record.ha_reply is Handoff.NOT_SENT:
         raise HomeAssistantError(f"Request not sent: {record.reason}")
-    if record.ha_reply is Handoff.REJECTED:
-        raise HomeAssistantError("The mapped entity rejected the request.")
     if record.ha_reply is Handoff.UNKNOWN:
         raise HomeAssistantError(
             "Request sent with an unknown outcome. Check the outlet before retrying."

@@ -399,7 +399,6 @@ def _invalid_purpose(state: State | None, *, required: bool = False) -> bool:
 
 
 class Handoff(StrEnum):
-    REJECTED = "rejected"
     NOT_SENT = "not_sent"
     HA_COMPLETED = "ha_completed"
     UNKNOWN = "unknown"
@@ -1254,6 +1253,20 @@ class _Write:
     profile: ProfileType | None = None
 
 
+@dataclass(frozen=True)
+class _SendResult:
+    """HA completion and observed acceptance are independent evidence."""
+
+    handoff: Handoff
+    outcome: Outcome
+    sent_at: datetime | None = None
+    reason: Reason | None = None
+
+    @classmethod
+    def not_sent(cls, reason: Reason) -> _SendResult:
+        return cls(Handoff.NOT_SENT, Outcome.NOT_SENT, reason=reason)
+
+
 class EntityAdapter(Adapter):
     """Explicit outlet roles. Only a separate, armed service binding can write."""
 
@@ -1398,7 +1411,7 @@ class EntityAdapter(Adapter):
                     return count
             return None
         measured = _scaled(state.state, 1)
-        return measured if measured in (1, 3) else None
+        return measured if measured in (1, 2, 3) else None
 
     def _factor(self, phases: int | None) -> int | None:
         if (
@@ -1644,46 +1657,53 @@ class EntityAdapter(Adapter):
         *,
         command: Command | None = None,
         on_send: Callable[[Reading, int | None, datetime], None] | None = None,
-    ) -> tuple[Outcome, datetime | None, Reason | None]:
+    ) -> _SendResult:
         initial = self._plan(self.read(), context, action, ma, watts, phases)
         if isinstance(initial, Reason):
-            return Outcome.NOT_SENT, None, initial
+            return _SendResult.not_sent(initial)
         permission = self._permission()
         services = self._hass.services
         if permission is None or services is None:
-            return Outcome.NOT_SENT, None, Reason.UNGUARDED
+            return _SendResult.not_sent(Reason.UNGUARDED)
         stream = Action.START if action in (Action.START, Action.STOP) else Action.LIMIT
         if command:
             if self._clock() >= command.expires_at:
-                return Outcome.NOT_SENT, None, Reason.EXPIRED
+                return _SendResult.not_sent(Reason.EXPIRED)
             if command.revision <= self._revisions.get(stream, 0):
-                return Outcome.NOT_SENT, None, Reason.SUPERSEDED
+                return _SendResult.not_sent(Reason.SUPERSEDED)
             self._revisions[stream] = command.revision
         async with self._lock:
             before = self.read()
             plan = self._plan(before, context, action, ma, watts, phases)
             if plan != initial:
-                return Outcome.NOT_SENT, None, Reason.STALE_CONTEXT
+                return _SendResult.not_sent(Reason.STALE_CONTEXT)
             if permission != self._permission():
-                return Outcome.NOT_SENT, None, Reason.UNGUARDED
+                return _SendResult.not_sent(Reason.UNGUARDED)
             if command and self._revisions.get(stream) != command.revision:
-                return Outcome.NOT_SENT, None, Reason.SUPERSEDED
+                return _SendResult.not_sent(Reason.SUPERSEDED)
             sent = self._clock()
             if on_send:
                 on_send(before, initial.expected, sent)
                 if permission != self._permission():
-                    return Outcome.NOT_SENT, None, Reason.UNGUARDED
+                    return _SendResult.not_sent(Reason.UNGUARDED)
                 final = self._plan(self.read(), context, action, ma, watts, phases)
                 if final != initial:
-                    return Outcome.NOT_SENT, None, Reason.STALE_CONTEXT
+                    return _SendResult.not_sent(Reason.STALE_CONTEXT)
             if command and sent >= command.expires_at:
-                return Outcome.NOT_SENT, None, Reason.EXPIRED
+                return _SendResult.not_sent(Reason.EXPIRED)
             try:
                 await services.async_call(
                     initial.domain, initial.service, initial.data, blocking=True
                 )
-            except Exception:
-                return Outcome.REJECTED, sent, None
+            except Exception as err:
+                # The entity may already have applied the change. Never retry.
+                _LOGGER.warning(
+                    "%s.%s failed with an unknown outcome: %s",
+                    initial.domain,
+                    initial.service,
+                    type(err).__name__,
+                )
+                return _SendResult(Handoff.UNKNOWN, Outcome.UNKNOWN, sent)
             if command is not None:
                 # The component keeps observing after dispatch. apply() has only
                 # the immediate observation, judged by the very same window.
@@ -1705,14 +1725,14 @@ class EntityAdapter(Adapter):
                 now = self._clock()
                 verdict = window.assess(now=now).verdict
                 if now < command.expires_at and verdict is Verdict.CONFIRMED:
-                    return Outcome.ACCEPTED, sent, None
-            return Outcome.UNKNOWN, sent, None
+                    return _SendResult(Handoff.HA_COMPLETED, Outcome.ACCEPTED, sent)
+            return _SendResult(Handoff.HA_COMPLETED, Outcome.UNKNOWN, sent)
 
     async def apply(self, command: Command) -> Result:
-        outcome, sent, reason = await self._send(
+        result = await self._send(
             command.context, command.action, None, command.watts, None, command=command
         )
-        return Result(command, outcome, sent, reason)
+        return Result(command, result.outcome, result.sent_at, result.reason)
 
     def resolve_power_limit(
         self, ceiling_w: int, reading: Reading | None = None
@@ -1766,18 +1786,12 @@ class EntityAdapter(Adapter):
             )
         ):
             return Handoff.NOT_SENT
-        outcome, _, reason = await self._send(
+        result = await self._send(
             context, action, ma, ceiling_w, phases, on_send=on_send
         )
-        if reason is not None and on_refusal is not None:
-            on_refusal(reason)
-        # A completed HA call can still await feedback in the observation window.
-        return {
-            Outcome.NOT_SENT: Handoff.NOT_SENT,
-            Outcome.REJECTED: Handoff.REJECTED,
-            Outcome.ACCEPTED: Handoff.HA_COMPLETED,
-            Outcome.UNKNOWN: Handoff.HA_COMPLETED,
-        }[outcome]
+        if result.reason is not None and on_refusal is not None:
+            on_refusal(result.reason)
+        return result.handoff
 
 
 def _ocpp_session_meta(

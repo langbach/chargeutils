@@ -277,16 +277,27 @@ def test_only_post_send_target_confirms() -> None:
     start = rig.calls[-1]
     assert start == ("switch", "turn_off", {"entity_id": SWITCH})
 
-    def reject() -> None:
-        raise RuntimeError
 
-    rig.feedback = reject
-    result = apply(adapter, command(adapter, Action.STOP, revision=3))
-    assert result.outcome is Outcome.REJECTED
+def test_timeout_after_change_is_unknown(caplog: pytest.LogCaptureFixture) -> None:
+    rig = Rig()
+    adapter = rig.adapter()
+    rig.report(SWITCH, "off")
+
+    def change_then_timeout() -> None:
+        rig.report(SWITCH, "on")
+        raise TimeoutError("private service details")
+
+    rig.feedback = change_then_timeout
+    result = apply(adapter, command(adapter, Action.STOP))
+    assert result.outcome is Outcome.UNKNOWN and result.sent_at == NOW
+    assert adapter.read().snapshot.enabled is False
     assert rig.calls[-1][1] == "turn_on"
     op = Operation.DISABLE_CHARGING
     request = adapter.request_operation(result.command.context, op)
-    assert asyncio.run(request) is Handoff.REJECTED
+    assert asyncio.run(request) is Handoff.UNKNOWN
+    assert len(rig.calls) == 2
+    assert "TimeoutError" in caplog.text
+    assert "private service details" not in caplog.text
 
 
 def test_max_age_per_role_and_report_precedence() -> None:
@@ -527,6 +538,13 @@ def test_separate_phase_feedback_and_expiry() -> None:
     rig.now += timedelta(seconds=2)
     assert adapter.read().active_phases is None
     assert adapter.resolve_power_limit(1620) is None
+    rig.report("sensor.phases", "2")
+    assert adapter.read().active_phases == 2
+    assert adapter.resolve_power_limit(3240) == 3240
+    assert (
+        asyncio.run(adapter.request_phases(adapter.read().snapshot.context, 2))
+        is Handoff.NOT_SENT
+    )
     rig.report("sensor.phases", "3")
     assert adapter.read().active_phases == 3
     assert adapter.resolve_power_limit(1620) is None
