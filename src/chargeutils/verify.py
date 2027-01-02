@@ -81,6 +81,7 @@ class Sample:
     connection_epoch: str | None = None
     phase_setting: int | None = None
     phase_updated_at: datetime | None = None
+    phase_count_unconfirmed: bool = False
 
     def __post_init__(self) -> None:
         for stamp in (
@@ -125,6 +126,7 @@ def sample_from_reading(reading: Reading, *, for_action: bool = False) -> Sample
             power_source_at=reading.power_source_at,
             phase_setting=reading.phase_setting,
             phase_updated_at=reading.phase_updated_at,
+            phase_count_unconfirmed=reading.phase_count_unconfirmed,
         )
     watts = reading.profile_type is ProfileType.WATTS
     return Sample(
@@ -300,6 +302,11 @@ class ObservationWindow:
     def __init__(self, request: Request, pre: Sequence[Sample] = ()) -> None:
         self.request = request
         self.context: Context | None = request.context
+        self._active_phases = (
+            request.context.active_phases
+            if isinstance(request.context, EntityContext)
+            else None
+        )
         self._generation = request.charger_generation
         self._prior = set(request.prior_session_ids)
         self._baseline = (
@@ -338,16 +345,39 @@ class ObservationWindow:
         self._limit_time = self._power_time = self.request.sent_at
         self._power: int | None = None
 
+    def _bind_switch_phases(self, sample: Sample, active: int | None) -> bool:
+        baseline = self._baseline
+        if (
+            baseline is None
+            or baseline.phase_count_unconfirmed
+            or sample.phase_count_unconfirmed
+            or sample.phase_setting != baseline.phase_setting
+        ):
+            return False
+
+        # Idle and unknown both read as None. START can gain a count once,
+        # STOP can lose it once. Remember the transition for later samples.
+        if active == self._active_phases:
+            return True
+        if self.request.action is Action.START:
+            if self._active_phases is not None:
+                return False
+        elif active is not None:
+            return False
+        self._active_phases = active
+        return True
+
     def _bind(self, sample: Sample) -> Context | None:
         req = self.request
         ctx = sample.snapshot.context
-        if (
-            req.phases is not None
-            and isinstance(ctx, EntityContext)
-            and isinstance(req.context, EntityContext)
-        ):
-            # A phase request may change the phase count, never the outlet epoch.
-            ctx = replace(ctx, active_phases=req.context.active_phases)
+        if isinstance(ctx, EntityContext) and isinstance(req.context, EntityContext):
+            if req.action is not None and not self._bind_switch_phases(
+                sample, ctx.active_phases
+            ):
+                return None
+            if req.phases is not None or req.action is not None:
+                # Compare the rest of the dispatch context, including its epoch.
+                ctx = replace(ctx, active_phases=req.context.active_phases)
         if sample.transaction_conflict or (
             self._connection_epoch is not None
             and sample.connection_epoch != self._connection_epoch

@@ -6,7 +6,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, Decimal, DecimalException
 from enum import StrEnum
@@ -1246,8 +1246,7 @@ def _permission_flag(state: State | None, inverted: bool) -> bool | None:
 def _floor_step(value: int, low: int, high: int, step: int) -> int | None:
     if type(value) is not int or not low <= value <= high:
         return None
-    result = value - (value - low) % step
-    return result if result > 0 else None
+    return value - (value - low) % step
 
 
 @dataclass(frozen=True)
@@ -1473,14 +1472,15 @@ class EntityAdapter(Adapter):
             actions.update((Action.LIMIT, Action.CLEAR))
         low = high = step = None
         if power:
-            low, high, step = power.minimum_w, power.maximum_w, power.step_w
+            low = power.minimum_w
+            high, step = power.maximum_w, power.step_w
         elif current and factor:
             low = _whole_watts(current.minimum_ma, factor)
             high = current.maximum_ma * factor // 1000
             if current.step_ma * factor % 1000 == 0:
                 step = current.step_ma * factor // 1000
-            if low > high:
-                low = high = step = None
+        if low is not None and high is not None and low > high:
+            low = high = step = None
         return EntityCapabilities(
             frozenset(actions),
             min_power_w=low or None,
@@ -1504,7 +1504,21 @@ class EntityAdapter(Adapter):
         current = _range(number)
         if current and current.unit != "A":
             current = None
+        # Mapped requests must be positive. Moving the origin by one step
+        # preserves the grid for both current writes and watt conversion.
+        if current and current.minimum_ma == 0:
+            current = (
+                replace(current, minimum_ma=current.step_ma)
+                if current.step_ma <= current.maximum_ma
+                else None
+            )
         power = _power_range(number)
+        if power and power.minimum_w == 0:
+            power = (
+                replace(power, minimum_w=power.step_w)
+                if power.step_w <= power.maximum_w
+                else None
+            )
         control_ma = _scaled(_value(number), 1000) if current else None
         control_w = _scaled(_value(number), 1) if power else None
         if control_ma is not None and control_ma < 0:
@@ -1569,7 +1583,7 @@ class EntityAdapter(Adapter):
             phase_updated_at=_reported_at(phase),
             status_updated_at=_reported_at(switch),
             limit_updated_at=_reported_at(number),
-            power_source_at=_source_time(meter),
+            power_source_at=self._source_stamp("meter", meter, now),
             read_at=now,
             refresh_at=refresh_at,
         )

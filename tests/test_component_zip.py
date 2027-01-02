@@ -3889,3 +3889,141 @@ def test_mapped_fractional_sent_watts(built_component: tuple[Path, Any]) -> None
         assert hass.services.calls[-1][2]["value"] == 6.25
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("unit", "step", "key", "minimum"),
+    [
+        ("W", 100, "power_limit_request_kw", 0.1),
+        ("A", 0.5, "current_limit_request", 0.5),
+        ("A", 0.5, "power_limit_request_kw", 0.115),
+    ],
+)
+def test_mapped_positive_minimum(
+    built_component: tuple[Path, Any], unit: str, step: float, key: str, minimum: float
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.setting", "10", unit)
+    hass.states.require("number.setting").attributes.update(
+        min=0, max=7600 if unit == "W" else 16, step=step
+    )
+    _, entities = asyncio.run(
+        _control_mapping(
+            built_component[1],
+            hass,
+            limit_control="number.setting",
+            control_scope="outlet",
+            phases="1",
+            voltage=230,
+        )
+    )
+    number = entities[key]
+    assert number.native_min_value == minimum
+    asyncio.run(number.async_set_native_value(minimum))
+    assert hass.services.calls[-1][2]["value"] == step
+
+
+@pytest.mark.parametrize(
+    ("setting", "expected"), [("6.25", 1.438), ("16.249", 3.737), ("16.25", 3.737)]
+)
+def test_mapped_fractional_endpoints(
+    built_component: tuple[Path, Any], setting: str, expected: float
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.setting", setting, "A")
+    hass.states.require("number.setting").attributes.update(
+        min=6.25, max=16.25, step=0.001
+    )
+    _, entities = asyncio.run(
+        _control_mapping(
+            built_component[1],
+            hass,
+            limit_control="number.setting",
+            control_scope="outlet",
+            phases="1",
+            voltage=230,
+        )
+    )
+    power = entities["power_limit_request_kw"]
+    assert power.native_value == expected
+    assert power.native_min_value <= expected <= power.native_max_value
+
+
+@pytest.mark.parametrize(("low", "high", "step"), [(0, 10, 16), (0.001, 0.002, 0.001)])
+def test_mapped_empty_interval(
+    built_component: tuple[Path, Any], low: float, high: float, step: float
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.setting", "10", "A")
+    hass.states.require("number.setting").attributes.update(min=0, max=16, step=1)
+
+    async def run() -> None:
+        _, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            limit_control="number.setting",
+            control_scope="outlet",
+            phases="1",
+            voltage=230,
+        )
+        current = entities["current_limit_request"]
+        power = entities["power_limit_request_kw"]
+        assert current.available and power.available
+        hass.states.set(
+            "number.setting",
+            str(high),
+            {"unit_of_measurement": "A", "min": low, "max": high, "step": step},
+        )
+        assert current.available == (low > 0)
+        assert current.native_min_value <= current.native_max_value
+        assert not power.available and power.native_value is None
+
+    asyncio.run(run())
+
+
+def test_mapped_same_report_during_slow_call(
+    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.setting", "4000", "W")
+    hass.states.require("number.setting").attributes.update(
+        min=1000, max=7600, step=100
+    )
+    component = built_component[1]
+    timers: dict[Callable[[datetime], None], float] = {}
+
+    def schedule(
+        hass: Any, delay: float, callback: Callable[[datetime], None]
+    ) -> Callable[[], None]:
+        timers[callback] = delay
+
+        def cancel() -> None:
+            timers.pop(callback, None)
+
+        return cancel
+
+    monkeypatch.setattr(component, "async_call_later", schedule)
+    outlet, _ = asyncio.run(
+        _control_mapping(
+            component, hass, limit_control="number.setting", control_scope="outlet"
+        )
+    )
+    now = datetime.now(UTC)
+    outlet._clock = lambda: now
+    assert timers[outlet._expire_sources] > 1
+
+    async def slow_call(*args: Any, **kwargs: Any) -> None:
+        nonlocal now
+        now += timedelta(seconds=1)
+        hass.states.require("number.setting").last_updated = now
+        if timers[outlet._expire_sources] <= 1:
+            outlet._expire_sources(now)
+        now = outlet.last_record.deadline + timedelta(seconds=1)
+        outlet._expire_sources(now)
+        assert timers[outlet._expire_sources] > 1
+
+    monkeypatch.setattr(hass.services, "async_call", slow_call)
+    assert asyncio.run(outlet.async_request_power(4000)).state == "confirmed"
+    hass.states.set("number.setting", "unavailable")
+    hass.states.set("binary_sensor.connected", "unavailable")
+    assert outlet._expire_sources not in timers

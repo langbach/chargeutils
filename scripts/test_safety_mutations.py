@@ -120,7 +120,8 @@ FAULTS = {
         ("unarmed send", "permission is None or services is None", "services is None"),
         ("queued change", "if plan != initial:", "if False:"),
         ("excess watts", "watts * 1000 > high * factor", "False"),
-        ("zero step", "return result if result > 0 else None", "return result"),
+        ("zero current minimum", "current.minimum_ma == 0", "False"),
+        ("zero power minimum", "power.minimum_w == 0", "False"),
         ("stale phase count", "base.epoch, active_phases=active", "base.epoch"),
         (
             "lost refusal",

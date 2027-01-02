@@ -19,6 +19,7 @@ from chargeutils.verify import (
     ObservationWindow,
     PowerEvidence,
     Request,
+    Verdict,
     sample_from_reading,
 )
 
@@ -684,7 +685,12 @@ def test_zero_minimum_never_sends_zero(unit: str) -> None:
     rig.states[LIMIT].state = "8"
     rig.states[LIMIT].attributes = {**(AMPS if unit == "A" else WATTS), "min": 0}
     adapter = rig.adapter()
-    ctx = adapter.read().snapshot.context
+    reading = adapter.read()
+    if unit == "A":
+        assert reading.adjustable_current == CurrentRange(500, 16250, 500, "A")
+    else:
+        assert reading.adjustable_power == PowerRange(250, 8100, 250, "W")
+    ctx = reading.snapshot.context
     refusals: list[Reason] = []
     zero = adapter.dispatch(ctx, ceiling_w=0, on_refusal=refusals.append)
     assert asyncio.run(zero) is Handoff.NOT_SENT
@@ -695,10 +701,22 @@ def test_zero_minimum_never_sends_zero(unit: str) -> None:
     assert not rig.calls
 
 
-def test_empty_whole_watt_interval_has_no_step() -> None:
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        {**AMPS, "min": 0.001, "max": 0.002, "step": 1},
+        {**AMPS, "min": 0, "max": 1, "step": 2},
+        {**WATTS, "min": 0, "max": 100, "step": 200},
+    ],
+)
+def test_empty_whole_watt_interval_has_no_step(attrs: dict[str, object]) -> None:
     rig = Rig()
-    rig.states[LIMIT].attributes.update(min=0.001, max=0.002, step=1)
-    caps = rig.adapter(voltage=100).read().snapshot.capabilities
+    rig.states[LIMIT].attributes = attrs
+    reading = rig.adapter(voltage=100).read()
+    if attrs["min"] == 0:
+        assert reading.adjustable_current is None
+        assert reading.adjustable_power is None
+    caps = reading.snapshot.capabilities
     assert caps.min_power_w is caps.max_power_w is caps.power_step_w is None
 
 
@@ -997,3 +1015,195 @@ def test_matching_fractional_watts_with_fresh_meter() -> None:
         is Handoff.HA_COMPLETED
     )
     assert rig.calls[-1][2]["value"] == 6.25
+
+
+def test_future_meter_stays_quarantined() -> None:
+    rig = Rig()
+    meter = "sensor.power"
+    rig.states[meter] = State(
+        "1200",
+        {
+            "unit_of_measurement": "W",
+            "measured_at": (NOW + timedelta(seconds=2)).isoformat(),
+        },
+        last_updated=NOW,
+    )
+    adapter = rig.adapter(roles={"limit_control": LIMIT, "power": meter}, fixed=1)
+    window = ObservationWindow(
+        Request.for_entity(
+            adapter.read(), NOW, NOW + timedelta(seconds=10), 6250, Action.LIMIT
+        )
+    )
+    rig.now += timedelta(seconds=3)
+    window.observe(sample_from_reading(adapter.read()))
+    assert window.assess(now=rig.now).power_evidence is PowerEvidence.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    ("action", "initial", "final", "expected"),
+    [
+        (Action.START, "0", "3", Verdict.CONFIRMED),
+        (Action.START, "3", "3", Verdict.CONFIRMED),
+        (Action.STOP, "1", "0", Verdict.CONFIRMED),
+        (Action.STOP, "0", "0", Verdict.CONFIRMED),
+        (Action.STOP, "0", "3", Verdict.CONTEXT_CHANGED),
+        (Action.STOP, "unavailable", "3", Verdict.CONTEXT_CHANGED),
+        (Action.START, "1", "unavailable", Verdict.CONTEXT_CHANGED),
+        (Action.START, "1", "3", Verdict.CONTEXT_CHANGED),
+        (Action.START, "1", "0", Verdict.CONTEXT_CHANGED),
+    ],
+)
+def test_switch_active_phases(
+    action: Action, initial: str, final: str, expected: Verdict
+) -> None:
+    rig = Rig()
+    rig.report(PHASE, initial)
+    rig.report(SWITCH, "on" if action is Action.START else "off")
+    adapter = rig.adapter(roles={"charge_control": SWITCH, "active_phases": PHASE})
+    window = ObservationWindow(
+        Request.for_entity(
+            adapter.read(),
+            NOW,
+            NOW + timedelta(seconds=10),
+            action is Action.START,
+            action,
+        )
+    )
+    rig.now += timedelta(seconds=1)
+    rig.report(PHASE, final)
+    rig.report(SWITCH, "off" if action is Action.START else "on")
+    window.observe(sample_from_reading(adapter.read(), for_action=True))
+    assert window.assess(now=rig.now).verdict is expected
+
+
+@pytest.mark.parametrize("action", [Action.START, Action.STOP])
+@pytest.mark.parametrize("pending_at_send", [False, True])
+def test_switch_rejects_pending_phase_change(
+    action: Action, pending_at_send: bool
+) -> None:
+    rig = Rig()
+    rig.states[PHASE].last_changed = (
+        NOW if pending_at_send else NOW - timedelta(seconds=1)
+    )
+    rig.states["sensor.active"] = State("1", last_reported=NOW)
+    rig.report(SWITCH, "on" if action is Action.START else "off")
+    adapter = rig.adapter(
+        roles={
+            "charge_control": SWITCH,
+            "active_phases": "sensor.active",
+            "phase_control": PHASE,
+        }
+    )
+    before = adapter.read()
+    assert before.phase_count_unconfirmed is pending_at_send
+    assert before.active_phases == (None if pending_at_send else 1)
+    window = ObservationWindow(
+        Request.for_entity(
+            before, NOW, NOW + timedelta(seconds=10), action is Action.START, action
+        )
+    )
+    rig.now += timedelta(seconds=1)
+    if pending_at_send:
+        rig.report("sensor.active", "3")
+    else:
+        rig.states[PHASE].last_changed = rig.now
+    rig.report(SWITCH, "off" if action is Action.START else "on")
+    after = adapter.read()
+    assert after.phase_count_unconfirmed is not pending_at_send
+    assert after.active_phases == (3 if pending_at_send else None)
+    window.observe(sample_from_reading(after, for_action=True))
+    assert window.assess(now=rig.now).verdict is Verdict.CONTEXT_CHANGED
+
+
+@pytest.mark.parametrize(
+    ("action", "initial", "final"),
+    [(Action.START, "0", "3"), (Action.STOP, "1", "0")],
+)
+def test_switch_rejects_phase_setting_change_before_fresh_feedback(
+    action: Action, initial: str, final: str
+) -> None:
+    rig = Rig()
+    rig.report(PHASE, "1")
+    rig.states[PHASE].last_changed = NOW - timedelta(seconds=1)
+    rig.states["sensor.active"] = State(initial, last_reported=NOW)
+    rig.report(SWITCH, "on" if action is Action.START else "off")
+    adapter = rig.adapter(
+        roles={
+            "charge_control": SWITCH,
+            "active_phases": "sensor.active",
+            "phase_control": PHASE,
+        }
+    )
+    before = adapter.read()
+    assert before.phase_setting == 1 and not before.phase_count_unconfirmed
+
+    def feedback() -> None:
+        rig.report(PHASE, "3")
+        rig.states[PHASE].last_changed = rig.now
+        rig.now += timedelta(seconds=1)
+        rig.report("sensor.active", final)
+        rig.report(SWITCH, "off" if action is Action.START else "on")
+
+    rig.feedback = feedback
+    result = apply(adapter, command(adapter, action))
+    after = adapter.read()
+    assert after.phase_setting == 3 and not after.phase_count_unconfirmed
+    assert result.outcome is Outcome.UNKNOWN
+    window = ObservationWindow(
+        Request.for_entity(
+            before, NOW, NOW + timedelta(seconds=10), action is Action.START, action
+        )
+    )
+    window.observe(sample_from_reading(after, for_action=True))
+    assert window.assess(now=rig.now).verdict is Verdict.CONTEXT_CHANGED
+
+
+@pytest.mark.parametrize("action", [Action.START, Action.STOP])
+def test_switch_rejects_missing_baseline(action: Action) -> None:
+    rig = Rig()
+    rig.report(SWITCH, "on" if action is Action.START else "off")
+    adapter = rig.adapter(roles={"charge_control": SWITCH})
+    ctx = adapter.read().snapshot.context
+    window = ObservationWindow(
+        Request(ctx, NOW, NOW + timedelta(seconds=10), action=action)
+    )
+    rig.now += timedelta(seconds=1)
+    rig.report(SWITCH, "off" if action is Action.START else "on")
+    window.observe(sample_from_reading(adapter.read(), for_action=True))
+    assert window.assess(now=rig.now).verdict is Verdict.CONTEXT_CHANGED
+
+
+@pytest.mark.parametrize(
+    ("action", "initial", "middle", "final"),
+    [
+        (Action.START, "0", "1", "3"),
+        (Action.START, "0", "1", "0"),
+        (Action.STOP, "1", "0", "3"),
+        (Action.STOP, "1", "0", "1"),
+    ],
+)
+def test_switch_rejects_reversal(
+    action: Action, initial: str, middle: str, final: str
+) -> None:
+    rig = Rig()
+    rig.report(PHASE, initial)
+    rig.report(SWITCH, "on" if action is Action.START else "off")
+    adapter = rig.adapter(roles={"charge_control": SWITCH, "active_phases": PHASE})
+    window = ObservationWindow(
+        Request.for_entity(
+            adapter.read(),
+            NOW,
+            NOW + timedelta(seconds=10),
+            action is Action.START,
+            action,
+        )
+    )
+    rig.now += timedelta(seconds=1)
+    rig.report(SWITCH, "off" if action is Action.START else "on")
+    rig.report(PHASE, middle)
+    window.observe(sample_from_reading(adapter.read(), for_action=True))
+    assert window.assess(now=rig.now).verdict is Verdict.CONFIRMED
+    rig.now += timedelta(seconds=1)
+    rig.report(PHASE, final)
+    window.observe(sample_from_reading(adapter.read(), for_action=True))
+    assert window.assess(now=rig.now).verdict is Verdict.CONTEXT_CHANGED

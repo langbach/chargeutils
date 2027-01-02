@@ -8,7 +8,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 
 from . import OutletEntity, require_sent
-from .lib.home_assistant import ProfileType
+from .lib.home_assistant import ProfileType, _whole_watts
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -167,12 +167,13 @@ class KilowattLimitRequest(OutletEntity, NumberEntity):
     @property
     def native_value(self):
         reading = self.coordinator.data
-        if reading is None:
+        if reading is None or self._caps.max_power_w is None:
             return None
         if reading.confirmed_power_limit_w is not None:
             return reading.confirmed_power_limit_w / 1000
         if reading.control_ma is not None and reading.watts_per_amp:
-            return reading.control_ma * reading.watts_per_amp / 1_000_000
+            watts = _whole_watts(reading.control_ma, reading.watts_per_amp)
+            return min(watts, self._caps.max_power_w) / 1000
         return None
 
     async def async_set_native_value(self, value: float):

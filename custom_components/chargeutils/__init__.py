@@ -729,17 +729,7 @@ class Outlet(DataUpdateCoordinator):
         reading = self.adapter.read() if self.adapter else None
         if reading is not None:
             if self.mapped:
-                if self._cancel_refresh:
-                    self._cancel_refresh()
-                    self._cancel_refresh = None
-                if reading.refresh_at:
-                    delay = (reading.refresh_at - self._clock()).total_seconds()
-                    # Identical reports advance last_reported without a state change.
-                    if self._window and not self._expired:
-                        delay = min(delay, 1)
-                    self._cancel_refresh = async_call_later(
-                        self.hass, max(0.01, delay), self._expire_sources
-                    )
+                self._schedule_refresh(reading.refresh_at)
             self._remember_sources()
             if self._window is not None and not self._expired:
                 self._window.observe(
@@ -749,6 +739,19 @@ class Outlet(DataUpdateCoordinator):
                 )
                 self._evaluate(self._clock())
         self.async_set_updated_data(reading)
+
+    def _schedule_refresh(self, refresh_at):
+        if self._cancel_refresh:
+            self._cancel_refresh()
+            self._cancel_refresh = None
+        if refresh_at:
+            delay = (refresh_at - self._clock()).total_seconds()
+            # Identical reports advance last_reported without a state change.
+            if self._window and not self._expired:
+                delay = min(delay, 1)
+            self._cancel_refresh = async_call_later(
+                self.hass, max(0.01, delay), self._expire_sources
+            )
 
     @callback
     def _expire_sources(self, _now):
@@ -890,6 +893,8 @@ class Outlet(DataUpdateCoordinator):
                 )
             operation = request.action
             window = self._window = ObservationWindow(request)
+            if self.mapped:
+                self._schedule_refresh(before.refresh_at)
             if id_tag is not None:
                 self._tagged_address = adapter._start_address()
             dispatched = self._last_dispatch = self.last_record = RequestRecord(

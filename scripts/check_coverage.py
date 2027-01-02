@@ -51,6 +51,7 @@ CRITICAL = {
             "Outlet._same_handover",
             "Outlet.arm",
             "Outlet.set_manual_armed",
+            "Outlet._schedule_refresh",
             "Outlet._request",
             "Outlet._request.on_send",
             "Outlet._request.on_send.expire",
