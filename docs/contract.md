@@ -116,7 +116,18 @@ is the HA service call. HA cannot enforce a revision at the charger, so
 `guarded_send` stays false for automatic budget proposals.
 
 An unmapped action returns `not_sent` with `unsupported`. A changed context
-returns `stale_context`. If the service call raises, the entity may already
+returns `stale_context`. A watt request that needs an amp conversion returns
+`not_sent` with `phase_count_unconfirmed` while waiting for phase feedback.
+Home Assistant exposes this reason in the `last_request` attributes and
+as the `detail` of the `refusal` step in its `trace`.
+After every phase write, including a failed or cancelled call, the
+`active_phases` report must be strictly newer than the latest call end.
+This also applies when control and feedback share an entity and the requested
+value appears during the call. A separate sensor must also report after
+`phase_control.last_changed` to cover external changes. Retry after the
+next phase report or request amps directly.
+
+If the service call raises, the entity may already
 have applied the change. Both the handoff and the verification verdict
 remain `unknown`, even with matching feedback. The adapter does not retry.
 After a completed call, `apply` returns `accepted` only if a newer report

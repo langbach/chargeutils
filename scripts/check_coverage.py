@@ -31,6 +31,7 @@ CRITICAL = {
             "Adapter._start_address",
             "Adapter.dispatch",
             "EntityAdapter._fresh_states",
+            "EntityAdapter._active_phases",
             "EntityAdapter._connection_start",
             "EntityAdapter._limit_write",
             "EntityAdapter._plan",
@@ -44,6 +45,7 @@ CRITICAL = {
         "tagged_start.py": (),
         "__init__.py": (
             "valid_guard_entity",
+            "mapped_control_devices",
             "Outlet._resolve_guard",
             "Outlet._matches_control",
             "Outlet._same_handover",

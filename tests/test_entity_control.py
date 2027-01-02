@@ -15,7 +15,12 @@ from chargeutils.home_assistant import (
     PowerRange,
 )
 from chargeutils.model import Action, Command, Operation, Outcome, Reason, Result
-from chargeutils.verify import Request, sample_from_reading
+from chargeutils.verify import (
+    ObservationWindow,
+    PowerEvidence,
+    Request,
+    sample_from_reading,
+)
 
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
 GUARD = "input_boolean.guard"
@@ -185,7 +190,7 @@ def test_fractional_minimum_step_and_conversion() -> None:
     rig.feedback = lambda: rig.report(PHASE, "1.0")
     assert asyncio.run(adapter.request_phases(ctx, 1)) is Handoff.HA_COMPLETED
     assert rig.calls[-1][2] == {"entity_id": PHASE, "value": 1}
-    assert adapter.read().active_phases == 1
+    assert adapter.read().active_phases is None
 
 
 @pytest.mark.parametrize("voltage", [None, 240])
@@ -438,7 +443,7 @@ def test_switch_phase_control_and_invalid_values() -> None:
     rig.feedback = lambda: rig.report(role, "off")
     assert asyncio.run(adapter.request_phases(ctx, 3)) == "ha_completed"
     assert rig.calls == [("switch", "turn_off", {"entity_id": role})]
-    assert adapter.read().active_phases == 3
+    assert adapter.read().active_phases is None
 
 
 def test_revalidate_inputs_before_manual_handoff() -> None:
@@ -507,7 +512,7 @@ def test_select_requires_known_option_and_ignores_auto() -> None:
     assert not rig.calls
     rig.feedback = lambda: rig.report(entity, "1")
     assert asyncio.run(adapter.request_phases(ctx, 1)) is Handoff.HA_COMPLETED
-    assert adapter.read().active_phases == 1
+    assert adapter.read().active_phases is None
     assert rig.calls == [
         ("select", "select_option", {"entity_id": entity, "option": "1"})
     ]
@@ -540,6 +545,9 @@ def test_separate_phase_feedback_and_expiry() -> None:
     assert adapter.resolve_power_limit(1620) is None
     rig.report("sensor.phases", "2")
     assert adapter.read().active_phases == 2
+    mode = rig.states.pop(PHASE)
+    assert adapter.resolve_power_limit(3240) is None
+    rig.states[PHASE] = mode
     assert adapter.resolve_power_limit(3240) == 3240
     assert (
         asyncio.run(adapter.request_phases(adapter.read().snapshot.context, 2))
@@ -795,3 +803,197 @@ def test_milliamp_range_cannot_drive_an_amp_control() -> None:
     assert adapter.read().adjustable_current is None
     assert apply(adapter, command(adapter, Action.CLEAR)).reason is Reason.UNSUPPORTED
     assert not rig.calls
+
+
+@pytest.mark.parametrize("invalid", ["missing", "none", "naive", "string"])
+def test_invalid_phase_change_time_blocks_conversion(invalid: str) -> None:
+    rig = Rig()
+    sensor = "sensor.phases"
+    rig.states[sensor] = State("1", last_updated=NOW)
+    mode = rig.states[PHASE]
+    if invalid == "missing":
+        del mode.last_changed
+    elif invalid == "naive":
+        mode.last_changed = NOW.replace(tzinfo=None)
+    else:
+        vars(mode)["last_changed"] = None if invalid == "none" else "yesterday"
+    adapter = rig.adapter(
+        roles={"active_phases": sensor, "phase_control": PHASE, "limit_control": LIMIT}
+    )
+    reading = adapter.read()
+    assert reading.active_phases is None
+    assert reading.watts_per_amp is None
+    request = adapter.request_power(reading.snapshot.context, 2400)
+    assert asyncio.run(request) is Handoff.NOT_SENT
+    assert not rig.calls
+
+
+@pytest.mark.parametrize("outcome", ["completed", "error", "cancel"])
+def test_phase_boundary_survives_clock_rollback(outcome: str) -> None:
+    rig = Rig()
+    adapter = rig.adapter()
+    rig.now += timedelta(seconds=5)
+    assert (
+        asyncio.run(adapter.request_phases(adapter.read().snapshot.context, 1))
+        is Handoff.HA_COMPLETED
+    )
+    rig.now = NOW
+
+    def fail() -> None:
+        if outcome == "cancel":
+            raise asyncio.CancelledError
+        raise TimeoutError
+
+    if outcome != "completed":
+        rig.feedback = fail
+    request = adapter.request_phases(adapter.read().snapshot.context, 1)
+    if outcome == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(request)
+    else:
+        assert asyncio.run(request) is (
+            Handoff.UNKNOWN if outcome == "error" else Handoff.HA_COMPLETED
+        )
+    rig.now += timedelta(seconds=1)  # After the second call, before the first end.
+    rig.report(PHASE, "3")
+    assert adapter.read().active_phases is None
+
+
+def test_cancelled_current_write_keeps_phase_count() -> None:
+    rig = Rig()
+    adapter = rig.adapter()
+
+    def cancel() -> None:
+        raise asyncio.CancelledError
+
+    rig.feedback = cancel
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(adapter.request_current(adapter.read().snapshot.context, 7000))
+    assert adapter.read().active_phases == 3
+
+
+def test_missing_feedback_after_phase_write() -> None:
+    rig = Rig()
+    adapter = rig.adapter()
+    ctx = adapter.read().snapshot.context
+    assert asyncio.run(adapter.request_phases(ctx, 1)) is Handoff.HA_COMPLETED
+    rig.states.pop(PHASE)
+    result = apply(adapter, command(adapter, Action.LIMIT, 2400))
+    assert result.reason is Reason.PHASE_COUNT_UNCONFIRMED
+    assert len(rig.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "external",
+        "write",
+        "error",
+        "shared",
+        "poll",
+        "shared_poll",
+        "shared_sync",
+        "shared_error",
+        "cancel",
+        "shared_cancel",
+    ],
+)
+def test_watt_conversion_waits_for_phase_report(change: str) -> None:
+    rig = Rig()
+    sensor = PHASE if change.startswith("shared") else "sensor.phases"
+    rig.states[sensor] = State("1", last_updated=NOW)
+    rig.states[PHASE].state = "1"
+    rig.states[PHASE].last_changed = NOW - timedelta(seconds=1)
+    rig.states[LIMIT].attributes.update(min=6, max=32, step=1)
+    roles = {"active_phases": sensor, "phase_control": PHASE, "limit_control": LIMIT}
+    adapter = rig.adapter(roles=roles)
+    assert adapter.resolve_power_limit(2400) == 2400
+
+    def change_mode() -> None:
+        rig.report(PHASE, "3")
+        rig.states[PHASE].last_changed = rig.now
+
+    during_call: list[int | None] = []
+
+    def poll_during_call() -> None:
+        rig.report(sensor, "1")
+        during_call.append(adapter.read().active_phases)
+        rig.now += timedelta(seconds=2)
+        if change.endswith("cancel"):
+            raise asyncio.CancelledError
+        if change.endswith("error"):
+            raise TimeoutError
+
+    if change == "external":
+        rig.now += timedelta(seconds=1)
+        change_mode()
+        rig.report(sensor, "1")  # Same timestamp as the external change.
+        adapter = rig.adapter(roles=roles)
+    else:
+        if change in ("write", "shared_sync"):
+            rig.feedback = change_mode
+        elif change.endswith(("error", "poll", "cancel")):
+            rig.feedback = poll_during_call
+        request = adapter.request_phases(adapter.read().snapshot.context, 3)
+        if change.endswith("cancel"):
+            with pytest.raises(asyncio.CancelledError):
+                asyncio.run(request)
+        else:
+            assert asyncio.run(request) is (
+                Handoff.UNKNOWN if change.endswith("error") else Handoff.HA_COMPLETED
+            )
+        if rig.feedback is poll_during_call:
+            assert during_call == [None]
+        rig.feedback = None
+    reading = adapter.read()
+    assert reading.active_phases is None
+    assert reading.watts_per_amp is None
+    assert (
+        asyncio.run(adapter.request_power(reading.snapshot.context, 2400))
+        is Handoff.NOT_SENT
+    )
+    assert all(call[2]["entity_id"] == PHASE for call in rig.calls)
+    result = apply(adapter, command(adapter, Action.LIMIT, 2400))
+    assert result.outcome is Outcome.NOT_SENT
+    assert result.reason is Reason.PHASE_COUNT_UNCONFIRMED
+    assert (
+        asyncio.run(adapter.request_current(reading.snapshot.context, 7000))
+        is Handoff.HA_COMPLETED
+    )
+    assert rig.calls[-1][2] == {"entity_id": LIMIT, "value": 7}
+    rig.now += timedelta(seconds=1)
+    rig.report(sensor, "3" if sensor == PHASE else "2")
+    assert adapter.resolve_power_limit(2400) is None
+    assert (
+        asyncio.run(adapter.request_power(adapter.read().snapshot.context, 4320))
+        is Handoff.HA_COMPLETED
+    )
+    assert rig.calls[-1][2]["value"] == (6 if sensor == PHASE else 9)
+
+
+def test_matching_fractional_watts_with_fresh_meter() -> None:
+    rig = Rig()
+    meter = "sensor.power"
+    adapter = rig.adapter(
+        roles={"limit_control": LIMIT, "power": meter}, fixed=1, voltage=230
+    )
+    before = adapter.read()
+    request = Request.for_entity(
+        before, NOW, NOW + timedelta(seconds=10), 6250, Action.LIMIT
+    )
+    window = ObservationWindow(request)
+    rig.now += timedelta(seconds=1)
+    rig.states[meter] = State(
+        "1437.5",
+        {"unit_of_measurement": "W", "measured_at": rig.now.isoformat()},
+        last_updated=rig.now,
+    )
+    window.observe(sample_from_reading(adapter.read()))
+    assert window.assess(now=rig.now).power_evidence is PowerEvidence.WITHIN_LIMIT
+    assert request.converted_w == adapter.resolve_power_limit(1438) == 1438
+    assert adapter.resolve_power_limit(1437) is None
+    assert (
+        asyncio.run(adapter.request_power(before.snapshot.context, 1438))
+        is Handoff.HA_COMPLETED
+    )
+    assert rig.calls[-1][2]["value"] == 6.25

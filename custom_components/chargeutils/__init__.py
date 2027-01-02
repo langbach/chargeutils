@@ -62,6 +62,16 @@ def valid_guard_entity(entity_id: object) -> bool:
     return isinstance(entity_id, str) and bool(_GUARD_RE.fullmatch(entity_id))
 
 
+def mapped_control_devices(registry, sources) -> set[str]:
+    return {
+        item.device_id
+        for role, uid in sources.items()
+        if role in ENTITY_CONTROLS
+        and (item := registry.async_get(uid)) is not None
+        and item.device_id is not None
+    }
+
+
 def valid_mapping(item: er.RegistryEntry | None, role: str) -> bool:
     return bool(
         item
@@ -111,6 +121,11 @@ class RequestRecord:
             "protocol_acceptance": self.protocol_acceptance.value,
             "verdict": self.verdict.value if self.verdict is not None else None,
             "reason": self.reason,
+            **(
+                {"trace": [{"step": "refusal", "detail": self.reason}]}
+                if self.ha_reply is Handoff.NOT_SENT
+                else {}
+            ),
             "requested_watts": self.requested_watts,
             "sent_watts": self.sent_watts,
             "requested_ma": self.requested_ma,
@@ -130,6 +145,12 @@ class RequestRecord:
 def require_sent(record: RequestRecord) -> None:
     """Fail the caller's action unless Home Assistant completed the command."""
     if record.ha_reply is Handoff.NOT_SENT:
+        if record.reason == Reason.PHASE_COUNT_UNCONFIRMED:
+            raise HomeAssistantError(
+                f"Request not sent: {record.reason}. The phase count has not been "
+                "confirmed since the last phase change. Retry after the next phase "
+                "report or request amps."
+            )
         raise HomeAssistantError(f"Request not sent: {record.reason}")
     if record.ha_reply is Handoff.UNKNOWN:
         raise HomeAssistantError(
@@ -355,7 +376,13 @@ class Outlet(DataUpdateCoordinator):
             or item.disabled
             or item.id != self.guard_id
             or item.platform == DOMAIN
-            or (self.mapped and item.id in self.sources.values())
+            or (
+                self.mapped
+                and (
+                    item.id in self.sources.values()
+                    or item.device_id in mapped_control_devices(registry, self.sources)
+                )
+            )
             or item.device_id == self.entry.data["device"]
         ):
             return None

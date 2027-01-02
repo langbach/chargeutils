@@ -528,6 +528,7 @@ class EntityReading(Reading):
     phase_setting: int | None = None
     phase_updated_at: datetime | None = None
     refresh_at: datetime | None = None
+    phase_count_unconfirmed: bool = False
 
     @property
     def active_phases(self) -> int | None:
@@ -1223,6 +1224,11 @@ class EntityCapabilities(Capabilities):
     phase_counts: tuple[int, ...] = ()
 
 
+def _whole_watts(ma: int, watts_per_amp: int) -> int:
+    """Round the quantized setpoint up like the meter, after flooring the current."""
+    return (ma * watts_per_amp + 999) // 1000
+
+
 def _reported_at(state: State | None) -> datetime | None:
     stamp = getattr(state, "last_reported", None)
     if stamp is None:
@@ -1339,6 +1345,8 @@ class EntityAdapter(Adapter):
         )
         self._phases = phases
         self._voltage = voltage
+        self._phase_write_at: datetime | None = None
+        self._phase_write_pending = False
         self._phase_values = dict(zip((1, 3), phase_values, strict=True))
         self._revisions: dict[Action, int] = {}
         self._last_plug: tuple[str, datetime] | None = None
@@ -1394,6 +1402,28 @@ class EntityAdapter(Adapter):
             return None
         return _maximum(self._limit_target, self._sources["limit"], state, unit, now)
 
+    def _active_phases(self, fresh: Mapping[str, State]) -> tuple[int | None, bool]:
+        """Return the count and whether a phase change awaits a newer report."""
+        sensor = self._sources.get("active_phases")
+        if sensor is None:
+            return self._phases, False
+        state = fresh.get("active_phases")
+        stamp = _reported_at(state)
+        if self._phase_write_pending or (
+            self._phase_write_at is not None
+            and (stamp is None or stamp <= self._phase_write_at)
+        ):
+            return None, True
+        control = self._sources.get("phase_control")
+        if control and control != sensor:
+            # Include external changes, even after adapter recreation.
+            changed = getattr(self._get(control), "last_changed", None)
+            if not isinstance(changed, datetime) or changed.utcoffset() is None:
+                return None, False
+            if stamp is None or stamp <= changed:
+                return None, True
+        return self._phase_count(state, control=False), False
+
     def _phase_count(self, state: State | None, *, control: bool) -> int | None:
         if state is None:
             return None
@@ -1436,7 +1466,7 @@ class EntityAdapter(Adapter):
         if power:
             low, high, step = power.minimum_w, power.maximum_w, power.step_w
         elif current and factor:
-            low = (current.minimum_ma * factor + 999) // 1000
+            low = _whole_watts(current.minimum_ma, factor)
             high = current.maximum_ma * factor // 1000
             if current.step_ma * factor % 1000 == 0:
                 step = current.step_ma * factor // 1000
@@ -1460,11 +1490,7 @@ class EntityAdapter(Adapter):
         switch = fresh.get("charge_control")
         number = fresh.get("limit_control")
         phase = fresh.get("phase_control")
-        active = (
-            self._phase_count(fresh.get("active_phases"), control=False)
-            if "active_phases" in self._sources
-            else self._phases
-        )
+        active, unconfirmed = self._active_phases(fresh)
         factor = self._factor(active)
         current = _range(number)
         if current and current.unit != "A":
@@ -1529,6 +1555,7 @@ class EntityAdapter(Adapter):
             control_enabled=_permission_flag(switch, self._inverted),
             control_ma=control_ma,
             confirmed_power_limit_w=control_w,
+            phase_count_unconfirmed=unconfirmed,
             phase_setting=self._phase_count(phase, control=True),
             phase_updated_at=_reported_at(phase),
             status_updated_at=_reported_at(switch),
@@ -1550,6 +1577,8 @@ class EntityAdapter(Adapter):
             if watts is not None:
                 factor = reading.watts_per_amp
                 if factor is None:
+                    if reading.phase_count_unconfirmed:
+                        return Reason.PHASE_COUNT_UNCONFIRMED
                     return Reason.UNSUPPORTED
                 if type(watts) is not int or watts * 1000 > high * factor:
                     return Reason.OUT_OF_RANGE
@@ -1691,6 +1720,8 @@ class EntityAdapter(Adapter):
                     return _SendResult.not_sent(Reason.STALE_CONTEXT)
             if command and sent >= command.expires_at:
                 return _SendResult.not_sent(Reason.EXPIRED)
+            if phases is not None:
+                self._phase_write_pending = True
             try:
                 await services.async_call(
                     initial.domain, initial.service, initial.data, blocking=True
@@ -1704,6 +1735,12 @@ class EntityAdapter(Adapter):
                     type(err).__name__,
                 )
                 return _SendResult(Handoff.UNKNOWN, Outcome.UNKNOWN, sent)
+            finally:
+                if phases is not None:
+                    # Even a shared entity can poll the old count during the call.
+                    end = self._clock()
+                    self._phase_write_at = max(self._phase_write_at or end, end)
+                    self._phase_write_pending = False
             if command is not None:
                 # The component keeps observing after dispatch. apply() has only
                 # the immediate observation, judged by the very same window.
@@ -1748,7 +1785,7 @@ class EntityAdapter(Adapter):
             return None
         if plan.profile is ProfileType.AMPS:
             factor = current.watts_per_amp
-            return plan.expected * factor // 1000 if factor else None
+            return _whole_watts(plan.expected, factor) if factor else None
         return plan.expected
 
     async def request_power_for_amps(

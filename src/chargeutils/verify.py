@@ -22,6 +22,7 @@ from .home_assistant import (
     PermissionSnapshot,
     ProfileType,
     Reading,
+    _whole_watts,
 )
 from .model import Action, Context, Outcome, Snapshot, _aware
 
@@ -231,7 +232,7 @@ class Request:
             if before.adjustable_current:
                 ma = native
                 if before.watts_per_amp:
-                    converted = ma * before.watts_per_amp // 1000 or None
+                    converted = _whole_watts(ma, before.watts_per_amp) or None
             else:
                 watts = native
         return cls(

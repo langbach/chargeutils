@@ -13,7 +13,7 @@ from homeassistant.helpers.selector import (
     SelectSelectorConfig,
 )
 
-from . import DOMAIN, valid_guard_entity, valid_mapping
+from . import DOMAIN, mapped_control_devices, valid_guard_entity, valid_mapping
 from .lib.sources import CONTROL_DOMAINS as CONTROL_FIELDS
 from .lib.sources import (
     DEFAULT_MAX_AGE,
@@ -422,6 +422,11 @@ class ChargeutilsOptionsFlow(config_entries.OptionsFlow):
                 or registration.disabled
                 or registration.platform == DOMAIN
                 or registration.device_id == device_id
+                or (
+                    backend == "entities"
+                    and registration.device_id
+                    in mapped_control_devices(registry, sources)
+                )
                 or (guard == saved_guard and guard_replaced)
                 or guard in existing_ids
             ):

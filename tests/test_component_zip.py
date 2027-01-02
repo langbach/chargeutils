@@ -3301,6 +3301,44 @@ def test_mapped_switch_directions(
     asyncio.run(run())
 
 
+def test_phase_refusal_reaches_service_and_last_request(
+    built_component: tuple[Path, Any],
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.phase_count", "1")
+    _register_source(hass, "number.current_set", "10", "A")
+    hass.states.require("number.current_set").attributes.update(min=6, max=32, step=1)
+
+    async def run() -> None:
+        outlet, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            limit_control="number.current_set",
+            control_scope="outlet",
+            active_phases="number.phase_count",
+            phase_control="number.phase_count",
+            voltage=240,
+        )
+        await entities["phases_3"].async_press()
+        with pytest.raises(
+            FakeHomeAssistantError,
+            match=r"phase_count_unconfirmed\. The phase count has not been confirmed since "
+            r"the last phase change\. Retry after the next phase report or request amps\.",
+        ):
+            await entities["power_limit_request_kw"].async_set_native_value(2.4)
+        assert outlet.last_record.reason == "phase_count_unconfirmed"
+        attrs = entities["last_request"].extra_state_attributes
+        assert attrs["ha_reply"] == "not_sent"
+        assert attrs["reason"] == "phase_count_unconfirmed"
+        assert attrs["trace"] == [
+            {"step": "refusal", "detail": "phase_count_unconfirmed"}
+        ]
+        assert attrs["requested_watts"] == 2400
+        assert len(hass.services.calls) == 1
+
+    asyncio.run(run())
+
+
 def test_mapped_nrgkick_control(
     built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3725,3 +3763,71 @@ def test_legacy_invalid_phase_feedback_on_rebind(
     assert outlet.data.active_phases is None
     assert "phase_control" not in outlet.ids
     assert not hass.services.calls
+
+
+@pytest.mark.parametrize("check", ["options", "runtime"])
+def test_guard_on_secondary_control_device(
+    built_component: tuple[Path, Any], check: str
+) -> None:
+    hass = FakeHomeAssistant()
+    control = _register_source(hass, "switch.charge", "on", device="secondary")
+    guard = _register_source(hass, "switch.other", "on", device="secondary")
+
+    async def run() -> None:
+        outlet, _ = await _control_mapping(
+            built_component[1], hass, charge_control=control.entity_id
+        )
+        assert outlet._resolve_guard(hass.entity_registry) == "input_boolean.manual"
+        if check == "options":
+            module = importlib.import_module(
+                "custom_components.chargeutils.config_flow"
+            )
+            options = module.ChargeutilsOptionsFlow()
+            options.config_entry = outlet.entry
+            options.hass = hass
+            await options.async_step_init()
+            result = await options.async_step_init(
+                {"manual_enabled": True, "manual_guard": guard.entity_id}
+            )
+            assert result.get("errors") == {"manual_guard": "invalid_guard"}
+        else:
+            outlet.guard_entity_id = guard.entity_id
+            outlet.guard_id = guard.id
+            registry = hass.entity_registry
+            assert outlet._resolve_guard(registry) is None
+            guard.device_id = "garage"
+            assert outlet._resolve_guard(registry) is None
+            guard.device_id = "independent"
+            assert outlet._resolve_guard(registry) == guard.entity_id
+            control.device_id = None
+            outlet.guard_entity_id = control.entity_id
+            outlet.guard_id = control.id
+            assert outlet._resolve_guard(registry) is None
+            del registry.entities[control.id]
+            assert not built_component[1].mapped_control_devices(
+                registry, outlet.sources
+            )
+
+    asyncio.run(run())
+
+
+def test_mapped_fractional_sent_watts(built_component: tuple[Path, Any]) -> None:
+    hass = FakeHomeAssistant()
+    limit = _register_source(hass, "number.amps", "8", "A", device=None)
+    hass.states.require(limit.entity_id).attributes.update(min=6, max=16, step=0.25)
+
+    async def run() -> None:
+        outlet, _ = await _control_mapping(
+            built_component[1],
+            hass,
+            limit_control=limit.entity_id,
+            control_scope="outlet",
+            phases="1",
+            voltage=230,
+        )
+        result = await outlet.async_request_power(1438)
+        assert result.sent_ma == 6250
+        assert result.sent_watts == 1438
+        assert hass.services.calls[-1][2]["value"] == 6.25
+
+    asyncio.run(run())
