@@ -111,7 +111,8 @@ FAULTS = {
             "if starting and self._start_sequence != sequence:",
             "if False:",
         ),
-        ("expired source", "(now - stamp).total_seconds() <= age", "True"),
+        ("expired source", "if 0 <= elapsed <= age:", "if 0 <= elapsed:"),
+        ("future source", "if 0 <= elapsed <= age:", "if elapsed <= age:"),
         (
             "stale context",
             "context != snapshot.context or snapshot.connected",

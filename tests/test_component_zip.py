@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import pytest
@@ -3665,6 +3666,28 @@ def test_phase_change_invalidates_converted_limit(
         hass.states.set("sensor.phases", "3")
         hass.states.set("number.amps", "10", attrs)
         assert outlet.last_record.state == "context_changed"
+
+    asyncio.run(run())
+
+
+def test_kw_request_ignores_float_noise(built_component: tuple[Path, Any]) -> None:
+    hass = FakeHomeAssistant()
+    watts = _register_source(hass, "number.watts", "4000", "W")
+    hass.states.require(watts.entity_id).attributes.update(min=0, max=7600, step=100)
+
+    async def run() -> None:
+        outlet, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            limit_control=watts.entity_id,
+            control_scope="outlet",
+        )
+        power = entities["power_limit_request_kw"]
+        with patch.object(
+            outlet, "async_request_power", wraps=outlet.async_request_power
+        ) as request:
+            await power.async_set_native_value(4600 * (1 / 1000))
+            request.assert_awaited_once_with(4600)
 
     asyncio.run(run())
 

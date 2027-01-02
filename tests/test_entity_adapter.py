@@ -130,6 +130,30 @@ def test_missing_never_becomes_false_or_zero(value: str | None) -> None:
     assert reading.reported_power_w is None
     assert reading.reported_energy_kwh is None
     assert reading.reported_limit_w is None
+    assert reading.refresh_at is None
+
+
+@pytest.mark.parametrize(
+    ("ahead", "age", "delay"), [(2, 90, 2), (120, 90, 60), (120, 5, 5)]
+)
+def test_future_report_rechecked_without_state_change(
+    ahead: int, age: int, delay: int
+) -> None:
+    now = datetime.now(UTC)
+    stamp = now + timedelta(seconds=ahead)
+    entity = SOURCES["charging"]
+    adapter = EntityAdapter(
+        {entity: State("on", last_reported=stamp)},
+        OUTLET,
+        {"charging": entity},
+        max_age={"charging": age},
+        clock=lambda: now,
+    )
+    reading = adapter.read()
+    assert reading.snapshot.charging is None
+    assert reading.refresh_at == now + timedelta(seconds=delay)
+    now = stamp
+    assert adapter.read().snapshot.charging is True
 
 
 @pytest.mark.parametrize(

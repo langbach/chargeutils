@@ -228,9 +228,9 @@ class CurrentLimitRequest(OutletEntity, NumberEntity):
 
 
 def _thousandths(value: float) -> int:
-    """Convert kW to W or A to mA without rounding a fractional setpoint."""
+    """Convert kW to W or A to mA ignoring float noise below 1e-6 W or mA."""
     try:
-        scaled = Decimal(str(value)) * 1000
+        scaled = (Decimal(str(value)) * 1000).quantize(Decimal("1e-6"))
         if scaled.is_finite() and scaled == scaled.to_integral_value():
             return int(scaled)
     except DecimalException:

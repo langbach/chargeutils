@@ -1390,19 +1390,21 @@ class EntityAdapter(Adapter):
         for role, entity in self._sources.items():
             state = self._get(entity)
             stamp = _reported_at(state)
-            if state is None or _value(state) is None or stamp is None or stamp > now:
+            if state is None or _value(state) is None or stamp is None:
                 continue
             age = self._max_age.get(role, DEFAULT_MAX_AGE)
-            if (now - stamp).total_seconds() <= age:
+            elapsed = (now - stamp).total_seconds()
+            if 0 <= elapsed <= age:
                 fresh[role] = state
-                remaining = age - int((now - stamp).total_seconds())
+                remaining = age - int(elapsed)
                 if remaining > 86400:
                     deadlines.append(now + timedelta(days=1))
                 else:
                     deadlines.append(stamp + timedelta(seconds=age, microseconds=1))
             else:
                 # A later report of the same value need not fire state_changed.
-                deadlines.append(now + timedelta(seconds=min(age, 60)))
+                retry = now + timedelta(seconds=min(age, 60))
+                deadlines.append(stamp if now < stamp < retry else retry)
         return fresh, min(deadlines, default=None)
 
     def _limit(self, state: State | None, now: datetime) -> ReportedLimit | None:
