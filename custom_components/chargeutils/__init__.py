@@ -21,6 +21,7 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 from .lib.home_assistant import (
+    REPORT_POLL_SECONDS,
     EntityAdapter,
     Handoff,
     MatterAdapter,
@@ -748,7 +749,7 @@ class Outlet(DataUpdateCoordinator):
             delay = (refresh_at - self._clock()).total_seconds()
             # Identical reports advance last_reported without a state change.
             if self._window and not self._expired:
-                delay = min(delay, 1)
+                delay = min(delay, REPORT_POLL_SECONDS)
             self._cancel_refresh = async_call_later(
                 self.hass, max(0.01, delay), self._expire_sources
             )

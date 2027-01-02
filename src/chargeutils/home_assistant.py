@@ -40,6 +40,9 @@ from .sources import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Identical reports advance last_reported without a state change.
+REPORT_POLL_SECONDS = 1
+
 
 class State(Protocol):
     @property
@@ -1501,6 +1504,10 @@ class EntityAdapter(Adapter):
         number = fresh.get("limit_control")
         phase = fresh.get("phase_control")
         active, unconfirmed = self._active_phases(fresh)
+        if unconfirmed:
+            poll_at = now + timedelta(seconds=REPORT_POLL_SECONDS)
+            if refresh_at is None or poll_at < refresh_at:
+                refresh_at = poll_at
         factor = self._factor(active)
         current = _range(number)
         if current and current.unit != "A":

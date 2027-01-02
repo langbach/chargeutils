@@ -3994,15 +3994,9 @@ def test_mapped_empty_interval(
     asyncio.run(run())
 
 
-def test_mapped_same_report_during_slow_call(
-    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    hass = FakeHomeAssistant()
-    _register_source(hass, "number.setting", "4000", "W")
-    hass.states.require("number.setting").attributes.update(
-        min=1000, max=7600, step=100
-    )
-    component = built_component[1]
+def _capture_timers(
+    component: Any, monkeypatch: pytest.MonkeyPatch
+) -> dict[Callable[[datetime], None], float]:
     timers: dict[Callable[[datetime], None], float] = {}
 
     def schedule(
@@ -4016,6 +4010,67 @@ def test_mapped_same_report_during_slow_call(
         return cancel
 
     monkeypatch.setattr(component, "async_call_later", schedule)
+    return timers
+
+
+def test_same_phase_report_restores_kw_without_window(
+    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.phase_count", "1")
+    _register_source(hass, "sensor.phases", "1")
+    _register_source(hass, "number.current_set", "10", "A")
+    hass.states.require("number.current_set").attributes.update(min=6, max=32, step=1)
+    component = built_component[1]
+    timers = _capture_timers(component, monkeypatch)
+    outlet, entities = asyncio.run(
+        _control_mapping(
+            component,
+            hass,
+            limit_control="number.current_set",
+            control_scope="outlet",
+            active_phases="sensor.phases",
+            phase_control="number.phase_count",
+            voltage=240,
+        )
+    )
+    now = datetime.now(UTC)
+    outlet._clock = lambda: now
+    power = entities["power_limit_request_kw"]
+    assert power.available
+    hass.states.set("number.phase_count", "3", last_changed=now)
+    assert outlet._window is None
+    for _ in range(2):
+        assert not power.available
+        assert timers.pop(outlet._expire_sources) == 1
+        now += timedelta(seconds=1)
+        outlet._expire_sources(now)
+
+    # Same value, no state_changed event.
+    hass.states.require("sensor.phases").last_updated = now
+    assert not power.available
+    assert timers.pop(outlet._expire_sources) == 1
+    now += timedelta(seconds=1)
+    outlet._expire_sources(now)
+    assert power.available
+    assert timers[outlet._expire_sources] > 1
+
+    hass.states.set("number.phase_count", "1", last_changed=now)
+    assert timers[outlet._expire_sources] == 1
+    outlet.close()
+    assert not timers
+
+
+def test_mapped_same_report_during_slow_call(
+    built_component: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.setting", "4000", "W")
+    hass.states.require("number.setting").attributes.update(
+        min=1000, max=7600, step=100
+    )
+    component = built_component[1]
+    timers = _capture_timers(component, monkeypatch)
     outlet, _ = asyncio.run(
         _control_mapping(
             component, hass, limit_control="number.setting", control_scope="outlet"

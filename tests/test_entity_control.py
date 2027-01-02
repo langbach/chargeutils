@@ -989,6 +989,38 @@ def test_watt_conversion_waits_for_phase_report(change: str) -> None:
     assert rig.calls[-1][2]["value"] == (6 if sensor == PHASE else 9)
 
 
+def test_phase_refresh_waits_for_newer_same_value_report() -> None:
+    rig = Rig()
+    adapter = rig.adapter()
+    before = adapter.read()
+    asyncio.run(adapter.request_phases(before.snapshot.context, 1))
+    rig.report(PHASE, "3.0")  # Equal to the write timestamp.
+    for _ in range(2):
+        pending = adapter.read()
+        assert pending.phase_count_unconfirmed and pending.active_phases is None
+        assert pending.refresh_at == rig.now + timedelta(seconds=1)
+        rig.now += timedelta(seconds=1)
+
+    rig.report(PHASE, "3.0")
+    confirmed = adapter.read()
+    assert not confirmed.phase_count_unconfirmed and confirmed.active_phases == 3
+    assert confirmed.refresh_at == before.refresh_at
+
+
+def test_phase_refresh_preserves_earlier_expiry_and_handles_missing_sources() -> None:
+    rig = Rig()
+    adapter = rig.adapter(ages={"connected": 2})
+    before = adapter.read()
+    asyncio.run(adapter.request_phases(before.snapshot.context, 1))
+    rig.now += timedelta(milliseconds=500)
+    assert adapter.read().refresh_at == before.refresh_at
+
+    rig.states.clear()
+    pending = adapter.read()
+    assert pending.phase_count_unconfirmed
+    assert pending.refresh_at == rig.now + timedelta(seconds=1)
+
+
 def test_matching_fractional_watts_with_fresh_meter() -> None:
     rig = Rig()
     meter = "sensor.power"
