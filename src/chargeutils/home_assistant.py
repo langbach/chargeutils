@@ -1273,6 +1273,14 @@ class _SendResult:
         return cls(Handoff.NOT_SENT, Outcome.NOT_SENT, reason=reason)
 
 
+@dataclass
+class PhaseBarrier:
+    """Shared across adapters so even an earlier adapter can finish a write."""
+
+    pending: int = 0
+    write_at: datetime | None = None
+
+
 class EntityAdapter(Adapter):
     """Explicit outlet roles. Only a separate, armed service binding can write."""
 
@@ -1293,6 +1301,7 @@ class EntityAdapter(Adapter):
         voltage: int | None = None,
         control_scope: str | None = None,
         phase_values: tuple[str, str] = DEFAULT_PHASE_VALUES,
+        phase_barrier: PhaseBarrier | None = None,
         max_age: Mapping[str, int] | None = None,
         services: Services | None = None,
         manual_guard: str | None = None,
@@ -1345,8 +1354,7 @@ class EntityAdapter(Adapter):
         )
         self._phases = phases
         self._voltage = voltage
-        self._phase_write_at: datetime | None = None
-        self._phase_write_pending = False
+        self._phase_barrier = phase_barrier or PhaseBarrier()
         self._phase_values = dict(zip((1, 3), phase_values, strict=True))
         self._revisions: dict[Action, int] = {}
         self._last_plug: tuple[str, datetime] | None = None
@@ -1409,9 +1417,10 @@ class EntityAdapter(Adapter):
             return self._phases, False
         state = fresh.get("active_phases")
         stamp = _reported_at(state)
-        if self._phase_write_pending or (
-            self._phase_write_at is not None
-            and (stamp is None or stamp <= self._phase_write_at)
+        barrier = self._phase_barrier
+        if barrier.pending or (
+            barrier.write_at is not None
+            and (stamp is None or stamp <= barrier.write_at)
         ):
             return None, True
         control = self._sources.get("phase_control")
@@ -1721,7 +1730,7 @@ class EntityAdapter(Adapter):
             if command and sent >= command.expires_at:
                 return _SendResult.not_sent(Reason.EXPIRED)
             if phases is not None:
-                self._phase_write_pending = True
+                self._phase_barrier.pending += 1
             try:
                 await services.async_call(
                     initial.domain, initial.service, initial.data, blocking=True
@@ -1739,8 +1748,9 @@ class EntityAdapter(Adapter):
                 if phases is not None:
                     # Even a shared entity can poll the old count during the call.
                     end = self._clock()
-                    self._phase_write_at = max(self._phase_write_at or end, end)
-                    self._phase_write_pending = False
+                    barrier = self._phase_barrier
+                    barrier.write_at = max(barrier.write_at or end, end)
+                    barrier.pending -= 1
             if command is not None:
                 # The component keeps observing after dispatch. apply() has only
                 # the immediate observation, judged by the very same window.

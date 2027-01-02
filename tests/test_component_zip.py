@@ -272,6 +272,7 @@ class FakeHomeAssistant:
     timer: tuple[float, Callable[[datetime], None]] | None = None
 
     def __init__(self) -> None:
+        self.data: dict[str, Any] = {}
         self.saved: dict[str, Any] = {}
         self.bus = FakeBus()
         self.states = FakeStates(self.bus)
@@ -3297,6 +3298,63 @@ def test_mapped_switch_directions(
         with pytest.raises(FakeHomeAssistantError, match="manual_disabled"):
             await entities["start_charging"].async_press()
         assert len(hass.services.calls) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("replacement", ["bind", "reload", "pending"])
+def test_shared_phase_barrier_survives_replacement(
+    built_component: tuple[Path, Any], replacement: str
+) -> None:
+    hass = FakeHomeAssistant()
+    _register_source(hass, "number.phase_count", "1")
+    _register_source(hass, "number.current_set", "10", "A")
+    hass.states.require("number.current_set").attributes.update(min=6, max=32, step=1)
+
+    async def run() -> None:
+        outlet, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            limit_control="number.current_set",
+            control_scope="outlet",
+            active_phases="number.phase_count",
+            phase_control="number.phase_count",
+            voltage=240,
+        )
+        old = outlet.adapter
+        write = None
+        if replacement == "pending":
+            hass.services.gate.clear()
+            write = asyncio.create_task(entities["phases_3"].async_press())
+            await asyncio.sleep(0)
+        else:
+            await entities["phases_3"].async_press()
+        assert len(hass.services.calls) == 1
+        if replacement == "reload":
+            entry = outlet.entry
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            outlet = entry.runtime_data
+            entities = _all_entities(hass, entry)
+        else:
+            outlet.bind()
+        assert outlet.adapter is not old
+        await entities["manual_control"].async_turn_on()
+        if write is not None:
+            # A poll during the call still cannot confirm the new count.
+            hass.states.set("number.phase_count", "1")
+            hass.services.gate.set()
+            assert outlet.adapter.read().phase_count_unconfirmed
+            await write
+        # On reload HA only creates the kW number once phases are confirmed.
+        refused = await outlet.async_request_power(4320)
+        assert refused.reason == "phase_count_unconfirmed"
+        assert len(hass.services.calls) == 1
+        hass.states.set("number.phase_count", "3")
+        await outlet.async_request_power(4320)
+        assert hass.services.calls[-1][2] == {
+            "entity_id": "number.current_set",
+            "value": 6,
+        }
 
     asyncio.run(run())
 

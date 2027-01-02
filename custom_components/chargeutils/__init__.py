@@ -25,6 +25,7 @@ from .lib.home_assistant import (
     Handoff,
     MatterAdapter,
     OcppAdapter,
+    PhaseBarrier,
     ProfileType,
     SessionWatts,
     first_limit_pending,
@@ -458,6 +459,8 @@ class Outlet(DataUpdateCoordinator):
         )
         if self.mapped:
             mapping = self.entry.data["mapping"]
+            # A reload replaces the Outlet too. Keep only the barrier across unload.
+            barriers = self.hass.data.setdefault(DOMAIN, {})
             self.adapter = EntityAdapter(
                 self.hass.states,
                 target,
@@ -471,6 +474,7 @@ class Outlet(DataUpdateCoordinator):
                 voltage=mapping["voltage"],
                 control_scope=mapping.get("control_scope"),
                 phase_values=self.phase_values,
+                phase_barrier=barriers.setdefault(self.entry.entry_id, PhaseBarrier()),
                 max_age=mapping.get("max_age"),
                 services=self.hass.services if self.manual_configured else None,
                 manual_guard=effective_guard,
@@ -1090,5 +1094,6 @@ async def async_unload_entry(hass, entry):
 
 
 async def async_remove_entry(hass, entry):
+    hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     if entry.data["backend"] == "ocpp":
         await _history_store(hass, entry).async_remove()

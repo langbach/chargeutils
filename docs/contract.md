@@ -125,7 +125,10 @@ After every phase write, including a failed or cancelled call, the
 This also applies when control and feedback share an entity and the requested
 value appears during the call. A separate sensor must also report after
 `phase_control.last_changed` to cover external changes. Retry after the
-next phase report or request amps directly.
+next phase report or request amps directly. The wait survives a reload or
+rebind of the outlet. It is kept in memory only, so a Home Assistant restart
+or removing the outlet clears it; manual control then starts disarmed, and
+restored states are not read as feedback.
 
 If the service call raises, the entity may already
 have applied the change. Both the handoff and the verification verdict
