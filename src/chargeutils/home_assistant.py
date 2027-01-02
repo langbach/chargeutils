@@ -1371,9 +1371,13 @@ class EntityAdapter(Adapter):
             or _status_flag(state, self._connected_states) is not True
         )
 
+    def observe_disconnect(self) -> None:
+        """Start a new context on the next connected read, even after recovery."""
+        self._last_plug = None
+
     def _connection_start(self, plug: State | None) -> datetime | None:
         if plug is None:
-            self._last_plug = None
+            self.observe_disconnect()
             return None
         # A different connected mode can be an ordinary charging transition.
         # The same mode with a new last_changed implies an unseen transition.

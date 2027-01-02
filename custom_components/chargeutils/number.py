@@ -140,9 +140,33 @@ class KilowattLimitRequest(OutletEntity, NumberEntity):
     _attr_native_unit_of_measurement = UnitOfPower.KILO_WATT
     _attr_mode = NumberMode.BOX
 
+    def __init__(self, outlet, key, role):
+        super().__init__(outlet, key, role)
+        self._last_bounds = self._caps
+
+    @callback
+    def _handle_coordinator_update(self):
+        caps = self._caps
+        if caps and caps.max_power_w is not None:
+            self._last_bounds = caps
+        super()._handle_coordinator_update()
+
     @property
     def available(self):
-        return super().available and self._caps.max_power_w is not None
+        return super().available and self._bounds.max_power_w is not None
+
+    @property
+    def _bounds(self):
+        # Let HA validate the input and reach the explicit phase refusal.
+        # Only the live capabilities may supply a value or authorize a write.
+        caps = self._caps
+        if (
+            caps
+            and caps.max_power_w is None
+            and self.coordinator.data.phase_count_unconfirmed
+        ):
+            return self._last_bounds
+        return caps
 
     @property
     def _caps(self):
@@ -151,17 +175,17 @@ class KilowattLimitRequest(OutletEntity, NumberEntity):
 
     @property
     def native_min_value(self):
-        caps = self._caps
+        caps = self._bounds
         return (caps.min_power_w or 0) / 1000 if caps else 0.0
 
     @property
     def native_max_value(self):
-        caps = self._caps
+        caps = self._bounds
         return (caps.max_power_w or 0) / 1000 if caps else 0.0
 
     @property
     def native_step(self):
-        caps = self._caps
+        caps = self._bounds
         return (caps.power_step_w or 1) / 1000 if caps else 0.001
 
     @property

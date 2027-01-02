@@ -247,7 +247,7 @@ async def add_test_controls(hass):
     assert float(hass.states.get("number.test_current").state) == 8
 
 
-async def exercise_mapped_control(hass, entry, registry):
+async def exercise_mapped_control(hass, entry, registry, targets, delayed):
     from homeassistant.exceptions import HomeAssistantError
 
     guard = registry.async_get_or_create(
@@ -289,11 +289,37 @@ async def exercise_mapped_control(hass, entry, registry):
     await act("button", "press", "phases_1")
     assert hass.states.is_state("switch.test_single", "on")
     assert view(hass, entry)["last_request"] == "confirmed"
-    # The template can update during the phase call. Report again after it ends.
-    phase = hass.states.get("switch.test_single")
-    hass.states.async_set(
-        phase.entity_id, phase.state, phase.attributes, force_update=True
-    )
+    if delayed:
+        # Confirm one phase so the last valid range differs from the initial one.
+        hass.states.async_set("sensor.phase_count", "1")
+        await hass.async_block_till_done()
+        kw = controls["power_limit_request_kw"]
+        assert float(hass.states.get(kw).state) == 2.4
+        bounds = ("min", "max", "step")
+        previous = {key: hass.states.get(kw).attributes[key] for key in bounds}
+        await act("button", "press", "phases_3")
+        assert hass.states.is_state("switch.test_single", "off")
+        assert hass.states.is_state(kw, "unknown")
+        assert {key: hass.states.get(kw).attributes[key] for key in bounds} == previous
+        start = len(targets)
+        with pytest.raises(HomeAssistantError, match="phase_count_unconfirmed"):
+            await hass.services.async_call(
+                "number", "set_value", {"entity_id": kw, "value": 2.88}, blocking=True
+            )
+        await hass.async_block_till_done()
+        assert "number.test_current" not in targets[start:]
+        assert float(hass.states.get("number.test_current").state) == 10
+        last = hass.states.get(controls["last_request"])
+        assert last.state == "not_sent"
+        assert last.attributes["reason"] == "phase_count_unconfirmed"
+        assert last.attributes["requested_watts"] == 2880
+        hass.states.async_set("sensor.phase_count", "3")
+    else:
+        # The template can update during the phase call. Report again after it ends.
+        phase = hass.states.get("switch.test_single")
+        hass.states.async_set(
+            phase.entity_id, phase.state, phase.attributes, force_update=True
+        )
     await hass.async_block_till_done()
     await act("button", "press", "stop_charging")
     assert hass.states.is_state("switch.test_pause", "on")
@@ -308,7 +334,7 @@ async def exercise_mapped_control(hass, entry, registry):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scope", ["outlet", "site", "control"])
+@pytest.mark.parametrize("scope", ["outlet", "site", "control", "delayed_feedback"])
 async def test_entities(hass, scope):
     from homeassistant.const import EVENT_CALL_SERVICE
     from homeassistant.core import callback
@@ -322,7 +348,8 @@ async def test_entities(hass, scope):
         "power": "sensor.power",
         "energy": "sensor.energy",
     }
-    control = scope == "control"
+    delayed = scope == "delayed_feedback"
+    control = scope == "control" or delayed
     if control:
         scope = "site"
         await add_test_controls(hass)
@@ -330,14 +357,14 @@ async def test_entities(hass, scope):
             limit_control="number.test_current",
             charge_control="switch.test_pause",
             phase_control="switch.test_single",
-            active_phases="switch.test_single",
+            active_phases="sensor.phase_count" if delayed else "switch.test_single",
         )
-    targets = set()
+    targets = []
 
     @callback
     def record(event):
         ids = event.data["service_data"].get("entity_id") or []
-        targets.update([ids] if isinstance(ids, str) else ids)
+        targets.extend([ids] if isinstance(ids, str) else ids)
 
     hass.bus.async_listen(EVENT_CALL_SERVICE, record)
     add_sources(
@@ -345,6 +372,7 @@ async def test_entities(hass, scope):
         "ocpp",
         "Garage",
         [
+            *([("sensor.phase_count", "3", {})] if delayed else []),
             ("sensor.status", "Charging", {}),
             ("switch.paused", "off", {}),
             ("number.limit", "6.25", {"unit_of_measurement": "A"}),
@@ -415,9 +443,9 @@ async def test_entities(hass, scope):
         **({"active_phases": "3"} if control else {}),
     }
     if control:
-        assert targets.isdisjoint(sources.values())
-        await exercise_mapped_control(hass, entry, registry)
-        assert targets.intersection(sources.values()) == {
+        assert set(targets).isdisjoint(sources.values())
+        await exercise_mapped_control(hass, entry, registry, targets, delayed)
+        assert set(targets).intersection(sources.values()) == {
             "number.test_current",
             "switch.test_pause",
             "switch.test_single",
@@ -429,7 +457,7 @@ async def test_entities(hass, scope):
     await hass.async_block_till_done()
     assert set(view(hass, entry).values()) == {"unknown"}
     assert await hass.config_entries.async_unload(entry.entry_id)
-    assert targets.isdisjoint(sources.values())
+    assert set(targets).isdisjoint(sources.values())
 
 
 def choices(form, role):

@@ -3750,6 +3750,50 @@ def test_mapped_registry_disarms_and_keeps_feedback(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_mapped_command_across_connected_modes(
+    built_component: tuple[Path, Any], disconnect: bool
+) -> None:
+    model = importlib.import_module("custom_components.chargeutils.lib.model")
+    hass = FakeHomeAssistant()
+    _register_source(hass, "sensor.status", "Paused")
+    _register_source(hass, "switch.enable", "off")
+
+    async def run() -> None:
+        outlet, entities = await _control_mapping(
+            built_component[1],
+            hass,
+            connected="sensor.status",
+            connected_states="Paused, Charging",
+            charge_control="switch.enable",
+        )
+        snapshot = outlet.adapter.read().snapshot
+        command = model.Command(
+            snapshot.context,
+            1,
+            model.Action.START,
+            snapshot.observed_at + timedelta(seconds=60),
+        )
+        if disconnect:
+            hass.states.set("sensor.status", "Disconnected", fire=False)
+            loss = hass.states.require("sensor.status")
+            hass.states.set("sensor.status", "Charging", fire=False)
+            hass.bus.fire(
+                "state_changed", {"entity_id": "sensor.status", "new_state": loss}
+            )
+            assert not outlet.manual_armed
+            await entities["manual_control"].async_turn_on()
+            result = await outlet.adapter.apply(command)
+            assert result.reason is model.Reason.STALE_CONTEXT
+            assert not hass.services.calls
+        else:
+            hass.states.set("sensor.status", "Charging")
+            assert outlet.manual_armed
+            assert outlet.adapter.read().snapshot.context == command.context
+
+    asyncio.run(run())
+
+
 def test_mapped_queued_status_and_independent_meter(
     built_component: tuple[Path, Any],
 ) -> None:
@@ -4060,22 +4104,27 @@ def test_same_phase_report_restores_kw_without_window(
     now = datetime.now(UTC)
     outlet._clock = lambda: now
     power = entities["power_limit_request_kw"]
-    assert power.available
+    assert power.available and power.native_value == 2.4
     hass.states.set("number.phase_count", "3", last_changed=now)
     assert outlet._window is None
     for _ in range(2):
-        assert not power.available
+        assert power.available and power.native_value is None
+        assert (power.native_min_value, power.native_max_value, power.native_step) == (
+            1.44,
+            7.68,
+            0.24,
+        )
         assert timers.pop(outlet._expire_sources) == 1
         now += timedelta(seconds=1)
         outlet._expire_sources(now)
 
     # Same value, no state_changed event.
     hass.states.require("sensor.phases").last_updated = now
-    assert not power.available
+    assert power.available and power.native_value is None
     assert timers.pop(outlet._expire_sources) == 1
     now += timedelta(seconds=1)
     outlet._expire_sources(now)
-    assert power.available
+    assert power.available and power.native_value == 2.4
     assert timers[outlet._expire_sources] > 1
 
     hass.states.set("number.phase_count", "1", last_changed=now)

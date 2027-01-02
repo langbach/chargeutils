@@ -115,9 +115,16 @@ revisions per stream and checks the exclusive deadline. The local boundary
 is the HA service call. HA cannot enforce a revision at the charger, so
 `guarded_send` stays false for automatic budget proposals.
 
+Direct callers of `EntityAdapter` must call `observe_disconnect()` for each
+connection loss that `read()` may miss, before the next read or command.
+Use `connection_lost(state)` to classify queued status events. A transition
+between connected modes alone keeps the context.
+
 An unmapped action returns `not_sent` with `unsupported`. A changed context
 returns `stale_context`. A watt request that needs an amp conversion returns
 `not_sent` with `phase_count_unconfirmed` while waiting for phase feedback.
+During this wait the kW number keeps its last known range and step, with
+an unknown value. An in-range `number.set_value` call raises an error.
 Home Assistant exposes this reason in the `last_request` attributes and
 as the `detail` of the `refusal` step in its `trace`.
 After every phase write, including a failed or cancelled call, the

@@ -649,7 +649,10 @@ class Outlet(DataUpdateCoordinator):
         if self.mapped:
             if source == self.ids.get("connected"):
                 lost = self.adapter.connection_lost
-                return lost(reported) or lost(current)
+                if lost(reported) or lost(current):
+                    self.adapter.observe_disconnect()
+                    return True
+                return False
             return source in (self.ids.get(role) for role in ENTITY_CONTROLS) and (
                 reported is None
                 or reported.state in ("unknown", "unavailable")
