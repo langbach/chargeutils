@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import inspect
 import json
 import sys
 import types
@@ -521,6 +522,9 @@ def install_fake_ha(monkeypatch: pytest.MonkeyPatch) -> None:
             self.data: Any = None
             self.listeners: list[Callable[[], None]] = []
 
+        def _schedule_refresh(self) -> None:
+            """HA calls this without arguments on first listener registration."""
+
         def async_add_listener(
             self, listener: Callable[[], None]
         ) -> Callable[[], None]:
@@ -611,6 +615,15 @@ def built_component(
     assert component.__file__ is not None
     assert Path(component.__file__).resolve().is_relative_to(extract_dir.resolve())
     return archive, component
+
+
+def test_outlet_coordinator_signatures(built_component: tuple[Path, Any]) -> None:
+    _, component = built_component
+    for name, method in vars(component.DataUpdateCoordinator).items():
+        if name != "__init__" and callable(method):
+            assert inspect.signature(
+                getattr(component.Outlet, name)
+            ) == inspect.signature(method), name
 
 
 def _nested_keys(obj: Any, prefix: str = "") -> set[str]:

@@ -82,6 +82,7 @@ class Sample:
     phase_setting: int | None = None
     phase_updated_at: datetime | None = None
     phase_count_unconfirmed: bool = False
+    phase_control_state: str | None = None
 
     def __post_init__(self) -> None:
         for stamp in (
@@ -125,6 +126,7 @@ def sample_from_reading(reading: Reading, *, for_action: bool = False) -> Sample
             offered_power_w=reading.confirmed_power_limit_w,
             power_source_at=reading.power_source_at,
             phase_setting=reading.phase_setting,
+            phase_control_state=reading.phase_control_state,
             phase_updated_at=reading.phase_updated_at,
             phase_count_unconfirmed=reading.phase_count_unconfirmed,
         )
@@ -352,6 +354,7 @@ class ObservationWindow:
             or baseline.phase_count_unconfirmed
             or sample.phase_count_unconfirmed
             or sample.phase_setting != baseline.phase_setting
+            or sample.phase_control_state != baseline.phase_control_state
         ):
             return False
 

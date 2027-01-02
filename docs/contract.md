@@ -138,9 +138,16 @@ from the control entity shows the sent value in the same context before
 expiry. Otherwise `apply` returns `unknown`. For manual requests,
 `Handoff.HA_COMPLETED` describes only the service call. Both paths use the
 same observation window. The mapped context includes the active phase
-count. Only an explicit phase request may change that count during
-confirmation. A display-only meter dropping out leaves the connection
-intact. HA can confirm a later report and records power evidence separately.
+count. The count must stay fixed during limit confirmation. After a phase
+change, wait for the newer `active_phases` report before sending START or
+STOP. A request sent earlier cannot be confirmed, even if the report arrives
+during verification. The raw `phase_control` state must stay unchanged
+during START and STOP confirmation. Switching from `auto` to `eco` changes
+the context even when neither mode maps to a count. START may gain an
+active count once and STOP may lose it once.
+
+A display-only meter dropping out leaves the connection intact. HA can
+confirm a later report and records power evidence separately.
 A setting cannot establish actual charging or sustained enforcement.
 
 ## Decisions and dispatch

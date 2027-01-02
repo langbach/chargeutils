@@ -1159,6 +1159,35 @@ def test_switch_rejects_phase_setting_change_before_fresh_feedback(
 
 
 @pytest.mark.parametrize("action", [Action.START, Action.STOP])
+@pytest.mark.parametrize(
+    ("mode", "expected"), [("auto", Outcome.ACCEPTED), ("eco", Outcome.UNKNOWN)]
+)
+def test_switch_requires_unchanged_unmapped_phase_mode(
+    action: Action, mode: str, expected: Outcome
+) -> None:
+    rig = Rig()
+    selector = "select.phases"
+    rig.states[selector] = State(
+        "auto", {"options": ["1", "3", "auto", "eco"]}, last_reported=NOW
+    )
+    rig.report(SWITCH, "on" if action is Action.START else "off")
+    adapter = rig.adapter(
+        roles={
+            "charge_control": SWITCH,
+            "phase_control": selector,
+            "active_phases": selector,
+        }
+    )
+
+    def feedback() -> None:
+        rig.report(selector, mode)
+        rig.report(SWITCH, "off" if action is Action.START else "on")
+
+    rig.feedback = feedback
+    assert apply(adapter, command(adapter, action)).outcome is expected
+
+
+@pytest.mark.parametrize("action", [Action.START, Action.STOP])
 def test_switch_rejects_missing_baseline(action: Action) -> None:
     rig = Rig()
     rig.report(SWITCH, "on" if action is Action.START else "off")

@@ -289,6 +289,12 @@ async def exercise_mapped_control(hass, entry, registry):
     await act("button", "press", "phases_1")
     assert hass.states.is_state("switch.test_single", "on")
     assert view(hass, entry)["last_request"] == "confirmed"
+    # The template can update during the phase call. Report again after it ends.
+    phase = hass.states.get("switch.test_single")
+    hass.states.async_set(
+        phase.entity_id, phase.state, phase.attributes, force_update=True
+    )
+    await hass.async_block_till_done()
     await act("button", "press", "stop_charging")
     assert hass.states.is_state("switch.test_pause", "on")
     assert view(hass, entry)["last_request"] == "confirmed"

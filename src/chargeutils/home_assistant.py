@@ -529,6 +529,7 @@ class EntityReading(Reading):
     phase_updated_at: datetime | None = None
     refresh_at: datetime | None = None
     phase_count_unconfirmed: bool = False
+    phase_control_state: str | None = None
 
     @property
     def active_phases(self) -> int | None:
@@ -1580,6 +1581,7 @@ class EntityAdapter(Adapter):
             confirmed_power_limit_w=control_w,
             phase_count_unconfirmed=unconfirmed,
             phase_setting=self._phase_count(phase, control=True),
+            phase_control_state=phase.state if phase is not None else None,
             phase_updated_at=_reported_at(phase),
             status_updated_at=_reported_at(switch),
             limit_updated_at=_reported_at(number),
