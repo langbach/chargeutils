@@ -1061,8 +1061,9 @@ class Outlet(DataUpdateCoordinator):
                     self.async_set_updated_data(self.data)
                 return record
 
-            if window is not None:
-                trace.observe(window.request)
+            # An early return from on_send disarms the adapter, forcing NOT_SENT.
+            assert window is not None
+            trace.observe(window.request)
             if window is not self._window:
                 trace.assessment = None
                 trace.finish(detail="context_changed", verdict=Verdict.CONTEXT_CHANGED)
